@@ -16,6 +16,10 @@
 import type { Harness } from './index.js';
 
 export const HARNESS_BINARIES: Record<Harness, readonly string[]> = {
+  // #385 — ccbox's chat process is the pinned Claude Code ACP adapter
+  // (node) but the TLS connection is opened by the image CLI it spawns
+  // (CLAUDE_CODE_EXECUTABLE = /usr/local/bin/claude, set in the image), so
+  // the CLI is the binary the profile must list; no node path is needed.
   ccbox: ['/usr/bin/curl', '/usr/local/bin/curl', '/usr/local/bin/claude'],
   ocbox: [
     '/usr/bin/curl',
@@ -36,6 +40,8 @@ export const HARNESS_BINARIES: Record<Harness, readonly string[]> = {
     '/usr/local/bin/curl',
     '/usr/local/bin/codex',
     '/usr/local/lib/node_modules/@openai/codex/**',
+    // #384 — the adapter's Rust binary opens the TLS connection; the node shim only execs it.
+    '/usr/local/lib/node_modules/@zed-industries/**',
   ],
   ompbox: ['/usr/bin/curl', '/usr/local/bin/curl', '/usr/local/bin/omp'],
   // #378 — Hermes is a Python program: the venv interpreter opens the TLS

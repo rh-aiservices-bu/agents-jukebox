@@ -1,3 +1,4 @@
+import type { StubReply } from '@agents-jukebox/client-logic/testing';
 import type {
   AgentDetail,
   AgentPresence,
@@ -12,6 +13,8 @@ import type {
   SharedProvider,
   SharedVolumeSummary,
   SharedVolumeWithUsage,
+  UsageResponse,
+  UsageRow,
 } from '@agents-jukebox/shared';
 import {
   AGENT_ID_PATTERN,
@@ -24,7 +27,6 @@ import {
 } from '@agents-jukebox/shared';
 import { vi } from 'vitest';
 import type { AuthContextValue } from '../contexts/AuthContext';
-import type { StubReply } from './api';
 
 export const ME_USER: CurrentUserResponse = {
   sub: 'user-1',
@@ -82,6 +84,45 @@ export function makeQuotasUsage(over: Partial<QuotasUsage> = {}): QuotasUsage {
     ownedAgents: 0,
     runningAgents: 0,
     keptVolumes: 0,
+    ...over,
+  };
+}
+
+// #388 — one usage rollup row for the Administration Usage tests: a session
+// row with deterministic token numbers (the section groups by day by default).
+export function makeUsageRow(over: Partial<UsageRow> = {}): UsageRow {
+  return {
+    day: '2026-03-05',
+    key: 'agent-1',
+    source: 'session',
+    model: 'model-a',
+    inputTokens: 10,
+    outputTokens: 5,
+    totalTokens: 15,
+    turns: 1,
+    ...over,
+  };
+}
+
+// #388 — one `GET /api/admin/usage` body: the default range, one session row
+// and totals computed from the rows (overridable).
+export function makeUsageResponse(over: Partial<UsageResponse> = {}): UsageResponse {
+  const rows = over.rows ?? [makeUsageRow()];
+  const totals = rows.reduce(
+    (sum, row) => ({
+      inputTokens: sum.inputTokens + row.inputTokens,
+      outputTokens: sum.outputTokens + row.outputTokens,
+      totalTokens: sum.totalTokens + row.totalTokens,
+      turns: sum.turns + row.turns,
+    }),
+    { inputTokens: 0, outputTokens: 0, totalTokens: 0, turns: 0 },
+  );
+  return {
+    from: '2026-03-01',
+    to: '2026-03-07',
+    groupBy: 'day',
+    rows,
+    totals,
     ...over,
   };
 }
@@ -241,6 +282,8 @@ export function makeSharedProvider(over: Partial<SharedProvider> = {}): SharedPr
     createdBy: 'admin-1',
     createdAt: '2026-11-06T00:00:00.000Z',
     ...over,
+    // #454 — after the spread so the optional override cannot widen the type.
+    bindingRefs: over.bindingRefs ?? [],
   };
 }
 

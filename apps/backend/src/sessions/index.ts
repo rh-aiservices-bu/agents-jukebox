@@ -12,7 +12,6 @@ import {
 } from '../db/stores/channel-key-store.js';
 import { deliverFirstTask, recordFirstTask } from '../db/stores/first-task-store.js';
 import {
-  appendSessionEvent,
   appendSessionEventWithEffect,
   appendSessionEventWithOutbox,
   listSessionEvents,
@@ -45,6 +44,8 @@ import {
   listAgentSkillInstalls,
   recordAgentSkillInstall,
 } from '../db/stores/skill-install-store.js';
+import { insertChannelNotification } from '../db/stores/telegram-channel-store.js';
+import type { SessionBus } from './bus.js';
 import type {
   FirstTaskStore,
   SessionChannelDeps,
@@ -55,6 +56,7 @@ import type {
 } from './channel.js';
 import type { ChannelKeyStore } from './channel-credential.js';
 import type { SessionPermissionStore } from './permissions.js';
+import type { ChannelRegistry } from './registry.js';
 import type { RetentionLock, RetentionStores } from './retention.js';
 import type { SessionApiStores } from './service.js';
 
@@ -86,12 +88,36 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
       end: (sessionId) => endSession(db, sessionId),
     },
     eventStore: {
-      append: (draft) => appendSessionEvent(db, draft),
+      // #390 — a turn end records one content-free notification in the SAME
+      // transaction as its lifecycle event (new-row branch only: a duplicate
+      // host_event_id rolls the append back and writes nothing). Ids and a
+      // fixed kind only — the projection has no content column.
+      append: (draft) =>
+        appendSessionEventWithEffect(
+          db,
+          draft,
+          draft.type === 'lifecycle' && draft.payload.state === 'turn_ended'
+            ? (client) =>
+                insertChannelNotification(client, {
+                  sessionId: draft.sessionId,
+                  kind: 'turn_finished',
+                })
+            : undefined,
+        ),
       // #356 — the row and the `requested` event commit in one transaction;
       // the permission store is bound as the effect, so the event store never
       // imports it (one transaction implementation, no second convention).
+      // #390 — the content-free notification rides the same transaction;
+      // its ON CONFLICT cannot duplicate a message for a replayed request.
       appendPermissionRequested: (draft, input) =>
-        appendSessionEventWithEffect(db, draft, (client) => insertPermissionRequest(client, input)),
+        appendSessionEventWithEffect(db, draft, async (client) => {
+          await insertPermissionRequest(client, input);
+          await insertChannelNotification(client, {
+            sessionId: input.sessionId,
+            kind: 'permission_requested',
+            requestId: input.requestId,
+          });
+        }),
     },
     outboxStore: {
       listPendingSessions: (agentId) => listUndeliveredOutboxSessions(db, agentId),
@@ -204,7 +230,24 @@ export function bindSessionRetention(db: TransactionalDb): {
   };
 }
 
-export { createSessionBus, type SessionBus } from './bus.js';
+export {
+  createPostgresSessionBus,
+  createSessionBus,
+  type PostgresSessionBus,
+  type SessionBus,
+  type SessionEventReader,
+} from './bus.js';
+/** #271 — the instances app.ts builds for the multi-replica seam, handed
+ *  back to the bootstrap: the reconciler, the permission sweeper and the
+ *  boot-time tier clear are wired after `createApp` and must use the same
+ *  cluster registry and bus the routes and the channel use. */
+export interface CrossPodWire {
+  registry?: ChannelRegistry;
+  bus?: SessionBus;
+  /** Resolves when the pod's LISTEN connection is subscribed (a test seam;
+   *  a notice published before it is repaired by the backlog/polls). */
+  listenersReady?: Promise<void>;
+}
 export {
   type ChannelLog,
   type DeliveredFirstTask,

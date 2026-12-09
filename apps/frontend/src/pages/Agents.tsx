@@ -5,6 +5,14 @@
  * a handful of agents, not hundreds, so a table's sorting/density benefits
  * do not apply (full rationale: `docs/architecture/overview.md`).
  */
+
+import { getQuotas } from '@agents-jukebox/client-logic/agentApi';
+import {
+  setOwnerFilter as applyOwnerFilter,
+  refresh,
+  subscribeTransitions,
+  useAgents,
+} from '@agents-jukebox/client-logic/agentStore';
 import { AGENTS_LIST_MAX, type AgentSummary, type QuotasUsage } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -39,17 +47,10 @@ import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { KeptVolumesSection } from '../components/KeptVolumesSection';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
-import { getQuotas } from '../lib/agentApi';
 import {
   useAgentPresenceNotifications,
   useAgentStatusNotifications,
 } from '../lib/agentNotifications';
-import {
-  setOwnerFilter as applyOwnerFilter,
-  refresh,
-  subscribeTransitions,
-  useAgents,
-} from '../lib/agentStore';
 import { isAbsoluteHttpUrl } from '../lib/externalUrl';
 
 // #195 review r1 — a `sub` is unbounded (up to 255 chars), so rendering it

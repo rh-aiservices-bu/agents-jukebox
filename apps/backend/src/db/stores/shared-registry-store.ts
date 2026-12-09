@@ -28,6 +28,8 @@ interface SharedProviderRow {
   env_var: string;
   created_by: string;
   created_at: Date;
+  /** #454 — the logical binding names, aggregated by every provider SELECT. */
+  binding_refs: string[];
 }
 
 interface SharedVolumeRow {
@@ -47,6 +49,8 @@ export interface CreateSharedProviderRowInput {
   hosts: string[];
   envVar: string;
   createdBy: string;
+  /** #454 — logical binding names to register with the row. */
+  bindingRefs?: readonly string[];
 }
 
 export interface CreateSharedVolumeRowInput {
@@ -70,6 +74,17 @@ export class SharedRegistryConflictError extends Error {
 // (`agent_shared_providers_provider_fk`, 23503) refuses an unknown
 // provider_name — a provider deleted between the route's validation and
 // the write. The route maps it to the same 400 as the pre-check.
+// Thrown by insertSharedProvider when a logical binding name is already
+// owned by another registration (23505 on `shared_provider_bindings_pkey`):
+// the caller resolves it by choosing another logical name (409
+// `binding_ref_taken`).
+export class SharedBindingTakenError extends Error {
+  constructor() {
+    super('a logical binding name is already registered');
+    this.name = 'SharedBindingTakenError';
+  }
+}
+
 export class SharedProviderMissingError extends Error {
   constructor() {
     super('a shared provider in the replace set no longer exists');
@@ -96,6 +111,7 @@ function toSharedProvider(row: SharedProviderRow): SharedProvider {
     platformEnvConflicts: platformEnvConflicts(row.env_var),
     createdBy: row.created_by,
     createdAt: row.created_at.toISOString(),
+    bindingRefs: row.binding_refs ?? [],
   };
 }
 
@@ -117,10 +133,19 @@ function toSummary(row: SharedProviderRow): SharedProviderSummary {
     hosts: row.hosts,
     envVar: row.env_var,
     platformEnvConflicts: platformEnvConflicts(row.env_var),
+    bindingRefs: row.binding_refs ?? [],
   };
 }
 
-const SUMMARY_COLUMNS = 'sp.provider_name, sp.display_name, sp.harness, sp.hosts, sp.env_var';
+/** #454 — every provider SELECT carries the logical binding names. */
+const BINDING_REFS_COLUMN = `COALESCE(
+  (SELECT array_agg(b.binding_ref ORDER BY b.binding_ref)
+     FROM shared_provider_bindings b WHERE b.provider_name = sp.provider_name),
+  '{}') AS binding_refs`;
+const PROVIDER_SELECT = `SELECT sp.provider_name, sp.display_name, sp.harness, sp.hosts,
+       sp.env_var, sp.created_by, sp.created_at, ${BINDING_REFS_COLUMN}
+  FROM shared_providers sp`;
+const SUMMARY_COLUMNS = `sp.provider_name, sp.display_name, sp.harness, sp.hosts, sp.env_var, ${BINDING_REFS_COLUMN}`;
 
 /** Every registry row, display-name order, capped at `limit` (#209 —
  *  `SHARED_REGISTRY_LIST_MAX` by default: the hard row cap of every
@@ -130,7 +155,7 @@ export async function listSharedProviders(
   limit: number = SHARED_REGISTRY_LIST_MAX,
 ): Promise<SharedProvider[]> {
   const result = await db.query<SharedProviderRow>(
-    'SELECT * FROM shared_providers ORDER BY display_name LIMIT $1',
+    `${PROVIDER_SELECT} ORDER BY sp.display_name LIMIT $1`,
     [limit],
   );
   return result.rows.map(toSharedProvider);
@@ -153,47 +178,98 @@ export async function getSharedProvidersByNames(
   names: readonly string[],
 ): Promise<SharedProvider[]> {
   const result = await db.query<SharedProviderRow>(
-    'SELECT * FROM shared_providers WHERE provider_name = ANY($1::text[]) ORDER BY provider_name',
+    `${PROVIDER_SELECT} WHERE sp.provider_name = ANY($1::text[]) ORDER BY sp.provider_name`,
     [[...names]],
   );
   return result.rows.map(toSharedProvider);
 }
 
+/** Register one provider and its logical binding names (#454) in one
+ *  transaction: a crash can never leave a row whose bindings half-landed, and
+ *  a taken binding name rolls the row back with it. The provider and display
+ *  name uniques are the caller's resolve-by-editing conflict (409
+ *  `shared_provider_exists`); a taken binding name is 409
+ *  `binding_ref_taken`. */
 export async function insertSharedProvider(
-  db: Queryable,
+  db: TransactionalDb,
   input: CreateSharedProviderRowInput,
 ): Promise<SharedProvider> {
-  let result: { rows: SharedProviderRow[] };
+  const bindingRefs = [...new Set(input.bindingRefs ?? [])];
+  const client = await db.connect();
+  let destroy = false;
   try {
-    result = await db.query<SharedProviderRow>(
-      `INSERT INTO shared_providers (provider_name, display_name, harness, hosts, env_var, created_by)
-       VALUES ($1, $2, $3, $4::text[], $5, $6)
-       RETURNING *`,
-      [
-        input.providerName,
-        input.displayName,
-        input.harness,
-        input.hosts,
-        input.envVar,
-        input.createdBy,
-      ],
-    );
+    await client.query('BEGIN');
+    try {
+      const result = await client.query<SharedProviderRow>(
+        `INSERT INTO shared_providers (provider_name, display_name, harness, hosts, env_var, created_by)
+         VALUES ($1, $2, $3, $4::text[], $5, $6)
+         RETURNING *`,
+        [
+          input.providerName,
+          input.displayName,
+          input.harness,
+          input.hosts,
+          input.envVar,
+          input.createdBy,
+        ],
+      );
+      const row = result.rows[0];
+      if (row === undefined) {
+        throw new Error('insertSharedProvider: no row returned');
+      }
+      if (bindingRefs.length > 0) {
+        await client.query(
+          `INSERT INTO shared_provider_bindings (binding_ref, provider_name, created_by)
+           SELECT x, $1, $2 FROM unnest($3::text[]) AS t(x)`,
+          [input.providerName, input.createdBy, bindingRefs],
+        );
+      }
+      await client.query('COMMIT');
+      return toSharedProvider({ ...row, binding_refs: bindingRefs });
+    } catch (err) {
+      if (
+        isConstraintViolation(err, '23505', 'shared_providers_pkey') ||
+        isConstraintViolation(err, '23505', 'shared_providers_display_name_unique')
+      ) {
+        throw new SharedRegistryConflictError();
+      }
+      if (isConstraintViolation(err, '23505', 'shared_provider_bindings_pkey')) {
+        throw new SharedBindingTakenError();
+      }
+      throw err;
+    }
   } catch (err) {
-    // Either unique (the provider key or the display name) is the caller's
-    // resolve-by-editing conflict (409 `shared_provider_exists`).
-    if (
-      isConstraintViolation(err, '23505', 'shared_providers_pkey') ||
-      isConstraintViolation(err, '23505', 'shared_providers_display_name_unique')
-    ) {
-      throw new SharedRegistryConflictError();
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      destroy = true;
     }
     throw err;
+  } finally {
+    client.release(destroy ? true : undefined);
   }
-  const row = result.rows[0];
-  if (row === undefined) {
-    throw new Error('insertSharedProvider: no row returned');
+}
+
+/** #454 — resolve logical binding names exactly. An offering's `bindingRef`
+ *  tries this first and falls back to `provider_name` for rows registered
+ *  before migration 041. */
+export async function getSharedProvidersByBindingRefs(
+  db: Queryable,
+  bindingRefs: readonly string[],
+): Promise<SharedProvider[]> {
+  if (bindingRefs.length === 0) {
+    return [];
   }
-  return toSharedProvider(row);
+  const result = await db.query<SharedProviderRow>(
+    `${PROVIDER_SELECT}
+      WHERE EXISTS (
+        SELECT 1 FROM shared_provider_bindings b
+         WHERE b.provider_name = sp.provider_name AND b.binding_ref = ANY($1::text[])
+      )
+      ORDER BY sp.provider_name`,
+    [[...bindingRefs]],
+  );
+  return result.rows.map(toSharedProvider);
 }
 
 /** The DELETE guard in ONE statement (the `deleteHarnessGuarded` pattern):

@@ -83,25 +83,33 @@ session-host binary only. Every other source naming that host is refused at
 write time (`400 console_host_reserved`) and dropped at compose time, so
 endpoint-scoped credential substitution can never be reached from user
 policy. The session host runs in its own tmux server
-(`jukebox-session-host`) and starts from the reconciler's supervision step
-(#373): the create/recreate step records what it composed in the durable
-`agent_runtime.chat_composed` marker (true for a chat-composed sandbox,
-false for a terminal-only or unknown one) beside the resettable supervision
-phase: the step first marks the row fail-closed before its gateway create
-and then records what it composed in the same statement as the accepted
-create's runtime status, so a replacement whose record did not commit can
+(`jukebox-session-host`) and starts with the sandbox from the harness image
+(#505, ADR-016 §7): a chat-composed create spec carries the fixed
+`SandboxSpec.command` wrapper (`/usr/local/bin/jukebox-session-host-main`,
+contract entry 16) that starts the same tmux host and then holds the
+sandbox, so the reconciler's exec is only the fallback. The create/recreate
+step records what it composed in the durable `agent_runtime.chat_composed`
+marker (true for a chat-composed sandbox, false for a terminal-only or
+unknown one) and, since #505, the durable `agent_runtime.host_start`
+(`'image'` = the image wrapper is the composed main process, `'exec'` = the
+pre-#505 empty command) beside the resettable supervision phase: the step
+first marks the row fail-closed before its gateway create and then records
+what it composed in the same statement as the accepted create's runtime
+status, so a replacement whose record did not commit can
 only under-claim chat — it never inherits the previous sandbox's `true` and
 is never exec'd. Supervision decides from that record — never from the live
 catalog row, so an admin enabling Chat later applies to the next
-create/recreate only. Every absence on a composed sandbox — a fresh
-create/recreate, a lifecycle intent, or a channel that dropped — first
-spends one 20 s grace (absorbing the host's own reconnect backoff), then
-one idempotent `has-session || new-session` literal is executed (the
-pre-exec check is re-sampled after the lease renewal, so a hello that lands
-during that await suppresses the exec; the same check compares the intent
-marker and phase, so a Start that commits during that renewal is requeued
-for its fresh grace instead of exec'ing) — a connected channel is proof and
-executes nothing, and the create/start/recreate paths never exec the host.
+create/recreate only. A fresh absence on an `'image'` sandbox — a
+fresh create/recreate or a lifecycle intent — spends a 5 s settle, then one
+idempotent `has-session || new-session` literal is executed as the
+fallback; every other absence — a channel that dropped (either value) or a
+pre-#505 `'exec'` sandbox — first spends one 20 s grace (absorbing the
+host's own reconnect backoff). The pre-exec check is re-sampled after the
+lease renewal, so a hello that lands during that await suppresses the exec;
+the same check compares the intent marker and phase, so a Start that
+commits during that renewal is requeued for its fresh absence window
+instead of exec'ing. A connected channel is proof and executes nothing, and the
+create/start/recreate paths never exec the host.
 Lifecycle intents reset the phase only, never the composition, so a Start
 on an existing chat sandbox whose host is gone resumes supervision instead
 of projecting `running` with no host. Ensures share the lifecycle 8-attempt
@@ -125,7 +133,12 @@ normal agent text); a failed prompt or harness exit finalizes the held tail
 first and a chunk after the turn ended is dropped; the console assigns
 the per-session `seq`, stores every event in the session tables and relays
 it over an authenticated SSE stream. The host reconnects and replays after a
-provider or policy attach cuts the channel (ADR-016). The hmbox adapter maps
+provider or policy attach cuts the channel (ADR-016). At the channel hello the
+host warms one empty ACP session and the console's first session adopts it, so
+the first "Start session" no longer pays the harness spawn and ACP
+`initialize` (S23 measured 7.03 s; #506); skill delivery discards an unclaimed
+warm-up so a first-generation harness still starts after its files are on
+disk. The hmbox adapter maps
 approval options by **id**, not kind — Hermes's `allow_session` carries the
 kind `allow_always` and its real `allow_always` is a permanent grant — and
 offers only allow once, allow for this session and deny; a permanent allow is
@@ -462,24 +475,28 @@ matters for anything that *does* have Unix write permission under it
 | Module | Role |
 |---|---|
 | `gateway/` | The only SDK **runtime connection** (client construction + RPCs); the `SdkError` class may be imported where a facade error is classified (no connection, ADR-008 item 3); facade where the caller supplies every stop/start `requestId` (#144, the `agent\n<workspace>\n<agentId>\n<generation>\n<op>` recipe stays), the chunk-decision ids remain deterministic, and the bump-once retry is unchanged (ADR-009); every facade call carries a per-call deadline (`GATEWAY_RPC_TIMEOUT_MS`/`_CREATE_TIMEOUT_MS`, #181 — connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout`); an aborted mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no auto-retry), an aborted read as the route's sanitized 5xx; the two interactive exec streams stay unbounded by design; DELETE scopes its own sandbox-removal uncertainty as 409 `lifecycle_outcome_unknown` (#224), and a create meeting a not-yet-reaped workload Pod from a previous sandbox classifies as 409 `agent_busy` (#224) |
-| `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143; the lifecycle projection and its lease — `agent-runtime-store.ts` over `026-agent-runtime.sql`, with `028-agent-runtime-intent-version.sql` (`chat_composed`, `intent_version`), `029-idle-stop.sql` (`stop_reason`, `idle_stop_at` and the three quota defaults) and `031-idle-baseline.sql` (`running_since`), plus `idle-store.ts`'s candidate/evidence read and deadline write; sessions — `session-store.ts`, `session-event-store.ts` and `session-outbox-store.ts` over `018-sessions.sql`/`019-session-events.sql`/`020-session-outbox.sql`, #351: `appendSessionEvent` bumps `sessions.next_seq` and inserts in one transaction, `seq` is gap-free per session and idempotent on `host_event_id`, and the outbox row is delivered only on `command_ack` and rejoins the replay in per-session acceptance order — `session_outbox.accept_seq` over `030-session-outbox-accept-seq.sql` (#375): the accepting event's `seq`, or the next number of the session's own `outbox_seq` counter for a command without an event, assigned under the session row lock the accepting transaction already holds, so the sequence is the commit order (the `202` follows it), the write adds no second lock, and the transaction-start `created_at` never decides delivery; `deleteSessionContent` (#362) keeps the row and `next_seq` while deleting events, outbox and permission rows and clearing the title, and `deleteSession` is the owner-only agent-scoped row delete (the schema's cascade removes the content); channel keys — `channel-key-store.ts` over `021-agent-channel-keys.sql`, #353: one hash-only row per agent, keyed to the sandbox generation) and M33 — `skill-install-store.ts` over `032-agent-skill-installs.sql` (#368: one confirmation row per agent, generation and skill) and `first-task-store.ts` over `033-first-tasks.sql` (#369: the request's first task written once at provisioning and delivered exactly once from the channel's executable welcome after the skills confirm and the setup is ready — the user message plus `session_new`/`prompt`, dispatched on the live socket, never logged or audited, its text cleared by the originating session's content retention or owner delete under `034-first-tasks-content-deletion.sql`/`035-first-tasks-session.sql`, both taking the session row first) |
+| `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143; the lifecycle projection and its lease — `agent-runtime-store.ts` over `026-agent-runtime.sql`, with `028-agent-runtime-intent-version.sql` (`chat_composed`, `intent_version`), `029-idle-stop.sql` (`stop_reason`, `idle_stop_at` and the three quota defaults), `031-idle-baseline.sql` (`running_since`) and `044-agent-runtime-host-start.sql` (`host_start`), plus `idle-store.ts`'s candidate/evidence read and deadline write; usage — `usage-store.ts` over `agent_usage_daily` + `usage_ingest_batches` (migration `045-agent-usage.sql`, #388: the in-transaction session rollup and the batch-idempotent proxy ingest); sessions — `session-store.ts`, `session-event-store.ts` and `session-outbox-store.ts` over `018-sessions.sql`/`019-session-events.sql`/`020-session-outbox.sql`, #351: `appendSessionEvent` bumps `sessions.next_seq` and inserts in one transaction, `seq` is gap-free per session and idempotent on `host_event_id`, and the outbox row is delivered only on `command_ack` and rejoins the replay in per-session acceptance order — `session_outbox.accept_seq` over `030-session-outbox-accept-seq.sql` (#375): the accepting event's `seq`, or the next number of the session's own `outbox_seq` counter for a command without an event, assigned under the session row lock the accepting transaction already holds, so the sequence is the commit order (the `202` follows it), the write adds no second lock, and the transaction-start `created_at` never decides delivery; `deleteSessionContent` (#362) keeps the row and `next_seq` while deleting events, outbox and permission rows and clearing the title, and `deleteSession` is the owner-only agent-scoped row delete (the schema's cascade removes the content); channel keys — `channel-key-store.ts` over `021-agent-channel-keys.sql`, #353: one hash-only row per agent, keyed to the sandbox generation) and M33 — `skill-install-store.ts` over `032-agent-skill-installs.sql` (#368: one confirmation row per agent, generation and skill) and `first-task-store.ts` over `033-first-tasks.sql` (#369: the request's first task written once at provisioning and delivered exactly once from the channel's executable welcome after the skills confirm and the setup is ready — the user message plus `session_new`/`prompt`, dispatched on the live socket, never logged or audited, its text cleared by the originating session's content retention or owner delete under `034-first-tasks-content-deletion.sql`/`035-first-tasks-session.sql`, both taking the session row first) |
 | `kube/` | The single Kubernetes REST seam (#185): `request.ts` on `node:https` (no client library) with a 4 MiB response cap, a 10 s timeout, the pod-lifetime CA cache and a per-request ServiceAccount-token re-read; used by `shared-env.ts` (one ConfigMap GET) and `agents/volumes.ts` (the PVC lifecycle). `db/connection.ts` keeps its own `withResolvers` — the documented DB-boundary exception |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
-| `audit.ts` | The audit seam (#194, ADR-015): the 32-event vocabulary, the reserved-key `auditWrite` emitter and `auditSystem` (#374's request-less system actor, written last as the literal `system`); the request actor is bound by the gate (§ Console authentication). |
+| `channels/telegram/` | #390 (M28 28.5, ADR-019) — the Telegram notifications channel's console side: the five owner-only link routes (mint a one-time code, read state, confirm/deny a pending claim, unlink), the three service routes the bot reaches with `Authorization: Jukebox-Channel`, the hash-only link store and the console env loader. The content-free `channel_notifications` projection is written in the session event's transaction (`sessions/index.ts`); the feed joins the permission row and drops a non-`requested` ask, advancing each link's cursor (at-most-once). |
+| `telegram-bot/` | #390 — the bot's second entrypoint (`node apps/backend/dist/telegram-bot.js`): its own env loader (token files by PATH only), a plain-`fetch` Bot API client, the console service client, the fixed message vocabulary and the two loops (long-poll `getUpdates`, feed sends with one `retry_after` retry). No DB, no gateway, no listener, no ServiceAccount token; the `telegram-bot.ts` entrypoint runs it as one singleton Deployment. |
+| `audit.ts` | The audit seam (#194, ADR-015): the 44-event vocabulary, the reserved-key `auditWrite` emitter and `auditSystem` (#374's request-less system actor, written last as the literal `system`); the request actor is bound by the gate (§ Console authentication). |
 | `apps/` | #113 (10.7) — the proxied-app surface: `prefix.ts` (the `/apps` path vocabulary + the raw target split), `exposure.ts` (the catalog → cached-status → endpoint decision, the per-agent decision cache, and the create/start warm-up adoption), `proxy.ts` (`node:https` + `ws` forwarding: session-cookie filtering, `Set-Cookie` path forcing, bare-hostname SNI/`Host`, Host-authority always `config.gateway`, no redirect following, no body rewriting) and `routes.ts` (the encapsulated `/apps/:agentId/*` plugin: streaming catch-all parser, per-request authorization, the 308 slash redirect, the per-agent in-flight cap and the websocket caps). |
 | `upgrade.ts` | #113 — the ONE raw `'upgrade'` listener (moved out of `term/`): socket error handler, URL parse, decoded pathname, GET-only, table match, destroy for unknown prefixes, then the shared Origin rule; `/term/`, `/apps/` and (since #353) `/agent-channel/` push their entries; installed once by `registerRoutes` after every surface. Also the raw rejection helper (401/403/404/409/500/502/503), `REASON_PHRASES` and the bounded fresh-row lookup. |
 | `security-headers.ts` | The console's security headers (#266): one app-wide `onSend` hook (registered in `createApp` before any route) sets the CSP, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY` on every reply — API, SPA document, `/assets` and the unified 404; the CSP is console-scoped so #113's proxied harness UI can get its own per-path policy; HSTS is the Route's (edge TLS). |
 | `agents/` | Agent API, authorization matrix, lifecycle intents (the routes write `desired_state` and answer the durable projection; the `reconciler/` row owns the steps, #372), volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94; the kept-volume bound + the `agent_kept_volumes` ledger and its three routes `GET /api/kept-volumes`, `DELETE /api/kept-volumes/:pvcName`, `GET /api/admin/kept-volumes`, `kept-volume-routes.ts`/`limits.ts`, #143), the owner keep-running switch (`PUT /api/agents/:id/keep-running`, #374: clamped to `quotas.max_keep_running_minutes`, audited once), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the presence collector and the apps proxy (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183 — the list route, the running cap and `GET /api/quotas` read the durable projection since #372); the per-agent config/delete mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire; lifecycle no longer takes it, #372); the DELETE path releases each credential's relay provider and profile before the volume and the row, and the credential POST joins the same lock (#176, ADR-012 amendment); a `deleteData=false` delete checks the owner's kept-volume bound before destroying anything, then orphan-labels the PVC, writes the ledger row and deletes the agent row (#143); #135 adds the owner/admin `GET /api/agents/:id/user-lookup` (exact, case-sensitive, no listing) and the batched `ownerName`/`principalName` decoration of principals the caller already reads (groups stay full paths) |
 | `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204); #361 adds the session tier (`agent_status.session_state`/`session_kind`, migration 024): written from the session host's stored `status` events while its channel is connected, highest read-time precedence and never aged, cleared on an identity-checked channel close and for every row at console boot |
-| `reconciler/` | #372 — the declarative lifecycle loop (ADR-018): `lease.ts` (the `FOR UPDATE SKIP LOCKED` claim, the boot-derived time lease sized above the full supported step envelope, its heartbeat for pathological scheduling, the holder-checked renew/finish — PostgreSQL is the cross-replica mutex), `steps.ts` (the pure desired-vs-observed action table, `converged`/`pending`/`start`/`stop`/`recreate`, over the existing runtime operations, plus #373's pure session-host supervision table) and `loop.ts` (3 s poll + route signal, 4-worker pool, the attempt bound 8 with a 2 s → 128 s exponential backoff then one hour, the upgrade seed that sweeps until its durable completion marker (`reconciler_state`) and inserts every agent that still lacks a runtime row). #373 adds the supervision path: a converged, observed-running row with no live channel waits a 20 s grace (`RECONCILE_CHANNEL_GRACE_MS`) and then gets one 5 s-bounded ensure exec, rechecked every 10 s (`RECONCILE_CHANNEL_RECHECK_MS`); the durable phase (`agent_runtime.channel_state`: `connecting`/`disconnected`/`connected`/`none`/`unavailable`) plus `next_attempt_at` carry the schedule across restarts, a connected channel suppresses the exec and resets the shared budget, and the bound records `session_channel_unavailable`. #374 adds the third path: `idle.ts` (the pure class/evidence/timing rule + the 30 s sweep) runs after the seed and before the claim, writes the warning deadline (`agent_runtime.idle_stop_at`) and, when due and unheld, the guarded system `setDesiredState` stop — the routes audit the committed intent, the loop's retries emit nothing, and a committed idle stop writes the one `actor: 'system'` line. Migrations `026-agent-runtime.sql`, `028-agent-runtime-intent-version.sql`, `029-idle-stop.sql` and `031-idle-baseline.sql` back the row. |
+| `reconciler/` | #372 — the declarative lifecycle loop (ADR-018): `lease.ts` (the `FOR UPDATE SKIP LOCKED` claim, the boot-derived time lease sized above the full supported step envelope, its heartbeat for pathological scheduling, the holder-checked renew/finish — PostgreSQL is the cross-replica mutex), `steps.ts` (the pure desired-vs-observed action table, `converged`/`pending`/`start`/`stop`/`recreate`, over the existing runtime operations, plus #373's pure session-host supervision table) and `loop.ts` (1 s poll since #507 + route signal, 4-worker pool, the attempt bound 8 with a 2 s → 128 s exponential backoff then one hour, the upgrade seed that sweeps until its durable completion marker (`reconciler_state`) and inserts every agent that still lacks a runtime row). #373 adds the supervision path: a converged, observed-running row with no live channel waits a 20 s grace (`RECONCILE_CHANNEL_GRACE_MS`) and then gets one 5 s-bounded ensure exec, rechecked every 10 s (`RECONCILE_CHANNEL_RECHECK_MS`); the durable phase (`agent_runtime.channel_state`: `connecting`/`disconnected`/`connected`/`none`/`unavailable`) plus `next_attempt_at` carry the schedule across restarts, a connected channel suppresses the exec and resets the shared budget, and the bound records `session_channel_unavailable`. #374 adds the third path: `idle.ts` (the pure class/evidence/timing rule + the 30 s sweep) runs after the seed and before the claim, writes the warning deadline (`agent_runtime.idle_stop_at`) and, when due and unheld, the guarded system `setDesiredState` stop — the routes audit the committed intent, the loop's retries emit nothing, and a committed idle stop writes the one `actor: 'system'` line. Migrations `026-agent-runtime.sql`, `028-agent-runtime-intent-version.sql`, `029-idle-stop.sql` and `031-idle-baseline.sql` back the row. |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested); `offering-baseline.ts` (#366) validates an offering's declared OpenShell baseline against the platform composer — every mandatory grant retained, no added write path, `landlock.compatibility` at `hard_requirement`, and an empty `networkPolicies` map — refusing with `offering_unsupported`, never replacing the composed policy |
 | `offerings/` | #365 (25.2) — Record Store offering resolution and validation: approved sources + the trusted discovery location from platform configuration (`sources.ts`), a bounded HTTPS fetch at a pinned 40-character commit with a mounted-Secret token, no redirects, a size cap/timeout and a repository+commit+path cache (`fetch.ts`), and definition validation against the vendored v0.2 schemas plus the contract's cross-field rules (`validate.ts`/`schemas.ts`, refusal rules only, never the offending values). #366 adds the deployment-dependent acceptance checks (`accept.ts`: a digest-pinned image on `offerings.approvedRegistries`, an enabled harness key) and the recorded release (`agentOfferingRelease` in the shared package: identity, source, image pin, resources/interface, baseline, skill revisions). No route yet; #367 serves `POST /api/agents/from-offering` |
 | `credentials/` | Relay to providers, per-harness platform-profile composition (`profiles.ts`, pure), its regeneration (`refresh.ts`, #191 — the admin catalog-template PUT hook and the `credential-profiles` ops converge, content-compared against the live profile with its live `resourceVersion`) and the derived `needsReEntry` marker on the credential list, log scrubbing; the admin network ceiling enforced on credential hosts — create-time validation + compose-time all-or-nothing attach (#177; live-probe verdict on 0.1.5, not re-verified on 0.1.10: the provider profile governs connect-time egress, so these console-side checks ARE the ceiling enforcement, ADR-012) |
-| `sessions/` | #353/#355 — the session layer. `channel.ts` owns `/agent-channel/<agentId>` (bearer verified as `sha256` against `agent_channel_keys` before the handshake; hello protocol 1, one live channel per agent (4414), a foreign agent `hello` closes 4413, an event for a session this agent does not have or whose content retention deleted answers a per-session `revoked` frame (#362), 256 KiB frame and token-bucket caps (4411/4412), resume acks and the at-least-once outbox flush; `command_ack` is agent-scoped), `channel-credential.ts` mints/rotates the `aj-channel-<agentId>` provider (console host + port, `/agent-channel/**`, `SESSION_CHANNEL_BINARIES`, `inference_capable: false`; hash-only row, migration `021`), `registry.ts` tracks live channels and (#373) the connected-since stamp supervision reads. #355 adds `routes.ts` (the eight-route authenticated session API: list/create/events/stream/messages/cancel/permission decision plus #362's owner-only session DELETE — 204, one `session.delete` audit line with ids only, per-session stream revocation and the per-session channel `revoked` frame; the list blanks `title` for non-owner admins and every content route answers `403 admin_metadata_only`; ADR-011 404s), `service.ts` (the exactly-once message flow: event + prompt command in one transaction, publish-before-202, flush on a live channel, delivered only on `command_ack`; #375: it reads the durable projection, wakes a stopped agent on a message through the idempotent running intent (`ensureRunning`), and keeps a cap-refused message as an undelivered outbox row), `bus.ts` (the in-process per-session publish/subscribe seam behind `SessionBus`, replaced by #271 behind the same interface) and `stream.ts` (the SSE stream: subscribe-before-backlog, `seq` de-duplication, `Last-Event-ID`/`?after=` resume, 15 s keep-alive, per-agent/per-user caps, revocation/shutdown final `revoked` frame). `index.ts` binds the stores and the API slice. The chat view (#359, `apps/frontend/src/chat/`) drives these routes and is mounted by `AgentPage` (#361); the sessions list and history UI is #362; #362 adds `retention.ts` (the hourly bounded content-expiry sweep: `deleteSessionContent` per session under the `'ajrt'` advisory lock, the cutoff re-checked in the delete transaction, a failed id excluded for the rest of the tick, counts-only log) and the first-user-message title write, which rides the message transaction and never overwrites a supplied title. #376 adds the connect-time resume: after the resume acks, one synthesized `session_load` (catalog `sessionResume`) or `session_new` with `continuesFrom` continues the most recently active session, the outbox drain waits for that command's ack (30 s, then fail-open), and a `started` carrying `continuesFrom` replaces the stored harness id through `replaceHarnessSession`. #379 adds `files.ts` (the file-transfer broker: one transfer at a time per agent, chunked frames over the live channel with a 4-chunk download window and per-frame socket flush, capability from `hello.features`, one `file.upload` audit line per committed upload with sizes and counts only) and the three `/files` routes (list, download, raw-body upload) in `routes.ts`. |
+| `sessions/` | #353/#355 — the session layer. `channel.ts` owns `/agent-channel/<agentId>` (bearer verified as `sha256` against `agent_channel_keys` before the handshake; hello protocol 1, one live channel per agent (4414), a foreign agent `hello` closes 4413, an event for a session this agent does not have or whose content retention deleted answers a per-session `revoked` frame (#362), 256 KiB frame and token-bucket caps (4411/4412), resume acks and the at-least-once outbox flush; `command_ack` is agent-scoped), `channel-credential.ts` mints/rotates the `aj-channel-<agentId>` provider (console host + port, `/agent-channel/**`, `SESSION_CHANNEL_BINARIES`, `inference_capable: false`; hash-only row, migration `021`), `registry.ts` tracks live channels and (#373) the connected-since stamp supervision reads. #355 adds `routes.ts` (the eight-route authenticated session API: list/create/events/stream/messages/cancel/permission decision plus #362's owner-only session DELETE — 204, one `session.delete` audit line with ids only, per-session stream revocation and the per-session channel `revoked` frame; the list blanks `title` for non-owner admins and every content route answers `403 admin_metadata_only`; ADR-011 404s), `service.ts` (the exactly-once message flow: event + prompt command in one transaction, publish-before-202, flush on a live channel, delivered only on `command_ack`; #375: it reads the durable projection, wakes a stopped agent on a message through the idempotent running intent (`ensureRunning`), and keeps a cap-refused message as an undelivered outbox row), `bus.ts` (the in-process per-session publish/subscribe seam behind `SessionBus`, replaced by #271 behind the same interface) and `stream.ts` (the SSE stream: subscribe-before-backlog, `seq` de-duplication, `Last-Event-ID`/`?after=` resume, 15 s keep-alive, per-agent/per-user caps, revocation/shutdown final `revoked` frame). `index.ts` binds the stores and the API slice. The chat view (#359, `apps/frontend/src/chat/`) drives these routes and is mounted by `AgentPage` (#361); the sessions list and history UI is #362; #362 adds `retention.ts` (the hourly bounded content-expiry sweep: `deleteSessionContent` per session under the `'ajrt'` advisory lock, the cutoff re-checked in the delete transaction, a failed id excluded for the rest of the tick, counts-only log; the same tick also runs the #390 `channel_notifications` retention purge, independent of the bot and of the session setting) and the first-user-message title write, which rides the message transaction and never overwrites a supplied title. #376 adds the connect-time resume: after the resume acks, one synthesized `session_load` (catalog `sessionResume`) or `session_new` with `continuesFrom` continues the most recently active session, the outbox drain waits for that command's ack (30 s, then fail-open), and a `started` carrying `continuesFrom` replaces the stored harness id through `replaceHarnessSession`. #379 adds `files.ts` (the file-transfer broker: one transfer at a time per agent, chunked frames over the live channel with a 4-chunk download window and per-frame socket flush, capability from `hello.features`, one `file.upload` audit line per committed upload with sizes and counts only) and the three `/files` routes (list, download, raw-body upload) in `routes.ts`. |
 | `term/` | The `/term/:agentId` surface on the one raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake; the ticket consume is bounded at 2 s and fails closed with the raw 401, #101; #374's in-process attachment registry feeds the per-agent cap and the idle evidence) (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness's effective catalog `defaultCommand` — else the compiled `HARNESS_CLI` word — on first attach (#69, in the agent's `HOME`, #81; #198), re-asserting the stored words and falling back (one warning per bootstrap; the presence tier never reads the row — its manifest logs carry counts and the `shell_panes` diagnostic only) on an unusable value (the shared `agents/presence/shell-commands.ts` tables also name the words the read path refuses); the live-revocation registry (`revocation.ts`, #150) |
 | `admin/` | Catalog — the four CRUD routes (create only for a key the boot seed does not own, delete refused while agents reference it, #90/#199), the admin-only `updatedBy` provenance (#194) and a `profileTemplate` change that regenerates that harness's existing credential profiles in the same PUT (#191) — global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas (the six per-user limits/settings, #94/#143/#374: the three caps plus the chat/terminal idle periods and the keep-running cap), and the Administration page's cross-owner *Kept volumes* panel (its routes live in `agents/`, #143) |
+| `usage/` | #388 — usage metering: the route-facing store seam, the date/body validation and the two read routes plus the internal ingest route; SQL in `db/stores/usage-store.ts`. Counts only (invariant 9). |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
-| `maas-proxy/` | The translating proxy's own entrypoint (#230, #125): `maas-proxy.ts` boots a second Fastify instance (no DB, gateway, auth plugin or SPA) that serves `GET /health`, `POST /maas/v1/messages` and `POST /maas/v1/responses` only. `transform.ts` hoists inline `role:"system"` entries into the top-level `system` field (original bytes when nothing is hoisted); `responses-request.ts` translates a Responses request into one chat request; `responses-stream.ts` translates chat SSE into Responses SSE with exactly one terminal event; `server.ts` owns both routes' gates, the shared in-flight counter and the responses path's 60 s stream-idle bound. Bearer pass-through, no credential persisted; see § Inference wiring and deployment.md § MaaS translating proxy |
+| `maas-proxy/` | The translating proxy's own entrypoint (#230, #125): `maas-proxy.ts` boots a second Fastify instance (no DB, gateway, auth plugin or SPA) that serves `GET /health`, `POST /maas/v1/messages` and `POST /maas/v1/responses` only. `transform.ts` hoists inline `role:"system"` entries into the top-level `system` field (original bytes when nothing is hoisted); `responses-request.ts` translates a Responses request into one chat request; `responses-stream.ts` translates chat SSE into Responses SSE with exactly one terminal event; `server.ts` owns both routes' gates, the shared in-flight counter and the responses path's 60 s stream-idle bound, and #388's counts-only usage sniffing (messages JSON/SSE, the translator's captured usage) with a bounded in-memory day/model aggregate flushed every 15 s to the console's internal route. Bearer pass-through, no credential persisted; see § Inference wiring and deployment.md § MaaS translating proxy |
+| `token-service/` | #389 — the GitHub App token service (ADR-020): a second entrypoint of the console image (`token-service.ts`) that mints installation tokens from an App key mounted in one Kubernetes Secret and delivers them into one provider instance (`createProvider`/`updateProvider` + `credentialExpirationTimes`), renewing before expiry; no DB, no console API; the sandbox only ever holds the provider placeholder. |
 
 Implemented today (M7 + M6 onward; the current phase lives in
 `docs/project/status.md`): `gateway/`, `db/`
@@ -703,6 +720,45 @@ refused), a size cap in both directions and a temp-directory + rename import
 through the verified target descriptor. There are no storage snapshots, no
 `VolumeSnapshotClass` and no ReadWriteMany volume in this path.
 
+## Short-lived GitHub tokens (#389)
+
+An agent that works around the clock cannot use a static token whose owner
+must rotate it: a GitHub App installation token expires within an hour by
+GitHub's own rule. The token service (`token-service/`, ADR-020) is the
+**only** holder of the Apps' private keys: a second Deployment of the console
+image, one replica, no database, no Kubernetes API access, no Service, no
+Route, whose one existing Secret is mounted at `tokenService.keyDir` and read
+into memory at boot. The keys and every minted token are registered with the
+credential log scrubber; neither ever reaches a chart value, an env value, the
+database, a sandbox spec or a log line.
+
+The loop is per **connection** (one GitHub App installation): mint an RS256
+App JWT, exchange it at `POST /app/installations/{id}/access_tokens`, deliver
+the ≤1 h token into one OpenShell provider instance under the configured
+credential-key names with `credentialExpirationTimes` = GitHub's `expires_at`
+(`createProvider` the first time, `updateProvider` in place afterwards), then
+re-mint when at most `tokenService.renewBeforeMs` remain; each connection has
+its own wake-up shortened to its renewal point and the loader refuses a lead
+below twice the poll. Each connection is isolated: one failure is logged with
+its fixed code and retried on the next poll without touching the others, and a
+slow delivery for one never delays another.
+
+Ownership is split by design (ADR-012): the token service owns the credential
+value, the console owns the **binding** — an admin registers the instance
+(`POST /api/admin/shared-providers`) and an owner attaches it
+(`PUT /api/agents/:id/shared-providers`), unchanged. The sandbox only ever
+holds the provider placeholder (`openshell:resolve:env:<NAME>`).
+`tokenService.profile` selects the OpenShell profile id (default
+`github-https`) and each connection's `credentialKeys` (default
+`["GIT_TOKEN"]`) can deliver the same token under up to four env-var names, so
+`git` and the API can use different names without a second credential.
+
+Revocation is expiry: removing a connection from the boot-fixed chart config
+and rolling the Deployment stops renewals, and the last token dies at GitHub's
+`expires_at` (≤60 min). Deleting the provider instance is the immediate cut;
+the supervisor snapshot's live-cut behaviour is unverified. Live verification
+is owner-gated and OWED (deployment.md § GitHub App token service).
+
 ## Audit logging
 
 Every audited route writes exactly one structured `audit` line after its
@@ -718,6 +774,16 @@ delegated bearer request adds `via` (the calling client's `azp`, #364) and
 always binds `admin: false`. A refusal
 that committed nothing emits nothing: its answer and its existing warn/error
 lines stand.
+The Telegram channel adds five audited events (#390): `channel.link_code`
+`{agentId}`, `channel.link_claim` `{claimId, agentId, userSub,
+telegramUserId}`, `channel.link_confirm` `{agentId, claimId,
+telegramUserId}`, `channel.link_deny` `{agentId, claimId}` and
+`channel.unlink` `{agentId, linkId}` (only when the DELETE removed a row).
+The service claim's line carries the gate's service actor binding
+(`actor: 'service:telegram-channel'`, `admin: false`, `via:
+'telegram-channel'`). The code, the bot token, the service token, the
+Telegram username and every message never enter a line (invariants 3 and 9).
+
 A **committed** mutation whose live half failed still audits — the durable
 write is the thing being recorded: `network.revoke` (the stored row is
 deleted before the apply, so the revocation is durable even when the sandbox
@@ -778,14 +844,21 @@ cannot lose the line; and the shared-providers PUT writes
 | `memory.remote.set` | `PUT /api/agents/:id/memory-remote` | `agentId`, `haveUrl`, `haveCredential`, `outcome` (never the URL) |
 | `memory.remote.push` | `POST /api/agents/:id/memory-remote/push` | `agentId`, `haveUrl`, `haveCredential`, `outcome` |
 
-Six unsafe routes are deliberately **not** audited (two route exemptions
+Seven unsafe routes are deliberately **not** audited (three route exemptions
 plus the four-row transport class of #113):
 
 | Route | Why |
 |---|---|
 | `POST /api/auth/logout` | Session teardown with no target and no durable change; a public route, so it carries no actor binding. |
 | `POST /api/agents/:id/term/ticket` | Not a write: a bounded (30/min/user) single-use ticket whose attach re-authorizes at the upgrade. |
+| `POST /internal/usage/maas` | #388 internal metering ingest: a system-to-system caller outside `/api` with no user actor; counts and ids only, idempotent on the batch id. The proxy's own `maas-proxy usage flush` line (counts/status only) is the trail. |
 | the four unsafe `/apps/:agentId/*` methods | #113 transport pass-through: a body the console never parses is forwarded to agent-controlled code; there is no console state to name without interpreting it, and its path/query/body are free text. The gateway's own endpoint/request lines are the trail (ADR-015 amendment 2026-11-30). |
+
+The fourth exemption class (the internal usage ingest) is a system-to-system
+caller with no user actor and no content: counts and ids only, idempotent on
+the batch id. The proxy's `maas-proxy usage flush` line carries counts and a
+status, never a body, a bearer or upstream text; it is named in
+`__tests__/audit-coverage.test.ts` like the transport class.
 
 **Never in an audit line** (invariant 3): credential or env values, tokens,
 cookies, session tickets, request bodies, headers, free-text rejection
@@ -793,7 +866,7 @@ reasons or whole `Agent`/config objects — names, keys, ids, counts, booleans
 and outcomes only (`AuditValue` makes an object literal a compile error).
 `__tests__/audit-coverage.test.ts` asserts that every unsafe route
 registered on the console app instance maps to exactly one event or one
-exemption (32 + 6 = 38 today), so a new write route cannot ship silent.
+exemption (38 + 7 = 45 today), so a new write route cannot ship silent.
 `session.permission` has one documented non-route emitter: the permission
 timeout sweeper writes one line per expiry (`option: 'expired'`, no actor
 binding — the sweep has no actor). The reconciler (`reconciler/`, #372) is
@@ -809,6 +882,94 @@ route↔event bijection is unchanged.
 Reads are outside the contract: `GET /api/agents/:id/user-lookup` (#135) is
 a rate-limited, exact-match principal read that commits nothing and writes
 no audit line (`api.md` owns its contract).
+
+## Usage metering (#388)
+
+Admins-first metering (owner decision 2026-12-03): two feeds write ONE
+rollup, `agent_usage_daily` (migration `045-agent-usage.sql`), and the
+Administration page reads it. Counts only (invariant 9): the columns are
+the UTC day, source, agent key/id, owner sub, harness, model, input/output/
+total tokens and turns — no prompt, answer, tool payload, file path or
+request body can land there (the DB integration test pins the exact column
+list).
+
+- **Primary feed (session).** A stored `usage` session event upserts the
+  rollup inside the SAME transaction as the event, in `appendSessionEventTo`'s
+  new-row branch only: a duplicate `host_event_id` rolls the whole
+  transaction back and never reaches the upsert, so replay is exactly-once
+  with no cursor, dedup table or worker. The attribution (`agent_key`,
+  `agent_id`, `owner_sub`, `harness`) comes from a `sessions JOIN agents`
+  read, never from the event payload; the payload contributes only the token
+  counts and the model id (`unknown` when absent). Fractional/negative wire
+  values are truncated and every count is clamped to the bigint-safe maximum
+  (`USAGE_MAX_COUNT`, `Number.MAX_SAFE_INTEGER`) in TypeScript, and the
+  upsert SATURATES every stored accumulation — `LEAST(column +
+  EXCLUDED.column, bound)`, tokens at the safe maximum, `turns` at the
+  PostgreSQL `integer` maximum — so neither a malformed or hostile count (a
+  finite `1e21`, say) nor two individually valid contributions can fail the
+  insert, roll back the event that carried it, or push a stored counter past
+  the documented range; `turns` is the literal 1 (one event = one turn).
+- **Secondary feed (MaaS proxy).** The translating proxy sniffs the upstream
+  body it already relays (messages path: non-streaming JSON and SSE, a
+  passive read that never alters the bytes; responses path: the translator's
+  already-captured usage via a callback — never a second parse), meters only
+  2xx turns, and keeps a bounded in-memory aggregate keyed UTC day + model.
+  Every 15 s and on shutdown it POSTs `{ batchId, counts }` to the console's
+  internal `POST /internal/usage/maas`, authenticated by the mounted file
+  secret. A drained aggregate is split into POST-sized chunks first — at most
+  65,536 bytes of UTF-8 JSON each (`USAGE_INGEST_MAX_BATCH_BYTES`, half the
+  console's 128 KiB parser limit) and each with its own batch id — so a batch
+  can never exceed the body limit and be retried forever; the 256-count cap
+  stays the second bound. Every count is clamped to `USAGE_MAX_COUNT` at the
+  sniffer, the responses callback and the aggregate (a sum included), and the
+  ingest upsert saturates the stored sums the same way (`LEAST`; `turns` at
+  the `integer` maximum), so a hostile finite `1e21` cannot serialize as
+  `1e+21` and be rejected by the parser with a 400, and two individually
+  valid batches cannot overflow a row; the batch id is the retry key: a
+  failed flush is retried unchanged and a duplicate id commits nothing
+  (`{ accepted: 0 }`), so a lost HTTP response cannot double-count.
+  Completion is model-level and
+  **unattributed** (D1: `agent_key = ''`, no agent/owner/harness) — per-agent
+  proxy attribution needs a per-agent proxy URL and is a follow-up.
+- **History after deletion.** `agent_id` is `ON DELETE SET NULL`;
+  `agent_key`/`owner_sub`/`harness` are snapshots, so deleting an agent (or
+  its sessions/events) keeps the metered history. Rollups are NOT subject to
+  session-event content retention.
+- **Reads.** `GET /api/usage` returns the caller's own rows
+  (`owner_sub = session sub`, grouped by day+agent+model) to any session;
+  `GET /api/admin/usage` (administrator) aggregates by user, agent, harness,
+  model or day over at most 366 inclusive days, and includes the
+  unattributed proxy rows only for the model and day groupings where they
+  are meaningful. Both reads are saturation-safe: the admin groupings sum
+  `turns` as `bigint` (never back to `int`) and token sums as `numeric`, and
+  every returned count — own rows included — goes through ONE saturating
+  `Number(text)`-then-clamp converter, so a large durable row or aggregate
+  can never throw a read. The Administration page's *Usage* panel renders
+  the admin read (both themes), with a totals line, a compact proportional
+  bar chart beside the row list (decorative, `aria-hidden`; the list is the
+  accessible rendering), a client-side CSV export and an "unattributed
+  (MaaS proxy)" hint.
+- **Audit.** The internal ingest is the fourth ADR-015 exemption class (a
+  system caller, no user actor, counts only, idempotent): no `audit` line,
+  and the proxy's counts/status-only flush line is the trail.
+- **Residual surface.** The console Service is the edge the public Route
+  terminates, so `POST /internal/usage/maas` is reachable from outside the
+  cluster. The only control is the bearer: at least 32 random bytes, read
+  from the mounted file, compared in constant time; a constant 404 when
+  unconfigured; and a counts/ids-only body with no read primitive, so a
+  leaked secret can forge token counts but can neither read nor write
+  content. Limiting the path to the proxy pod with a NetworkPolicy is the
+  deployment-level hardening, not a code gate.
+- **Configuration.** `usage.ingestSecret.secretName`/`.secretKey` +
+  `usage.mountPath` mount an existing Secret by name into both pods; the
+  env carries only the file PATH (`USAGE_INGEST_SECRET_PATH`, and the
+  proxy's `USAGE_INGEST_URL`). Empty `secretName` (the default) is OFF: the
+  console route answers a constant 404 and the proxy starts no flusher.
+  `USAGE_FLUSH_INTERVAL_MS` is the proxy's compiled 15 s default, not a
+  chart key.
+
+Budgets, caps, alerts, per-agent model allowlists and anything in the users'
+chat UI are explicitly out of scope.
 
 ## Console authentication
 
@@ -873,6 +1034,19 @@ amendment; realm setup in
   credential); off-list routes answer 403 `route_not_delegable` and an
   invalid token 401. With the settings unset the header is ignored exactly
   as before (`api.md` § Authentication).
+  A **third principal** exists for the Telegram channel (#390): the bot
+  presents `Authorization: Jukebox-Channel <token>` (≥43 characters from a
+  mounted Secret, `sha256`-compared with `timingSafeEqual`) and may reach
+  only the three service routes whose registration carries
+  `config.channelService` — matched by route identity, never path text, so
+  a percent-encoded alias is the same route; Fastify's auto HEAD sibling
+  inherits the flag, so the gate refuses HEAD 405 and it cannot advance the
+  feed cursor. Its
+  principal is `service:telegram-channel` with `via: 'telegram-channel'`,
+  it is never an administrator, never upserted into `users`, and the
+  backend resolves the acting user from the link row on every request. An
+  off-list route answers 403 `route_not_delegable`; a wrong token 401.
+  ADR-019 records the threats and residuals.
 - **Websocket** — a shared, single-use, 30 s ticket store: PostgreSQL
   `term_tickets` (migration `016`, `db/stores/term-ticket-store.ts` behind
   `auth/tickets.ts`), so a mint on any replica is consumed on any other and
@@ -908,8 +1082,9 @@ amendment; realm setup in
   residual A): every upgrade carrying a ticket is one indexed `DELETE`
   outside the gate and the rate limits; the bound is the 2 s socket answer
   plus the pool's `statement_timeout`/`query_timeout`. Tickets are shared;
-  `replicaCount: 1` stays because of `#179`'s locks, the per-pod
-  revocation registry and the per-pod socket caps.
+  the locks, revocation and session delivery are shared too (#271,
+  deployment.md § Console topology — the per-pod socket caps remain, and a
+  second replica doubles their total).
 - **Session channel (#353)** — `/agent-channel/<agentId>` is a second raw
   upgrade on the same single listener, outside Fastify's gate. The host's
   `Authorization: Bearer` value is hashed with SHA-256 and compared with
@@ -1124,9 +1299,10 @@ that agent or its own close (there is no timer), while the connect-time
 re-check still governs every new attach. Only an OPEN socket may write:
 frames a peer sends after the bridge's `4403` close frame are dropped
 before the PTY, so ignoring the close grants no extra shell access. The
-registry is in memory per pod: tickets are shared now (#101), but this
-registry and the per-agent/per-user socket caps are still per pod, so
-the console runs one replica.
+registry is in memory per pod: tickets are shared (#101) and a revocation
+now reaches every pod (#271, `access:<agentId>`), but the per-agent/
+per-user socket caps are still per pod, so two replicas double the
+effective cap (deployment.md § Console topology).
 
 The re-check uses the ticket's principal snapshot, so it is live exactly
 for DB-derived entitlements and not for session-derived ones: a removed
@@ -1199,6 +1375,21 @@ of the protocol lives in `term/term.ts`, the client side in
 | `term/Terminal.tsx` | xterm.js host for the agent bridge via `TerminalProps` (`agentId`/`label` + optional `onTitleChange`, #81/#205): mints the per-agent ticket, opens the websocket, forwards keystrokes/resize, and runs an exponential-backoff reconnect state machine on an unexpected close (1 s base, doubling, capped at 15 s, 5 attempts — see § Terminal frame protocol). Fonts (#205): the Herdr stack `'JetBrains Mono', 'Geist Mono', 'Symbols Nerd Font', monospace` (JetBrains Mono primary — DECIDED 2026-11-06), self-hosted woff2 + OFL licences in `assets/fonts/`, loaded via `fonts.css` (imported in `main.tsx` after `patternfly.css`; the #204-round addons import before it made the previously inert `pf-v6-u-*` utilities render); xterm 6.0.0 measures cell metrics at `open()` and never re-measures on its own when webfonts land (`refresh()` repaints with cached dimensions), so the client awaits both metric faces via `document.fonts.load` and then toggles the `fontFamily` option (generic fallback → stack, each value-changing write re-reaches the measurement) followed by a re-fit so the bridge receives corrected geometry — without those webfonts (or before they land) the pane keeps fallback metrics; the OSC 0/2 pane title is forwarded raw to the parent (which sanitizes it). Presentation (#260): the palette is an xterm `ITheme` resolved from PatternFly tokens (`lib/theme.ts` `readTerminalTheme()`, one `var()` chain per slot; an unresolvable slot is omitted so xterm keeps its built-in value) for the applied `pf-v6-theme-dark` class; `App` keeps the single theme state and mounts `ThemeContext`, a flip rewrites `term.options.theme` in place so the emulator, its scrollback and the socket are never recreated, and `useTheme` applies the class in a layout effect so a child's first token read already sees the new theme. A recovered automatic attach clears the `reconnecting` banner on the first output frame of the current socket generation (#159), while the retry budget still resets only on the 15 s window. Limitation: no ligatures — `@xterm/addon-ligatures` parses font files from disk via Node APIs and cannot read bundled woff2 in a Vite SPA (plan review H5/r2 F4), so this build renders no ligatures |
 | `chat/` (`Chat`, `MessageList`, `Message`, `ToolActivity`, `Composer`, `FilesPanel`, `useSessionStream`, `viewModel`, `ApprovalPrompt`) | The chat view (#359): an `EventSource` stream client with a `seq` cursor (dedupe by `seq`, `?after=` on every deliberate reconnect, 1 s→15 s backoff with five attempts, one source per mounted view), the pure fold of the seven shared event kinds into messages, in-place tool activity, a collapsible reasoning row for `kind: 'thinking'` messages, the inline approval prompts (#360): one button per offered permission option, the folded outcome with the deciding user's name (subject fallback) and expiry, and pending network rules through the shared `lib/useNetworkRequests.ts` poll with the same gating and post-decision note as the Configuration tab; a 409 already-answered answer reconnects the stream from the last seq, agent Markdown through `react-markdown` + `remark-gfm` + `rehype-sanitize` (raw HTML dropped, links `target="_blank"` with `rel="noopener noreferrer"`, and a chat-local schema that drops images so agent output cannot beacon a viewer's IP), a keyboard- and screen-reader-usable composer with Cancel, the empty/connecting/waking/error/closed states, a polite live region and pinned autoscroll; no message text in browser storage, the URL or logs. #360 adds the inline approvals, #361 mounts the view in `AgentPage`, #362 adds the session sidebar (`SessionList`: the list, New session, and Delete with a PatternFly confirmation), the stale-list merge guard (a snapshot taken before a create/delete can neither hide a new row nor resurrect a deleted one), and documents the limitation that a reload opens the newest created session (selection is not persisted). #375: a message answered `starting` renders the waking state until the first agent event, the projected error, or the deploy-time wait, with a Retry that starts the agent (the message is already queued, never re-sent); opening the chat on a stopped agent wakes it with one start call. #376 folds a `started` lifecycle event carrying `continuesFrom` into a fixed restart divider at its `seq` ("The agent was restarted here and may not remember the conversation above."); the stored conversation above it is untouched. #379 adds `FilesPanel`: collapsed by default (no request until expanded), uploads `uploads/` sequentially with per-file progress and the effective limits read from `GET /files/list`, lists `uploads/` and `outputs/` with anchor downloads, and refetches when the conversation stores a `file` event. |
 
+| `packages/client-logic/` (#522) | The PatternFly-free client logic both frontends import through subpath exports: `api`, `agentApi`, `agentStore`, `agentValidation`, `sessionApi`, `useNetworkRequests`, `useSessionStream`, `viewModel` and the test fakes (`testing/`). Extracted with `git mv` from `apps/frontend/src/lib` + `chat/`; the classic console imports the package, and the classic chat and terminal UI are frozen at parity. |
+
+**console-next** (#522, M36/S25) is an optional second frontend: a React 19 +
+Vite workspace without PatternFly (ADR-013 exemption scoped to
+`apps/console-next/AGENTS.md`), served at `https://<console host>/next/` from
+its own static nginx image behind a same-host path Route. It is a pure client
+of the existing API — no backend or session-host change — with data themes
+(`public/themes/*.json`, a third mountable from a ConfigMap), a persistent
+sidebar with the *By agent* / *Recent* grouping, chat on the live session
+API, a xterm 6 terminal with its own palette, a Files dock on `uploads/` and
+`outputs/`, a sandboxed HTML preview (`public/sandbox.html`, opaque origin,
+its own CSP) and the bundled examples gallery. Off by default in the chart
+(`consoleNext.*`); the runbook is
+[`../development/console-next-demo.md`](../development/console-next-demo.md).
+
 Login is a single redirect to `/api/auth/login`; the Keycloak code-flow
 callback is handled entirely by the backend (ADR-011), so there is no
 SPA-side OAuth callback route. The SPA never reads or writes the
@@ -1227,6 +1418,14 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   ConfigMap, RBAC for PVC management, and — with the in-cluster database —
   the default-on `agents-jukebox-postgresql` Ingress NetworkPolicy
   admitting 5432/TCP from the console pod only (#100).
+- With `channels.telegram.enabled`, ONE more dial-out Deployment of the
+  console image runs `apps/backend/dist/telegram-bot.js`: a hard-coded
+  singleton (`replicas: 1`, `strategy: Recreate` — Telegram's `getUpdates`
+  is exclusive) with no Service, no Route, no database, no gateway and no
+  ServiceAccount token. Both channel tokens live in one existing Secret;
+  the console projects ONLY the service key, the bot both. The channel is
+  off by default and the rendered object set is byte-identical then
+  (`deployment.md` § Telegram notifications channel).
 - Per-agent PVCs created by the console with the admission labels
   (`openshell.ai/sandbox-attachable=true` + workspace label), on the
   configured class and access mode (`agentVolumes.storageClass`,
@@ -1261,7 +1460,15 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 - Harness images: the shipped defaults for all six harnesses are
   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>:<version>-<run>@sha256:<digest>`,
   built in this repository (`images/<key>`, #398, #357, #378) on the shared
-  base (#397); ocbox and hmbox also carry the session host. All are seeded
+  base (#397); ocbox, hmbox, cxbox (#384), ccbox (#385), qcbox (#386) and
+  ompbox (#387) also carry the session host and its main-process wrapper
+  (contract entry 16, #505); cxbox additionally carries the pinned Codex
+  ACP adapter its `cxbox-session` wrapper execs, ccbox the pinned Claude
+  Code ACP adapter whose Agent SDK child runs the image CLI
+  (`CLAUDE_CODE_EXECUTABLE`; both declare chat), qcbox's qwen
+  speaks ACP itself (`qwen --acp`, no separate adapter), and ompbox's omp
+  speaks ACP itself (`omp acp`) behind the `ompbox-session` wrapper that
+  supplies the model flag a bare `omp acp` lacks — all six declare chat. All are seeded
   from `config.ts` `DEFAULT_HARNESS_CATALOG` (#90) and run as an arbitrary
   uid (#68): per-harness state dirs pre-created 0777 under `/sandbox`
   (hmbox's under the mounted `/sandbox/home`; manifest

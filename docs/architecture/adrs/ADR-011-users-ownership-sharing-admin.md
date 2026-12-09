@@ -391,3 +391,18 @@ caller can read, in one batch per response; a group share is never expanded
 and a failed names read degrades to name-less, never to an error.
 `username` stays non-unique and `sub` stays the only identity key; raw-sub
 sharing remains unchanged.
+
+## Amendment 2026-12-08 (#390) — a third principal: the Telegram channel service credential
+
+Beside the cookie principal and the delegated bearer principal, the console
+recognizes one service principal: the Telegram bot's
+`Authorization: Jukebox-Channel` credential (ADR-019), admitted only on the
+routes whose registration carries `config.channelService` (the service
+allow-list, matched by route identity rather than path text). It is never
+an administrator
+(`via` is set, exactly as for a delegated caller), it is never written to
+`users`, and it resolves the acting user from the owner-confirmed link row
+on every request. The cookie matrix above is unchanged: the channel's own
+routes are `requireOwner` agent routes, so an administrator passes them as
+on every other agent route, while the service claim re-decides the code's
+agent owner with `admin: false`.

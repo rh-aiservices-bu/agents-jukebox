@@ -3770,6 +3770,104 @@ describe('GET /api/agents status projection (#80/#372)', () => {
       await app.close();
     }
   });
+
+  it('#508: the list projects the chat channel phase — allow-listed, unknown drops to null', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const states = agentLifecycleStates([
+      { agent: agentA, status: 'running' },
+      { agent: agentB, status: 'running' },
+    ]);
+    states.set(agentA.id, {
+      ...lifecycleStateFor(agentA, 'running'),
+      channelState: 'connecting',
+    });
+    // A stored value outside the five words must never ride the wire.
+    states.set(agentB.id, {
+      ...lifecycleStateFor(agentB, 'running'),
+      channelState: 'gateway said: boom at /tmp/secret',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      const body = res.json().agents as Array<{
+        id: string;
+        status: string;
+        channelState: unknown;
+      }>;
+      const connecting = body.find((a) => a.id === agentA.id);
+      expect(connecting?.status).toBe('running');
+      expect(connecting?.channelState).toBe('connecting');
+      expect(body.find((a) => a.id === agentB.id)?.channelState).toBeNull();
+      expect(JSON.stringify(body)).not.toContain('boom');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#508: the detail projects the chat channel phase beside errorCode', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const states = agentLifecycleStates([{ agent: agentA, status: 'running' }]);
+    states.set(agentA.id, {
+      ...lifecycleStateFor(agentA, 'running'),
+      channelState: 'connected',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().status).toBe('running');
+      expect(res.json().channelState).toBe('connected');
+
+      // The 20 s grace: the DB's NULL (an absence just began) answers null.
+      states.set(agentA.id, {
+        ...lifecycleStateFor(agentA, 'running'),
+        channelState: null,
+      });
+      const grace = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(grace.json().channelState).toBeNull();
+
+      // The same route drops a legacy/text value to null.
+      states.set(agentA.id, {
+        ...lifecycleStateFor(agentA, 'running'),
+        channelState: 'not a phase word',
+      });
+      const textRes = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(textRes.statusCode).toBe(200);
+      expect(textRes.json().channelState).toBeNull();
+      expect(JSON.stringify(textRes.json())).not.toContain('not a phase word');
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
@@ -6153,6 +6251,12 @@ describe('GET /api/agents/:id/effective-policy session channel (#354)', () => {
   });
 
   it('the default terminal row reports no console host and no console rule', async () => {
+    // ccbox is chat-declared by default (#385): reset it to a terminal row.
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
+    });
     const res = await withSession(
       ctx.app,
       OWNER,
@@ -10240,7 +10344,11 @@ describe('#113 appPath is server-owned', () => {
   });
 
   it('the list route carries appPath only for a web-primary agent (#380)', async () => {
-    await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'web'],
+      exposedPort: 3000,
+      serviceName: 'web',
+    });
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
     const body = res.json() as { agents: Array<Record<string, unknown>> };
@@ -10336,7 +10444,11 @@ describe('#380 list primaryInterface', () => {
   });
 
   it('a web-declared harness row yields web and the proxy path', async () => {
-    await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'web'],
+      exposedPort: 3000,
+      serviceName: 'web',
+    });
     const rows = await listAgents();
     expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
       primaryInterface: 'web',
@@ -10345,6 +10457,11 @@ describe('#380 list primaryInterface', () => {
   });
 
   it('a manual agent with no declaration yields terminal', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
+    });
     const rows = await listAgents();
     expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
       primaryInterface: 'terminal',
@@ -10372,6 +10489,11 @@ describe('#380 list primaryInterface', () => {
   });
 
   it('a recorded chat primary whose harness row does not declare chat degrades to terminal', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
+    });
     const chatAgent = await createOfferingAgent('chat');
     const rows = await listAgents();
     expect(rows.find((row) => row.id === chatAgent.id)).toMatchObject({
@@ -10756,6 +10878,62 @@ describe('manual start setup gate (#369)', () => {
       };
       expect(body.error.code).toBe('setup_incomplete');
       expect(body.missing).toEqual([{ kind: 'connection', name: 'gitlab' }]);
+      expect(runtime.calls.filter((call) => call.op === 'start')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #454 — the manual start gate uses the same resolver as provisioning: a
+  // registration with explicit bindings is not matched by its instance name,
+  // so the offering's `org-gitlab` requirement stays an unresolved binding.
+  it('manual start treats a binding-enabled registration as unresolved by its instance name (#454)', async () => {
+    const store = createMemoryAgentStore();
+    const offering = {
+      connections: [
+        {
+          id: 'gitlab',
+          kind: 'tool',
+          source: 'organization',
+          required: true,
+          bindingRef: 'org-gitlab',
+          description: 'GitLab token',
+        },
+      ],
+    } as unknown as AgentOfferingRelease;
+    const { agentA } = await seedAgentFixture(store, offering);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'org-gitlab',
+      displayName: 'GitLab (bound)',
+      harness: null,
+      hosts: [],
+      envVar: 'ORG_GITLAB_TOKEN',
+      createdBy: 'admin',
+      bindingRefs: ['gitlab-token'],
+    });
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        sharedRegistry: registry,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(409);
+      const body = res.json() as { error: { code: string }; missing: unknown[] };
+      expect(body.error.code).toBe('setup_incomplete');
+      expect(body.missing).toEqual([
+        { kind: 'shared-provider', name: 'org-gitlab', bindingRef: 'org-gitlab' },
+      ]);
       expect(runtime.calls.filter((call) => call.op === 'start')).toHaveLength(0);
     } finally {
       await app.close();

@@ -1,3 +1,5 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+
 import fastifyCookie from '@fastify/cookie';
 import fastifyJwt from '@fastify/jwt';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -67,7 +69,34 @@ function readBearerHeader(header: string | string[] | undefined): {
   return { present: true, token: (match[1] ?? '').trim() };
 }
 
+/** Parses `Authorization: Jukebox-Channel …` (#390). Same contract as
+ *  `readBearerHeader`: `present` separates "no channel scheme" (the cookie
+ *  path is unchanged) from a channel request whose token is empty (which
+ *  fails verification and answers 401). */
+function readChannelHeader(header: string | string[] | undefined): {
+  present: boolean;
+  token: string;
+} {
+  const value = Array.isArray(header) ? header[0] : header;
+  if (typeof value !== 'string') {
+    return { present: false, token: '' };
+  }
+  const match = /^\s*Jukebox-Channel(?:\s+(.*))?$/i.exec(value);
+  if (match === null) {
+    return { present: false, token: '' };
+  }
+  return { present: true, token: (match[1] ?? '').trim() };
+}
+
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+/** #390 gate-1 — Fastify auto-registers HEAD for GET routes. The service
+ *  routes are GET/POST only, and a HEAD on a GET route would run the
+ *  handler (for the feed: advance the per-link cursor) with no body
+ *  returned, so the gate refuses it by route identity. */
+const HEAD_NOT_ALLOWED = {
+  error: { code: 'method_not_allowed', message: 'this route does not serve HEAD' },
+};
 
 /** #113 — the optional third argument of `authenticate`: a document
  *  navigation gets a 302 to the sign-in route instead of the raw 401 JSON
@@ -92,6 +121,14 @@ function isNavigationRequest(request: FastifyRequest): boolean {
 }
 
 declare module 'fastify' {
+  interface FastifyContextConfig {
+    /** #390 — set by the three Telegram channel service route registrations
+     *  (`channels/telegram/service-routes.ts`). The auth gate keys the
+     *  channel-service allow-list on the MATCHED route's flag — route
+     *  identity, never request path text — so an alias the router decodes
+     *  cannot sidestep the check. Absent on every other route and on 404s. */
+    channelService?: boolean;
+  }
   interface FastifyInstance {
     authenticate: (
       request: FastifyRequest,
@@ -136,6 +173,15 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
   const { deps } = opts;
   const routeTable: Array<{ method: string; url: string }> = [];
   app.decorate('authRouteTable', routeTable);
+
+  // #390 — the channel service credential is compared by sha256 with
+  // `timingSafeEqual` (equal-size digests, no length oracle). Absent = the
+  // scheme is not recognized at all.
+  const configuredChannelToken = deps?.config.channelServiceToken;
+  const channelTokenHash =
+    configuredChannelToken === undefined || configuredChannelToken.length === 0
+      ? undefined
+      : createHash('sha256').update(configuredChannelToken, 'utf8').digest();
 
   // #364 round 2 — requests admitted by the delegated bearer path on an
   // allow-listed unsafe route, for the preValidation owner guard below.
@@ -228,6 +274,13 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       normalizedPath = rawPath;
     }
     const routeUrl = request.routeOptions?.url;
+    // #390 gate-1 — the channel-service allow-list is the MATCHED route's
+    // own registration flag, never the request path text: find-my-way
+    // decodes percent-escapes before matching, so an encoded alias
+    // (`…/%66eed`, `link%2Dstatus`) dispatches the same route and must be
+    // judged by identity. A 404 has no route config and is never a service
+    // route.
+    const channelServiceRoute = request.routeOptions?.config?.channelService === true;
 
     const isApi =
       isApiPath(rawPath) ||
@@ -247,6 +300,60 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       PUBLIC_API_ROUTES.has(routeUrl) &&
       rawPath === routeUrl &&
       decodedPath === routeUrl;
+
+    // #390 — the Telegram channel service principal. Load-bearing order
+    // (mirrors the bearer branch below): verify first (401), then the
+    // matched-route allow-list — the route's own `channelService`
+    // registration flag (403 `route_not_delegable`), so every path spelling
+    // the router resolves to the route (percent-encoded aliases included)
+    // and every other route (a 404 included) are judged by identity rather
+    // than path text. The branch returns BEFORE the cookie path
+    // and the Origin rule (a bot has no ambient credential and no browser
+    // Origin), never upserts a user, and never marks the request
+    // `delegatedUnsafe` (the handlers' strict body parsers reject unknown
+    // keys). The principal is never an administrator: `via` is set, so
+    // `isAdmin` answers false.
+    const channel =
+      channelTokenHash === undefined
+        ? { present: false, token: '' }
+        : readChannelHeader(request.headers.authorization);
+    if (channel.present && deps !== undefined && !isPublic) {
+      const presented = createHash('sha256').update(channel.token, 'utf8').digest();
+      if (channelTokenHash === undefined || !timingSafeEqual(presented, channelTokenHash)) {
+        reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
+        return;
+      }
+      if (!channelServiceRoute) {
+        reply.code(403).send({
+          error: {
+            code: 'route_not_delegable',
+            message: 'this route is not available to this service credential',
+          },
+        });
+        return;
+      }
+      if (request.method === 'HEAD') {
+        reply.code(405).header('allow', 'GET').send(HEAD_NOT_ALLOWED);
+        return;
+      }
+      request.user = {
+        sub: 'service:telegram-channel',
+        username: 'telegram-channel',
+        groups: [],
+        exp: 0,
+        iat: 0,
+        via: 'telegram-channel',
+      };
+      const child = request.log.child({
+        actor: 'service:telegram-channel',
+        actorName: 'telegram-channel',
+        admin: false,
+        via: 'telegram-channel',
+      });
+      request.log = child;
+      reply.log = child;
+      return;
+    }
 
     // #364 — the delegated bearer path. On when both settings are
     // configured; a request carrying `Authorization: Bearer …` is then a
@@ -336,6 +443,34 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       }
       await app.authenticate(request, reply);
       if (reply.sent) {
+        return;
+      }
+      // #390 acceptance gate-1 — the channel service routes are NEVER
+      // reachable with an ambient (cookie/bearer) principal: the handlers
+      // take `userSub` from the service principal and treat the asserted
+      // Telegram id as theirs, so a signed-in user must not read the feed,
+      // poll another user's link status or spend a code. Placed after
+      // `authenticate` so an anonymous request keeps its 401. The allow-list
+      // is the matched route's own `channelService` registration flag, so a
+      // percent-encoded alias the router decodes (`…/%66eed`,
+      // `link%2Dstatus`) is refused exactly like the plain path — path text
+      // is never the authority. HEAD is refused first (405): the GET
+      // registrations keep Fastify's auto HEAD sibling, whose matched route
+      // carries the same flag, and running the feed read for a HEAD would
+      // advance the poller cursor with no body. `route_not_delegable` is
+      // this gate's one refusal body for both directions of the
+      // credential/allow-list mismatch.
+      if (channelServiceRoute) {
+        if (request.method === 'HEAD') {
+          reply.code(405).header('allow', 'GET').send(HEAD_NOT_ALLOWED);
+          return;
+        }
+        reply.code(403).send({
+          error: {
+            code: 'route_not_delegable',
+            message: 'this route requires the channel service credential',
+          },
+        });
         return;
       }
       // #194 — one child logger per session-bearing request: every line a

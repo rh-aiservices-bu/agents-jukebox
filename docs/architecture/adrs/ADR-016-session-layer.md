@@ -229,3 +229,88 @@ at hello with `skill_install_unsupported` for a skills agent and still
 accepted for a no-skill agent. The first task is delivered as an ordinary
 `prompt` after the same confirmation (ADR-017 § 7), never as a new
 command.
+
+## Amendment (2026-12-08, #505 — the image owns the start; §7 implemented)
+
+§7's image-entrypoint start is implemented through the platform's actual
+hook: `SandboxSpec.command`, the canonical main process the sandbox
+supervisor launches once (the pod's PID 1 stays OpenShell's runtime, so an
+image `ENTRYPOINT`/`CMD` could never own it). For a chat-composed sandbox
+the create/recreate spec now carries the frozen argv
+`['/bin/sh', '-c', SESSION_HOST_MAIN_SCRIPT]`, whose script runs
+`/usr/local/bin/jukebox-session-host-main` — a shared file
+(`images/session-host-main`) installed by ocbox and hmbox as contract entry
+16. The wrapper starts the same `jukebox-session-host` tmux host (same
+socket, session and log path) as the supervision literal, so whichever runs
+first, the other's `has-session` is a no-op, and then holds the sandbox
+(`exec sleep`). It is fail-open: a broken start never exits the main
+process, so it surfaces through the reconciler's `session_channel_unavailable`
+bound instead of completing the sandbox. The `sh -c` form is the guard: an
+image that predates the wrapper (or a swapped third-party image) holds the
+sandbox instead of failing provisioning, and the reconciler's existing
+idempotent exec is the fallback — so new console + old image is slower, not
+broken. Terminal-only sandboxes keep `command: []` and pay nothing.
+`restartPolicy` stays `NEVER` (ADR-018): a host crash is healed by the
+reconciler's ensure, never by the gateway replacing the sandbox runtime.
+
+The console records what the CREATE composed in the durable
+`agent_runtime.host_start` (`'image'` = the image wrapper is the composed
+main process, `'exec'` = the pre-#505 empty command; migration 044, written
+only by the accepted composition record and the fail-closed pre-create
+marker, never by an intent/claim/finish/seed/restore). Supervision reads it
+at claim time: a FRESH absence (an exact NULL phase: a fresh composition or
+an intent reset) on an `'image'` row spends a 5 s settle, then one
+idempotent ensure as the fallback; everything else is unchanged — a dropped
+channel (`'connected'`), an unknown phase word and every `'exec'` row keep
+the 20 s grace. The spec is immutable per sandbox and re-executed on wake,
+so a sandbox created by the pre-#505 console keeps `command: []` and the
+`'exec'` marker (grace + exec, unchanged) until an owner recreate composes
+the replacement. No env knob and no chart value: the settle is a compiled
+constant beside the grace.
+
+## Amendment (2026-12-08, #506 — the warm ACP session at hello)
+
+S23 measured 7.033 s from the console's session row to the host's
+`lifecycle started` on ocbox — the harness spawn, ACP `initialize` and
+`session/new`. The host now moves that cost to its channel hello: the first
+`onReady` of an incarnation opens **one** empty ACP session (`initialize` +
+`session/new` with the console path's exact parameters) and the console's
+first `session_new` adopts it instead of paying a second round trip. The
+adoption is host-internal and needs no new frame, feature or protocol
+version: the console still sends the ordinary `session_new`, and the
+ordinary `lifecycle started` event — journaled and sent exactly as today —
+is what binds the console row to the harness session id (`bindHarnessSession`
+is first-wins). A resumed session loads the stored id and leaves the warm
+untouched for the next fresh session; `bindHarness` drops the slot when any
+binding names the warm id, so two console sessions can never share one
+harness session.
+
+Bounds. The warm is an optimisation, never a precondition: one attempt per
+host incarnation (`warmAttempted`; a reconnect is not evidence the harness
+can start), one synchronous claim (two concurrent first opens have exactly
+one winner; the loser issues a normal `session/new`), and an in-flight
+warm-up is awaited, never duplicated. A failed `initialize` or `session/new`
+emits no event, writes no journal line and creates no outbox row — one
+code-only `acp_warm_failed` log, and the console's open falls through to its
+ordinary `session/new` (that is the retry). A harness exit clears the slot
+(`onAcpExit`); a claim additionally requires the creating client and a
+running child, so a stale id is never adopted. `warm` is in memory only and
+is cleared by the claim, the skill discard, a harness exit and `stop()`.
+
+Skills. Before this change the harness process could only start after the
+console's skill gate put every skill file on disk. A warm at hello would
+break that order for a first-generation skills agent, so an `install_skills`
+command received while the warm slot is unclaimed discards it
+(`acp_warm_cancelled`) and stops its client when no console session is bound;
+the first real session then starts a fresh harness exactly as before. The
+discard spends the incarnation's one attempt, so later sessions in that
+incarnation reuse the running harness (no second `initialize`) and the next
+incarnation — with no installs to deliver — warms normally.
+
+Accepted cost: one empty harness session per incarnation when the warm is
+never adopted (no chat, a resume wins and no new session follows, or the
+skill discard). It carries no content, no console row and no event, and ACP
+v1 has no delete request to reap it; the idle sweep and presence are
+untouched because the warm writes no activity. The `started` event for an
+adopted session is indistinguishable from a cold one by design; no console,
+protocol, migration or chart value changes.

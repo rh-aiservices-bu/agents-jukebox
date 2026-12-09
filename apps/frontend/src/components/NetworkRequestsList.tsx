@@ -25,6 +25,8 @@
  * offending fields), while a merely ceiling-blocked row stays approvable
  * by an admin.
  */
+
+import { useNetworkRequests } from '@agents-jukebox/client-logic/useNetworkRequests';
 import {
   NETWORK_REQUEST_REASON_MAX_LENGTH,
   type NetworkRequestsResponse,
@@ -54,7 +56,6 @@ import {
   Timestamp,
 } from '@patternfly/react-core';
 import { useState } from 'react';
-import { useNetworkRequests } from '../lib/useNetworkRequests';
 import {
   ApproveAction,
   endpointText,

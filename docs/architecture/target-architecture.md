@@ -97,10 +97,44 @@ models or API keys. What changes is who we design for first.
 
 ## Where Jukebox is today
 
-Jukebox 0.6.0 is a governed launcher with a terminal attached. One
-console image serves the API, the SPA and the `/term` websocket. Each
-agent is a PostgreSQL row, one OpenShell sandbox and a private volume
-mounted at `/sandbox/home`.
+At 0.10.0 the console is no longer a launcher with a terminal attached: it
+carries the session layer, the chat interface, provision-from-offering,
+delegated identity and the declarative lifecycle this document proposed.
+One console image serves the API, the SPA and the `/term` websocket, and a
+second static frontend (console-next) is served beside it at `/next/` for
+the S25 spike. Each agent is a PostgreSQL row, one OpenShell sandbox and a
+private volume mounted at `/sandbox/home`.
+
+### Shipped at 0.10.0
+
+- **Session layer** (M23, ADR-016): the session host in the harness image
+  (contract entries 15/16), the agent channel, the event store and the
+  session API, with an internal event model and one ACP adapter per
+  harness. All six catalog rows declare chat: `ocbox` and `hmbox` since
+  M23/M27, `cxbox`/`ccbox` through their pinned ACP adapters and
+  `qcbox`/`ompbox` through their own ACP servers.
+- **Chat interface** (M24): streamed turns, tool activity, inline
+  approvals, history after reload, wake on message — beside the terminal,
+  which stays unchanged.
+- **Provision from an offering** (M25, M33, ADR-017): one operation with
+  skills, policy baseline, release provenance, first-task delivery and the
+  setup page; a shared-provider registration carries logical binding refs
+  and a relayed credential links to its connection (M35).
+- **Delegated identity and short-lived tokens**: a client can act for a
+  signed-in user; GitHub App installation tokens expire within the hour
+  (#389, ADR-020).
+- **Declarative lifecycle** (M26): a reconciler on desired state, idle stop
+  for chat and terminal agents, wake on message, save points as a
+  git-versioned memory directory with archive export.
+- **Scale out** (M28): more than one console replica on a cross-pod
+  session bus (#271), admin usage metering (#388, migration 045) and a
+  Telegram notifications channel (#390, ADR-019).
+- **Files and preview**: `uploads/`/`outputs/` with download, and HTML
+  preview only inside a sandboxed frame with network blocked (ADR-012
+  amendment).
+- **console-next** (S25): a second, themeable, chat-first frontend at
+  `/next/`, exempt from ADR-013 for the spike; the verdict is *adopt with
+  changes*, and its follow-ups (#546–#548) are scheduled separately.
 
 ### What stays unchanged
 
@@ -120,12 +154,10 @@ mounted at `/sandbox/home`.
 
 | Gap | Why it matters |
 |---|---|
-| The terminal is the only way to talk to an agent | Non-developers cannot use it, and Record Store offerings such as a research or data-analysis assistant have no usable interface |
-| The platform cannot read the conversation | Presence is inferred from screen contents; there is no history, no exact status, no usage data |
-| `POST /api/agents` accepts name, description, harness and storage | An offering's image, skills, policy baseline and release pin cannot be expressed |
-| Only the browser session cookie is accepted | Artie has no supported way to act for a user |
-| The first task is not delivered | The user describes a need to Artie, then lands on an empty prompt |
-| Lifecycle is manual and imperative | Stop and Start are user actions; in-process locks keep the console at one replica |
+| Artie and Record Store are outside this repository | Provision-from-offering is the contract they call; the concierge itself is a separate project |
+| No budgets or cost controls | Usage is metered per agent; spend limits are not enforced |
+| One session belongs to one user's browser | Per-user sessions inside a shared agent, and namespace-per-user tenancy, stay direction |
+| The web-app interface is a link | An agent with `primaryInterface: web` opens its app in a new tab; embedding is out of scope |
 
 ## Target architecture
 
@@ -581,7 +613,7 @@ flowchart LR
 | 1 Sessions | Session service, event store, session API and a minimal chat for one harness; the terminal is untouched |
 | 2 Offerings | The provision-from-offering operation, delegated identity, release provenance and first-task delivery; a reference client and a console action work end to end |
 | 3 Everyone | The reconciler with idle stop and wake, the Hermes harness and a first non-coding offering, files, the My agents home, save points |
-| 4 Scale out | ACP adapters for the remaining harnesses, more than one console replica, usage metering, short-lived connection tokens, a first messaging channel |
+| 4 Scale out | ACP adapters for the remaining harnesses, more than one console replica, usage metering, short-lived connection tokens, a first messaging channel — **shipped in 0.10.0**, with `ccbox`/`ompbox` chat following their own rows (#385/#387) |
 
 ## Risks and open questions
 

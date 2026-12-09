@@ -142,6 +142,7 @@ it('a *. shared host makes compose throw (the composer fail-loud collect)', asyn
       hosts: ['*.bad'],
       envVar: 'BAD_TOKEN',
       platformEnvConflicts: [],
+      bindingRefs: [],
     },
   ];
   const recompose = createRecompose({

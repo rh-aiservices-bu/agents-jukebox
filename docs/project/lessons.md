@@ -2571,3 +2571,155 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   manifest fetch answered 404 and every `harness-images` build failed at the
   base job. Re-pin to the tag's current index and verify its amd64 member
   (`fa5985a9…` / `c6855b54…` on that date) before a rebuild.
+- **Sandbox DNS maps every name; the proxy denies by host + binary, not by
+  name.** On 0.1.11 a sandbox resolves the console Route to `198.18.0.2`
+  and `example.com` to `198.18.0.5` (`getent hosts`), yet `curl` to either is
+  `Could not connect` — the host is reachable only through a rule admitting
+  the calling binary. A browser row inside a sandbox therefore cannot load
+  the console (its platform rule names the session-host binary only), and
+  widening that rule for a browser would expose `/agent-channel/**` with the
+  channel bearer substituted (substitution is endpoint-scoped, S18). Browser
+  rows run on the workstation browser; #423 records the decision
+  (2026-12-08).
+- **A `git push https://…` connects as `git-remote-http`, not `git`.** git
+  runs its transport helper as a separate process
+  (`GIT_TRACE`: `run_command: git-remote-https …`), and the supervisor
+  matches the **resolved real path** — live OCSF on `aj-dev` (0.9.0,
+  2026-12-08): `DENIED /usr/libexec/git-core/git-remote-http(...) ->
+  github.com:443 [reason:transparent_tcp_policy_denied]` while `curl` to the
+  same host was allowed. A composed rule that lists only the harness's
+  binaries therefore denies a save-point push even though `curl` works.
+  #514 composes one rule for the memory remote's own host/port with
+  `MEMORY_PUSH_BINARIES` (source `memory-remote`), at create/recreate and on
+  `PUT /memory-remote` (live apply); the admin ceiling still applies.
+
+## Telegram Bot API (S24, 2026-12-08)
+
+- **The Bot API host is reachable from the dev container and answers
+  `401 Unauthorized` for a bad token.** `curl
+  https://api.telegram.org/bot123456:invalid/getMe` answered HTTP 401
+  with `{"ok":false,"error_code":401,"description":"Unauthorized"}`
+  (2026-12-08): DNS, TLS and the error shape a channel probe depends on.
+- **Long polling and webhooks are mutually exclusive; updates live at
+  most 24 h.** The API reference (fetched 2026-12-08) states: "There are
+  two mutually exclusive ways of receiving updates for your bot - the
+  getUpdates method on one hand and webhooks on the other"; `getUpdates`
+  "will not work if an outgoing webhook is set up"; the offset must be
+  recalculated after each response; and undelivered updates "will not be
+  kept longer than 24 hours".
+- **Inline `callback_data` is 1-64 bytes and a callback query carries
+  the pressing user.** The `InlineKeyboardButton` field is "1-64 bytes";
+  `CallbackQuery.from` is typed `User` / "Sender". A 32-byte base64url
+  opaque nonce is 43 characters, so it fits without extra fields.
+- **A bot cannot start a conversation.** "Bots can't start conversations
+  with users. A user must either add them to a group or send them a
+  message first" (`core.telegram.org/bots`, fetched 2026-12-08) — a link
+  flow must have the user message the bot first.
+- **Deep-link `start` payloads allow `A-Z, a-z, 0-9, _ and -`, up to 64
+  characters** (`core.telegram.org/bots/features`, fetched 2026-12-08);
+  the same page shows `https://t.me/<bot>?start=<param>` arriving as
+  `/start <param>`.
+- **Bulk sends are throttled at about 30 users/second.** The Bot FAQ
+  (fetched 2026-12-08): "The API will not allow bulk notifications to
+  more than ~30 users per second – if you go over that, you'll start
+  getting 429 errors."
+
+## Console-next and terminal colour (S25, 2026-12-08)
+
+- **A second frontend must share the console's host.** The OIDC
+  `redirect_uri` and the post-login redirect come from one
+  `config.publicUrl` and `aj_session` is host-only
+  (`apps/backend/src/auth/routes.ts:68`, `:240-248`); every unsafe API
+  call and every `/term`/`/apps` upgrade checks `Origin`
+  (`auth/plugin.ts:364-367`, `upgrade.ts:183`). A same-host path Route
+  (`/next`) is the only no-backend-change delivery.
+- **The console's remembered login return is client-side.** It is a React
+  Router `<Navigate>` at `/` (`apps/frontend/src/App.tsx:70-73`,
+  `lib/loginReturn.ts:11-33`), a history change that cannot load
+  `/next/`; a second SPA needs a popup+poll or a one-branch console
+  `window.location.replace` (or a backend `return` parameter) to come
+  back after login.
+- **tmux 3.4 is not configured to pass true colour by default.** No image
+  sets a tmux config, and the default `terminal-features` has no `RGB`
+  (`tmux` 3.4 `options-table.c:405-412`); the host `xterm-256color`
+  terminfo has neither `RGB` nor `Tc` (`infocmp -x`). Check
+  `tmux info | grep -E "RGB|Tc"` in a running agent; if absent, add
+  `set -as terminal-features 'xterm*:RGB'` to a tmux config in
+  `images/base`.
+- **A theme contrast check needs text/fill roles.** The Red Hat theme's
+  accent fill is 2.82:1 and its accent mark 4.03:1 on the background,
+  while its 12 text pairs pass; a blanket all-pairs 4.5:1 check warns on
+  fills and trains people to ignore it. Check the declared text pairs,
+  and validate token values, not only presence (a deep merge only covers
+  missing keys).
+- **A served sandbox shell with its own CSP isolates agent HTML.** An
+  `<iframe sandbox="allow-scripts">` loading `/next/sandbox.html`
+  (served with `sandbox allow-scripts; default-src 'none'; ...`) and
+  written via `document.write` gives an opaque origin: in Chromium
+  `self.origin` is `null`, `parent.document`, `document.cookie`,
+  `fetch('/api/...', {credentials:'include'})` and `top.location` are all
+  blocked, while the report's inline scripts run (S25 prototype).
+- **cxbox chat needs two facts the terminal hid.** (2026-12-09, #384) The
+  Codex ACP adapter (`@zed-industries/codex-acp`) refuses `session/new` with
+  `-32000 Authentication required` until the client sends `authenticate
+  {methodId:'codex-api-key'}` after `initialize`; the env var alone is not
+  enough. Codex also needs `$HOME/.codex/config.toml` with
+  `model_provider=maas`, `[model_providers.maas] base_url` from
+  `JUKEBOX_ANTHROPIC_BASE_URL` (fallback `JUKEBOX_LLM_BASE_URL`),
+  `env_key=CODEX_API_KEY`, `wire_api=responses` — the `cxbox-session`
+  wrapper writes it references-only and never overwrites an existing file.
+  Its permission request offers ONE option `{optionId:'approved', kind:
+  'allow_once'}` (deny is the client's `cancelled` outcome), `session/load`
+  answers `{modes,configOptions}` without a `sessionId`, and `usage_update`
+  carries context-window used/size, not tokens. Record:
+  `logs/m28/384-wire2/`.
+- **A platform provider's binaries live on the gateway profile, not only in
+  the console.** (2026-12-09, #384) After a `HARNESS_BINARIES` change the
+  console's composed rules are current, but a host bound to a platform
+  provider (the MaaS endpoints) is gated by the PROVIDER profile's
+  `binaries:` list, refreshed only by
+  `./infra/dev-install/install.sh -p <params> profiles` (this updated
+  `m8-cxbox-codex-maas`). `credential-profiles` does not cover platform
+  providers (it reported `updated 0`). A sandbox's policy is fixed at
+  create, so the visible proof is a FRESH agent after the refresh; an
+  existing sandbox keeps the old allowlist forever.
+- **The Claude Agent SDK's interactive CLI can stall where the CLI itself
+  answers.** (2026-12-09, #385) `claude-code-acp@0.16.2` (Agent SDK 0.2.44,
+  bundled `cli.js` 2.1.44, spawned as `node … cli.js` via
+  `executable: process.execPath`) yields only `system init` and no model turn
+  for 60 s under the MaaS proxy, while the image's own `claude` answers the
+  same env in ~10 s (`-p` text and `--output-format stream-json`). The
+  adapter's only auth method is `claude-login` (no env-var method, so no
+  `authenticate` step), `session/new` returns models/modes and no
+  `configOptions`, and its permission kinds are standard
+  (`allow_always`/`allow_once`/`reject_once`). A chat row must not be
+  declared until that mismatch is resolved; the egress list for it needs
+  node (`/usr/bin/node-24`, `/usr/local/bin/node`) plus
+  `/usr/local/lib/node_modules/@zed-industries/**`. Evidence:
+  `logs/m28/385-wire/`.
+- **qwen is its own ACP server, and its file writes go through the client.**
+  (2026-12-09, #386) `qwen --acp` (qwen-code 0.29.6) speaks ACP directly:
+  `initialize` reports one authMethod `openai` (an env-var method — no
+  `authenticate` call), `session/new` answers `{sessionId,
+  _meta.generatedUi}`, `session/prompt` streams `agent_message_chunk` with
+  usage under `_meta`, `tool_call`/`tool_call_update` with the standard
+  kinds, a CLIENT `fs/write_text_file` request for file writes (so no
+  `session/request_permission` for them; shell tools may still ask) and
+  `stopReason` `end_turn`/`cancelled`; `session/load` answers modes. Its
+  egress set is already node (`/usr/bin/node-24`, `/usr/local/bin/node`)
+  plus `/usr/local/lib/node_modules/@qwen-code/**`, so the allowlist needs
+  no change. Record: `logs/m28/386-wire/`.
+- **omp's ACP server needs the model flag, and its file writes go through
+  the client.** (2026-12-09, #387) `omp acp` alone answers `end_turn` with no
+  frames — omp selects no model unless `--model` is given, so the catalog
+  command is the `ompbox-session` wrapper running `omp --allow-home --model
+  "aiand/$JUKEBOX_LLM_MODEL" acp` (the terminal shim's form; the catalog
+  cannot expand the env). `initialize` reports one authMethod, `agent`
+  ("Use existing local credentials" — the provider env is present, so no
+  `authenticate` call), `session/new` answers `{sessionId,
+  configOptions:[mode]}` with `currentValue:'default'`, `session/load`
+  reports `default` as "Standard ACP headless mode" (no other mode to pick,
+  so no `session/set_mode`), file writes arrive as a CLIENT
+  `fs/write_text_file` request (the host already answers it), `usage_update`
+  carries context-window used/size and `stopReason` is
+  `end_turn`/`cancelled`. Record: `logs/m28/387-wire/`.

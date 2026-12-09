@@ -5,9 +5,11 @@ import {
   bindQuotasStore,
   bindSharedRegistryStore,
 } from './admin/index.js';
+import { decideAgentAccess } from './agents/access.js';
 import { deriveDeleteBudgetMs } from './agents/delete-budget.js';
 import {
   bindAgentStore,
+  configureAgentLockPool,
   createAgentAccess,
   createAgentRuntime,
   createAgentVolumes,
@@ -28,6 +30,12 @@ import {
   createTicketStore,
   loadAuthConfig,
 } from './auth/index.js';
+import {
+  bindTelegramChannelStore,
+  loadTelegramChannelConfig,
+  purgeExpiredChannelNotifications,
+  TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT,
+} from './channels/telegram/index.js';
 import {
   DEFAULT_HARNESS_CATALOG,
   loadConfig,
@@ -55,7 +63,9 @@ import {
   createPool,
   getAgent,
   getAgentStatus,
+  getAgentWithShares,
   getProvisionRequest,
+  getUser,
   holdsProvisionAttempt,
   insertProvisionRequestIfAbsent,
   listAgentSkillInstalls,
@@ -75,6 +85,12 @@ import {
   upsertSession,
   verifyConnection,
 } from './db/index.js';
+import {
+  clearMemoryRemote,
+  getMemoryRemote,
+  recordPushOutcome,
+  setMemoryRemote,
+} from './db/stores/memory-remote-store.js';
 import { createGatewayClient } from './gateway/client.js';
 import { relayEndpointPath } from './launch/inference-env.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
@@ -96,6 +112,7 @@ import {
   bindSessionPermissionStore,
   bindSessionRetention,
   bindSessionStores,
+  type CrossPodWire,
   channelProviderName,
   createChannelRegistry,
   createPermissionSweeper,
@@ -108,12 +125,16 @@ import {
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
 import { createTermAttachments } from './term/attachments.js';
+import { bindUsageStore } from './usage/index.js';
 
 async function run(): Promise<void> {
   const config = loadConfig(process.env);
   // Load the auth config BEFORE connecting the pool so a misconfigured
   // AUTH_* leg fails fast, before any network I/O.
   const authConfig = loadAuthConfig(process.env);
+  // #390 — fail-fast, before any network I/O: undefined = the channel is off
+  // and no channel route registers.
+  const telegramChannel = loadTelegramChannelConfig(process.env);
   const agentVolumeConfig = loadAgentVolumeConfig(process.env);
   const agentLimits = loadAgentLimits(process.env);
   const agentRuntimeConfig = loadAgentRuntimeConfig(process.env);
@@ -123,6 +144,9 @@ async function run(): Promise<void> {
   const shutdownConfig = loadShutdownConfig(process.env);
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
+  // #271 — configuration/delete writes serialize across replicas on a
+  // PostgreSQL advisory lock (the in-process chain stays the DB-free path).
+  configureAgentLockPool(db);
   // #367 — offering provisioning: one resolver (with the configured approved
   // sources) and the idempotency ledger the from-offering route binds.
   const offerings = createOfferings(config.offerings ?? DEFAULT_OFFERINGS_CONFIG);
@@ -182,6 +206,8 @@ async function run(): Promise<void> {
   // #94 — the quotas singleton: shared by the agent caps, the quota routes
   // and the admin write.
   const quotasStore = bindQuotasStore(db);
+  // #388 — the usage rollup: the two read routes and the internal ingest.
+  const usageStore = bindUsageStore(db);
   // #87 — the credential relay: built once, passed to both the routes block
   // and the runtime's `listCredentialProviders`.
   const credentialStore = bindCredentialStore(db);
@@ -196,8 +222,12 @@ async function run(): Promise<void> {
   // decision route, the sweeper and the channel all read: the in-process
   // event bus and the live-channel registry (built once, not per surface).
   const sessionPermissions = bindSessionPermissionStore(db);
-  const sessionBus = createSessionBus();
+  // #271 — app.ts builds the Postgres bus and the cluster registry from
+  // `crossPod` (it owns their LISTEN connections' lifetime) and reports
+  // both through this object; the locals below are only the fallback for a
+  // test app without the seam.
   const channelRegistry = createChannelRegistry();
+  const crossPodWire: CrossPodWire = {};
   // #374 — the one in-process terminal-attachment registry: the term routes'
   // per-agent cap/bookkeeping and the idle sweep's evidence read.
   const termAttachments = createTermAttachments();
@@ -248,6 +278,17 @@ async function run(): Promise<void> {
   // runtime's intent methods; the reconciler claims/seeds through the same
   // bound store.
   const agentRuntimeStore = bindAgentRuntimeStore(db);
+  // #514 — the ONE memory-remote store: the runtime/recompose compose the
+  // push endpoint from it, `createApp` receives the same instance for the
+  // routes and the channel's hello config.
+  const memoryRemoteStore = {
+    get: (agentId: string) => getMemoryRemote(db, agentId),
+    set: (agentId: string, input: { url: string; credentialName: string | null }) =>
+      setMemoryRemote(db, agentId, input),
+    clear: (agentId: string) => clearMemoryRemote(db, agentId),
+    record: (agentId: string, outcome: { at: Date; errorCode: string | null }) =>
+      recordPushOutcome(db, agentId, outcome),
+  };
   // #372 — the reconciler's wake signal, same late-binding shape as
   // `runtimeWarn`: the runtime is built before the loop exists.
   let reconcilerSignal = (): void => {};
@@ -285,6 +326,8 @@ async function run(): Promise<void> {
     // #372 — the intent writes and the runtime row; the reconciler shares
     // the same bound store.
     runtimeStore: agentRuntimeStore,
+    // #514 — the push endpoint the create policy must admit.
+    memoryRemote: { get: (agentId: string) => memoryRemoteStore.get(agentId) },
     // #372 — the loop's wake signal (repointed after the loop is built).
     notify: () => reconcilerSignal(),
     // #148 — dereference the late-bound sink per call, never a captured
@@ -339,6 +382,8 @@ async function run(): Promise<void> {
     networkGlobalAllow: config.networkGlobalAllow,
     networkCeiling,
     sharedRegistry: sharedRegistryStore,
+    // #514 — the push endpoint rides every live apply.
+    memoryRemote: { get: (agentId: string) => memoryRemoteStore.get(agentId) },
     // #354 — the platform rule / console-host drop match the create compose.
     getHarness: (harness) => harnessStore.getHarness(harness),
     sessionChannel: { publicOrigin: authConfig.publicOrigin },
@@ -359,6 +404,11 @@ async function run(): Promise<void> {
   const credentialSharedEnv = await readSharedEnv(config, undefined, { requireConfigMap: true });
   const credentialEndpointPathFor = (harness: Harness): string =>
     relayEndpointPath(harness, credentialSharedEnv);
+  // #514 — the memory-remote live apply, late-bound exactly like
+  // `runtimeWarn`: the app (and its logger) exists only after `createApp`.
+  // The PUT route calls through this closure, so a remote set on a RUNNING
+  // agent gets its push rule without a recreate.
+  let applyMemoryRemotePolicy = async (_agentId: string): Promise<void> => {};
   const app = await createApp({
     term: { gateway, config, attachments: termAttachments },
     agents: {
@@ -529,7 +579,13 @@ async function run(): Promise<void> {
     sessions: {
       ...sessionStores,
       api: sessionApiStores,
-      bus: sessionBus,
+      // #514 — the shared row store + the late-bound live apply below.
+      memoryRemote: memoryRemoteStore,
+      applyMemoryRemotePolicy: (agentId: string) => applyMemoryRemotePolicy(agentId),
+      // #271 — the app builds the cross-pod bus, the cluster registry and
+      // the LISTEN connections over this pool, and hands them back through
+      // `wire` for the reconciler and the sweeper below.
+      crossPod: { pool: db, wire: crossPodWire },
       registry: channelRegistry,
       permissions: sessionPermissions,
       // #361 — the session presence tier: the channel writes it on a stored
@@ -567,6 +623,41 @@ async function run(): Promise<void> {
         maxPerUser: config.sessionMaxStreamsPerUser ?? SESSION_MAX_STREAMS_PER_USER_DEFAULT,
       },
     },
+    // #390 — the Telegram notifications channel. Undefined (the default)
+    // registers nothing; the chart's `channels.telegram.enabled=false` keeps
+    // TELEGRAM_CHANNEL_MODE unset. The service claim re-decides the code's
+    // agent owner through the SAME `decideAgentAccess` table the cookie
+    // routes use, with `admin: false` and `requireOwner: true` (ADR-019).
+    ...(telegramChannel === undefined
+      ? {}
+      : {
+          channels: {
+            telegram: {
+              store: bindTelegramChannelStore(db, telegramChannel.notificationsRetentionDays),
+              consoleBaseUrl: authConfig.publicUrl,
+              authorizeAgentOwner: async (agentId: string, userSub: string) =>
+                decideAgentAccess(
+                  await getAgentWithShares(db, agentId),
+                  {
+                    sub: userSub,
+                    groups: (await getUser(db, userSub))?.groups ?? [],
+                    admin: false,
+                  },
+                  { requireOwner: true },
+                ),
+              ...(telegramChannel.botUsername === undefined
+                ? {}
+                : { botUsername: telegramChannel.botUsername }),
+            },
+          },
+        }),
+    // #388 — the two read routes and the internal MaaS-proxy ingest. The
+    // ingest secret is the boot-read file CONTENT (never logged); absent =
+    // the route answers 404 and the proxy's flusher never starts.
+    usage: {
+      store: usageStore,
+      ...(config.usageIngestSecret === undefined ? {} : { ingestSecret: config.usageIngestSecret }),
+    },
     staticDir: config.staticDir,
     db,
     // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a
@@ -588,6 +679,16 @@ async function run(): Promise<void> {
   // #148 — the app exists now, so the runtime's warnings go through the pino
   // logger and its #87 credential scrubber for the rest of the process.
   runtimeWarn = (message) => app.log.warn(message);
+  applyMemoryRemotePolicy = async (agentId) => {
+    const outcome = await policyPushRecompose.andApply(
+      app.log,
+      '#514 memory remote push policy',
+      agentId,
+    );
+    if (outcome.kind === 'apply-failed') {
+      throw outcome.error;
+    }
+  };
   // #372 — the reconciler: one loop, leases in PostgreSQL. `start()`
   // schedules the first tick; until the durable seed marker is set, each tick
   // sweeps the gateway and seeds every agent that lacks a runtime row before
@@ -603,7 +704,9 @@ async function run(): Promise<void> {
     runtime: agentRuntime,
     // #373 — the same registry the channel endpoint writes; supervision reads
     // a live channel as proof that no exec is needed (in-process read).
-    channels: channelRegistry,
+    // #271 — the cluster wrapper: its `requestDrain` also tells the pod that
+    // holds a channel elsewhere (the reconcile step may run on this pod).
+    channels: crossPodWire.registry ?? channelRegistry,
     // #374 — the idle rule's inputs and its ONE system-actor line (ADR-015
     // amendment): `auditSystem` writes `actor: 'system'` last, once per
     // committed guarded stop, never on a retry or an observation.
@@ -641,8 +744,8 @@ async function run(): Promise<void> {
   // line with option `expired` per expiry (the documented non-route emitter).
   const permissionSweeper = createPermissionSweeper({
     stores: sessionPermissions,
-    bus: sessionBus,
-    channels: channelRegistry,
+    bus: crossPodWire.bus ?? createSessionBus(),
+    channels: crossPodWire.registry ?? channelRegistry,
     timeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
     log: app.log,
     audit: (fields) => auditLog(app.log, AUDIT_EVENTS.sessionPermission, fields),
@@ -653,6 +756,18 @@ async function run(): Promise<void> {
   const retentionSweeper = createRetentionSweeper({
     ...bindSessionRetention(db),
     retentionDays: config.sessionRetentionDays,
+    // #390 — the Telegram notification projection's bound rides this tick.
+    // The bot's feed read purges too, but it stops running when the channel
+    // is switched off (no bot Deployment, no unlink route) while linked
+    // agents keep writing rows; this purge is the guarantee. Its own days
+    // (the channel's setting, default 7 when the channel has never been
+    // enabled), independent of the session-retention setting.
+    notifications: {
+      retentionDays:
+        telegramChannel?.notificationsRetentionDays ??
+        TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT,
+      purge: (days) => purgeExpiredChannelNotifications(db, days),
+    },
     log: app.log,
   });
   retentionSweeper.start();

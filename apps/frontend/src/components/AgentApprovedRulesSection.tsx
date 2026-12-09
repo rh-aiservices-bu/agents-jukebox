@@ -14,6 +14,13 @@
  * with that source: #177 keeps a credential-declared host provenance-only,
  * so the copy says "declared", never "reachable by".
  */
+
+import {
+  listAgentApprovedRules,
+  mapApprovedRuleError,
+  revokeApprovedRule,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { AgentApprovedRule, EffectiveNetworkHost } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -45,8 +52,6 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { listAgentApprovedRules, mapApprovedRuleError, revokeApprovedRule } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
 
 export interface AgentApprovedRulesSectionProps {
   agentId: string;
@@ -103,6 +108,8 @@ const SOURCE_LABELS: Record<EffectiveNetworkHost['sources'][number], string> = {
   credential: 'a relayed credential',
   approved: 'approved',
   advisor: 'policy advisor',
+  // #514 — the owner's save-point remote (the push rule's host).
+  'memory-remote': 'save-point push remote',
   // #354 — the console's own session-channel endpoint (not removable).
   platform: 'platform (console channel)',
 };

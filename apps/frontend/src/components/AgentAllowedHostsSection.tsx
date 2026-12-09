@@ -5,6 +5,8 @@
  * disabled with a tooltip and a blocked accessible name; adding a blocked
  * host is allowed (the user may not know yet — the backend is the gate).
  */
+
+import { validateConfigHost } from '@agents-jukebox/client-logic/agentValidation';
 import type { EffectiveNetworkHost, Harness } from '@agents-jukebox/shared';
 import {
   Button,
@@ -20,7 +22,6 @@ import {
 } from '@patternfly/react-core';
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
 import { useRef, useState } from 'react';
-import { validateConfigHost } from '../lib/agentValidation';
 
 export interface AgentAllowedHostsSectionProps {
   harness: Harness;

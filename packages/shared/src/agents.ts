@@ -209,6 +209,32 @@ export const AGENTS_LIST_MAX = 500;
 /** #380 — the surface `Open` leads to on the Agents home card. */
 export type AgentPrimaryInterface = 'chat' | 'terminal' | 'web';
 
+// #508 (M37) — the resettable chat-channel supervision phase the reconciler
+// records (`agent_runtime.channel_state`, written at
+// `apps/backend/src/reconciler/loop.ts`): NULL = an absence just began (the
+// 20 s grace is running), `connecting` = the grace elapsed / an ensure is
+// due, `connected` = a live channel was recorded, `disconnected` = an ensure
+// ran and a recheck is due, `unavailable` = the supervision bound, `none` =
+// not a chat composition. The wire carries these five words only.
+export const AGENT_CHANNEL_STATES = [
+  'connecting',
+  'connected',
+  'disconnected',
+  'unavailable',
+  'none',
+] as const;
+export type AgentChannelState = (typeof AGENT_CHANNEL_STATES)[number];
+
+/** #508 — the only `channel_state` shape that may ride the agent wire (the
+ *  `wireErrorCode` rule): one of the five words, else `null`. A stored value
+ *  outside the allow-list is dropped, so no text and no future phase word
+ *  reaches the SPA; `null` (the DB's "absence just began") stays `null`. */
+export function wireChannelState(value: string | null | undefined): AgentChannelState | null {
+  return typeof value === 'string' && (AGENT_CHANNEL_STATES as readonly string[]).includes(value)
+    ? (value as AgentChannelState)
+    : null;
+}
+
 export interface AgentSummary extends Agent {
   status: AgentStatus;
   role: AgentRole;
@@ -228,6 +254,14 @@ export interface AgentSummary extends Agent {
   // code ONLY — never gateway text, never a path or a secret. Absent = no
   // recorded failure.
   errorCode?: string | null;
+  // #508 (M37) — the reconciler's chat-channel phase, so the SPA can show a
+  // "connecting" chat state between `running` and the channel being ready
+  // (S23: the 20 s grace is otherwise invisible). Set on the two aggregate
+  // reads (`GET /api/agents` and `GET /api/agents/:id`) beside `errorCode`
+  // and allow-listed on read (`wireChannelState`); the lifecycle answers
+  // omit it, like `errorCode`. Absent/null = no phase recorded (an absence
+  // just began, or the read degraded) — never text.
+  channelState?: AgentChannelState | null;
   // #374 — the idle-stop projection. All optional/additive so old fixtures
   // and call sites compile: `stopReason` = `'idle'` after a platform idle
   // stop (the UI word is "Sleeping"); `idleStopAt` = the warning deadline
@@ -377,6 +411,11 @@ export interface AgentCredential {
   envVar: string; // placeholder env var the harness sees
   hosts: string[]; // exact hostnames, lowercase
   createdAt: string; // ISO
+  /** #455 — the offering connection this credential satisfies, when linked.
+   *  Absent for a row created before migration 040 or an unlinked one (the
+   *  setup computation then keeps the name-equals-connection-id convention
+   *  as the fallback). */
+  connectionId?: string;
   /** #191 — present on the LIST response when the derivation ran: `true` = the
    *  live platform profile no longer matches the current regeneration (drifted
    *  or missing), so the credential cannot work and the user must replace it
@@ -391,4 +430,8 @@ export interface CreateCredentialRequest {
   envVar: string;
   hosts: string[];
   value: string; // write-only; never in any response type
+  /** #455 — optional explicit link to a declared user connection of the
+   *  agent's offering. The route refuses an unknown or organization
+   *  connection (`invalid_connection_link`). */
+  connectionId?: string;
 }

@@ -1406,11 +1406,21 @@ describe('#354 harness session declaration', () => {
   });
 
   it('PUT chat over a stored empty command -> 400; clearing the command under stored chat -> 400; a terminal row may clear', async () => {
-    // qcbox is terminal with an empty command: declaring chat alone fails.
+    // Start from a terminal row with an empty command (ccbox is chat-declared
+    // by default, so reset it first): declaring chat alone fails.
+    const reset = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { interfaces: ['terminal'], sessionCommand: [] },
+    });
+    expect(reset.statusCode).toBe(200);
     const chatOnly = await withSession(
       ctx.app,
       TEST_ADMIN,
-    )({ method: 'PUT', url: '/api/admin/harnesses/qcbox', payload: { interfaces: ['chat'] } });
+    )({ method: 'PUT', url: '/api/admin/harnesses/ccbox', payload: { interfaces: ['chat'] } });
     expect(chatOnly.statusCode).toBe(400);
     expectErrorBody(chatOnly.json(), 'invalid_session_command');
 
@@ -1420,14 +1430,14 @@ describe('#354 harness session declaration', () => {
       TEST_ADMIN,
     )({
       method: 'PUT',
-      url: '/api/admin/harnesses/qcbox',
+      url: '/api/admin/harnesses/ccbox',
       payload: { interfaces: ['terminal', 'chat'], sessionCommand: ['opencode', 'acp'] },
     });
     expect(declared.statusCode).toBe(200);
     const cleared = await withSession(
       ctx.app,
       TEST_ADMIN,
-    )({ method: 'PUT', url: '/api/admin/harnesses/qcbox', payload: { sessionCommand: [] } });
+    )({ method: 'PUT', url: '/api/admin/harnesses/ccbox', payload: { sessionCommand: [] } });
     expect(cleared.statusCode).toBe(400);
     expectErrorBody(cleared.json(), 'invalid_session_command');
 
@@ -1438,7 +1448,7 @@ describe('#354 harness session declaration', () => {
       TEST_ADMIN,
     )({
       method: 'PUT',
-      url: '/api/admin/harnesses/qcbox',
+      url: '/api/admin/harnesses/ccbox',
       payload: { interfaces: ['terminal'], sessionCommand: [] },
     });
     expect(off.statusCode).toBe(200);

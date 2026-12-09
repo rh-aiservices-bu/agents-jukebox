@@ -8,7 +8,11 @@
 // than re-exporting symbols no one imports from here.
 
 export { createAgentAccess } from './access.js';
-export { type AgentLockConfig, loadAgentLockConfig } from './agent-lock.js';
+export {
+  type AgentLockConfig,
+  configureAgentLockPool,
+  loadAgentLockConfig,
+} from './agent-lock.js';
 export { type AgentLimits, loadAgentLimits } from './limits.js';
 export {
   createPendingNetworkRequestCounts,

@@ -17,11 +17,14 @@ import {
   HARNESS_CLI,
   HARNESS_NAMES,
   HARNESS_STATE_DIRS,
+  SESSION_HOST_MAIN_PATH,
+  SESSION_HOST_PATH,
 } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const CONTRACT_CHECK = join(__dirname, '..', '..', '..', '..', 'images', 'contract-check.sh');
+const IMAGES = join(__dirname, '..', '..', '..', '..', 'images');
+const CONTRACT_CHECK = join(IMAGES, 'contract-check.sh');
 
 interface Row {
   readonly cli: string;
@@ -89,5 +92,35 @@ describe('harness image contract table (#397)', () => {
         ...HARNESS_BINARIES[harness],
       ]);
     }
+  });
+});
+
+// #505 — the image start wrapper is one file shared by the six
+// session-host carriers' Containerfiles (ocbox, hmbox, cxbox, ccbox, qcbox,
+// ompbox) and the executable contract; a one-sided edit must fail here, not
+// in a published image.
+describe('session-host main wrapper (#505)', () => {
+  const wrapper = readFileSync(join(IMAGES, 'session-host-main'), 'utf8');
+
+  it('is installed at SESSION_HOST_MAIN_PATH by every carrier', () => {
+    for (const key of ['ocbox', 'hmbox', 'cxbox', 'ccbox', 'qcbox', 'ompbox']) {
+      const containerfile = readFileSync(join(IMAGES, key, 'Containerfile'), 'utf8');
+      expect(containerfile, key).toContain(
+        `COPY images/session-host-main ${SESSION_HOST_MAIN_PATH}`,
+      );
+      expect(containerfile, key).toContain(`chmod 0755 ${SESSION_HOST_MAIN_PATH}`);
+    }
+  });
+
+  it('the contract check looks for the same shared path', () => {
+    expect(readFileSync(CONTRACT_CHECK, 'utf8')).toContain(
+      `SESSION_HOST_MAIN=${SESSION_HOST_MAIN_PATH}`,
+    );
+  });
+
+  it('the wrapper starts the session host it is paired with and holds the sandbox', () => {
+    expect(wrapper).toContain('new-session -d -s host');
+    expect(wrapper).toContain(`${SESSION_HOST_PATH} \\`);
+    expect(wrapper).toContain('exec sleep');
   });
 });

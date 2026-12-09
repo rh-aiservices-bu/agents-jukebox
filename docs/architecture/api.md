@@ -57,6 +57,45 @@ unsafe requests. When a request carries both the session cookie and an
 ignored. With the two settings unset the bearer path is off: every
 `Authorization: Bearer` header is ignored, exactly as before.
 
+**Telegram channel service credential (#390).** When the console is
+configured with `TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH` (chart
+`channels.telegram.enabled`), the Telegram bot authenticates with
+`Authorization: Jukebox-Channel <token>` on exactly three reviewed service
+routes (each registration carries `config.channelService: true`; the gate
+matches the route, never the request path text):
+
+| Route | What the bot can do |
+|---|---|
+| `POST /api/channels/telegram/service/link-claims` | claim a one-time link code for the sending Telegram account |
+| `GET /api/channels/telegram/service/link-status` | read whether one Telegram account has a link or an unexpired pending claim |
+| `GET /api/channels/telegram/service/feed` | read the content-free notification feed |
+
+The token is at least 43 characters (32 random bytes in base64) from the
+existing Secret `channels.telegram.existingSecret` / `serviceTokenKey`; both
+sides `sha256`-hash it and compare with `timingSafeEqual`, so there is no
+length oracle and no credential value in a chart value, a database row or a
+log line. A wrong or absent token answers 401 `unauthenticated`; a valid
+token on any route whose registration does not carry the flag — a 404, or
+even the channel's own cookie routes — answers 403 `route_not_delegable`.
+Because the allow-list is the matched route's identity, a percent-encoded
+alias the router decodes (`…/%66eed`, `link%2Dstatus`) is the same route:
+the service credential reaches the handler, and every refusal below applies
+to every spelling of the path. Fastify's auto HEAD sibling for the two GET
+service routes inherits the same flag, so the gate refuses HEAD with 405
+`method_not_allowed`: a HEAD can never run the feed read that advances the
+poller cursor. The rule holds in the other
+direction too: a session cookie (owner, stranger or administrator alike) on
+a service route answers 403 `route_not_delegable`, so only the service
+principal reaches the three handlers — the matched-route check runs after
+the session is verified, so an anonymous request still answers 401.
+The principal is `service:telegram-channel` with `via: 'telegram-channel'`,
+never an administrator (`isAdmin` answers false for any `via`), never a
+console session and never upserted into `users`; a channel request carries
+no browser Origin, so the Origin rule does not apply. The backend resolves
+the acting user from the link row on every request (ADR-019). With the env
+unset the scheme is not recognized and every request without a cookie
+answers 401.
+
 ## Conventions
 
 Every route below requires the session cookie unless [§ Authentication](#authentication)
@@ -69,10 +108,15 @@ audited unsafe route writes exactly one structured `audit` line after its
 commit — on its success path, or on a committed-then-502 path
 (`network.revoke`; the config PUT's failed live apply; the recreate's failed
 create after the generation bump). A post-commit failure that pre-empts the
-line is a bug (#275), not a sanctioned exception. The vocabulary is 25
-events plus the two documented exemptions (logout, term-ticket mint); a
-refusal that committed nothing emits nothing; see
-[`overview.md`](overview.md#audit-logging).
+line is a bug (#275), not a sanctioned exception. The vocabulary is the
+`AUDIT_EVENTS` table (44 events today) plus the named exemptions (logout,
+term-ticket mint, the internal usage ingest below); a refusal that committed
+nothing emits nothing; see [`overview.md`](overview.md#audit-logging).
+
+The one system-to-system unsafe route outside the actor model is the
+internal usage ingest (`POST /internal/usage/maas`): no user actor, counts
+only, no content; it is a named exemption in
+`apps/backend/src/__tests__/audit-coverage.test.ts` (ADR-015).
 
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
@@ -130,6 +174,13 @@ them, whatever groups their token carries — their caller is resolved with
 `admin: false`, so the admin-only `owner` filter and the non-owner-admin
 role are unreachable.
 
+**The Telegram channel routes are owner-gated** through the same table with
+`requireOwner: true`, so an administrator passes exactly as on every other
+agent route while the SPA hides the section from non-owners; the channel's
+service claim re-decides the code's agent owner through the same table with
+`admin: false` and is never an administrator (§
+[Telegram channel](#telegram-channel-390)).
+
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
 `PUT /api/agents/:id/config`, `POST /api/agents/:id/credentials`,
@@ -184,6 +235,17 @@ Who: any session. Returns the agents the caller may see as the
 `error` (e.g. `session_channel_unavailable`, the session-host supervision
 bound). A fixed lowercase code only — a stored value that is not one is
 dropped (`null`), so no content ever rides the wire.
+`channelState?` (#508) projects the reconciler's resettable chat-channel
+phase from the same read, beside `errorCode`: `null`/absent = no phase
+recorded (an absence just began — the 20 s grace — or the read degraded);
+`connecting` = the grace elapsed / an ensure is due; `connected` = a live
+channel was recorded; `disconnected` = an ensure ran and a recheck is due;
+`unavailable` = the supervision bound (the projection is `error` then);
+`none` = not a chat composition. It is allow-listed on read like
+`errorCode` — a stored value outside those five words drops to `null`. The
+SPA derives the Chat tab's starting / connecting / ready phase from it plus
+`status` (#508, S23), so a `running` agent whose channel is not up yet shows
+"connecting" instead of offering its start control.
 `ownerName?` (#135) is the owner's `users.username` — the Keycloak
 `preferred_username` snapshot at their last login — resolved in ONE batch
 for the listed agents' owner subs (subs the caller already reads). It is
@@ -481,11 +543,14 @@ and only the channel's confirmation clears the typed error. A same-key
 provision retry uses the same guarded clear: it never removes a typed skill
 failure and keeps answering not-ready until the confirmation row exists. An organization
 connection is satisfied when its `bindingRef` resolves to a registered
-shared provider that is attached to the agent (a missing registration is
-`kind: 'shared-provider'`); a user connection is satisfied when a relayed
-credential whose name is the connection id exists (the agent-credentials
-table has no connection-id column; the reference client uses the
-convention). Names, ids and refs only — never a credential value.
+shared provider that is attached to the agent — the logical `bindingRefs`
+match first, `providerName` second only for a registration with no binding
+names (a pre-041 row; a missing registration is `kind: 'shared-provider'`).
+A user connection is satisfied when a relayed
+credential's `connectionId` equals the connection id (#455, migration 040),
+or — for a pre-040 row with no link — when the credential's name equals the
+connection id (the M25 convention, still used by the reference client).
+Names, ids and refs only — never a credential value.
 
 Errors: 401; 404 `agent_not_found`; 500. A plain agent created the old way
 answers `{ ready: true, missing: [] }`.
@@ -496,7 +561,8 @@ state (#369 r8): a satisfied one (a user connection with no missing entry, or
 an organization binding with no `shared-provider`/`binding` entry) renders
 read-only "Ready" with its name and kind; a missing user connection opens the
 shared credential form with the connection id as its prefilled read-only name
-and posts the existing `POST /api/agents/:id/credentials` body (`envVar`,
+and posts the existing `POST /api/agents/:id/credentials` body with the
+connection id in `connectionId` (#455; `envVar`,
 `hosts`, `value` — the value never echoes); an unattached or unregistered
 organization binding shows its provider/binding copy with no form. Other
 missing kinds (a provider attach failure, a host write, a network opening, a
@@ -517,7 +583,9 @@ Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })
 Success: 200 `AgentDetail`. The detail may also carry `presence`
 (M12 #201, the same three-state contract as the list above), `errorCode`
 (#373, the durable fixed code word behind a projected `error`, as on the
-list) and `appPath` (#113/#380 — the `/apps/<id>/` proxy path when the
+list), `channelState` (#508, the resettable chat-channel phase, the same
+five-word allow-listed contract as the list) and `appPath` (#113/#380 — the
+`/apps/<id>/` proxy path when the
 agent's harness declares an exposure, `null` otherwise; the list sets it
 only for a `web` primary). The
 `shares` list is returned in full
@@ -1191,6 +1259,22 @@ to push; the console answers only when the configured remote's name and URL
 both match, so a remote the owner changed meanwhile never lends an older URL
 a newer credential (a mismatch returns no value and the push reports
 `credential_unavailable`).
+
+**Push egress (#514).** The composed sandbox policy carries one rule for the
+remote's own host/port with git's HTTPS helper
+(`MEMORY_PUSH_BINARIES`: `/usr/libexec/git-core/git-remote-http`, its `https`
+name and `/usr/bin/git` — the supervisor matches the resolved real path, so
+git's separate transport process is the binary to name) and nothing else; the
+rule's provenance is `memory-remote` in the effective-policy report. The
+admin ceiling still decides: a remote host outside it is reported
+`blockedByAdmin` and composes no rule (the push then fails `network`). A
+remote naming the console's own host, or a host that cannot be represented,
+is dropped and reported like a bad approved row — never thrown, so a stored
+row cannot brick the next create; endpoint exclusivity holds for this source
+too. The
+rule is composed at create/recreate and live-applied when `PUT /memory-remote`
+changes the remote, so a running agent does not need a recreate. An
+`ssh`/scp remote composes no rule: the relayed value is HTTP basic auth only.
 
 **Archives.** One directory under the home travels as a ustar stream over
 the #379 file channel (`file_export` → `file_export_begin` → chunks →
@@ -1873,8 +1957,17 @@ Errors: 401; 404 `agent_not_found`; 500.
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
 — authorization precedes validation.
 
-Request JSON: `{ name, envVar, hosts[], value }`
-(`CreateCredentialRequest`). `name` follows
+Request JSON: `{ name, envVar, hosts[], value, connectionId? }`
+(`CreateCredentialRequest`). `connectionId` (#455, migration 040) explicitly
+links the credential to a declared `source: 'user'` connection of the
+agent's offering; anything else (an unknown id, an organization connection
+or a non-string) answers `400 invalid_connection_link`. A credential serves
+at most one connection: a second link to the same connection answers
+`409 credential_connection_taken` (the partial unique index on
+`(agent_id, connection_id)`). The response and the list carry `connectionId`
+when linked; a row created before migration 040 keeps `NULL` and is never
+backfilled — the setup computation falls back to the name-equals-connection
+convention for it. `name` follows
 `^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$` — except #369 r4: a name equal to one of
 the agent offering's DECLARED connection ids follows the schema's id pattern
 (`^[a-z][a-z0-9-]{0,62}$`, which may end in `-`), so the setup page's
@@ -2554,6 +2647,82 @@ Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_idle_stop_terminal_minutes` / `invalid_max_keep_running_minutes`;
 500.
 
+### `GET /api/usage` (#388)
+
+Who: any session (the global gate only). The caller's own metering rows —
+the rollup a stored `usage` session event writes inside its own transaction
+(migration `045`) — grouped by UTC day, agent and model. `owner_sub` comes
+from the session sub, never from the request; proxy rows are unattributed
+(`owner_sub IS NULL`) and never appear here.
+
+Query: `from` and `to` required, strict `YYYY-MM-DD`, real calendar dates
+inside PostgreSQL's `date` domain (`0001-01-01` … `9999-12-31`; a year-zero
+day would fail the query), `from <= to`, at most 366 inclusive days.
+
+Success: 200 `UsageResponse` (`packages/shared/src/usage.ts`):
+`{ from, to, groupBy: 'agent', rows, totals }`; each row is
+`{ day, key (the agent id), source: 'session', model, inputTokens,
+outputTokens, totalTokens, turns }`, and `totals` sums the rows with the
+same saturating addition the store uses (`USAGE_MAX_COUNT`).
+
+Errors: 401; 400 `invalid_date_range` (a constant sentence; the input is
+never echoed); 500 (a failed read is fail-loud: an unknown usage number
+would be misleading).
+
+### `GET /api/admin/usage` (#388)
+
+Who: administrator (`preHandler: app.requireAdmin`; 403 `forbidden` before
+any validation, identical for every caller). The same rollup aggregated
+over a range.
+
+Query: `from`/`to` as above; `groupBy` one of `user`, `agent`, `harness`,
+`model`, `day` (absent = `day`). The unattributed `maas-proxy` rows are
+included for `model` and `day` (where they are meaningful) and excluded
+from `user`/`agent`/`harness` (they carry no such key). `agent` rows are
+keyed by the agent id, retained after the agent is deleted. The own route's
+`UsageRow` shape cannot carry a second grouping key, so the admin `day`
+rows carry `day` and the model grouping carries `model` as `key`.
+
+Success: 200 `UsageResponse` with the requested `groupBy`; summed token
+counts and turns.
+
+Errors (check order): 401; 403 `forbidden`; 400 `invalid_date_range` /
+`invalid_group_by`; 500.
+
+### `POST /internal/usage/maas` (#388)
+
+The MaaS proxy's internal ingest — deliberately OUTSIDE `/api`: no session
+cookie applies and there is no user actor. Authentication is a bearer
+compared timing-safely against the content of `USAGE_INGEST_SECRET_PATH`
+(a mounted file; the env carries only the PATH). Unconfigured (no secret)
+answers a constant 404 `not_found`; a missing/wrong bearer answers 401
+`unauthenticated` before the body is parsed. The route reads no request or
+response text, logs no body and writes **no audit line** (the named ADR-015
+exemption; the proxy's counts/status-only flush line is the trail).
+
+Request JSON `UsageIngestRequest`: `{ batchId, counts }` — `batchId` a UUID
+(the retry-idempotency key), `counts` at most 256 entries of
+`{ day, model, inputTokens, outputTokens, totalTokens, turns }` (ids and
+non-negative integer sizes only; model 1..200 chars). The proxy sends one
+aggregate as one or more batches: every POST body is at most 65,536 bytes of
+UTF-8 JSON (`USAGE_INGEST_MAX_BATCH_BYTES`, half this route's 128 KiB parser
+limit) and each chunk carries its own `batchId`, so the 256-entry cap is the
+second bound rather than the only one — a single oversized body can never
+413 and be retried forever. The three token counters are safe non-negative
+integers (at most `Number.MAX_SAFE_INTEGER`, the same maximum the session
+feed's store clamps to); `turns` is additionally clamped to the PostgreSQL
+`integer` maximum (2,147,483,647), so no wire counter can fail the batch's
+insert.
+
+Success: 200 `{ accepted }` — the number of counts applied; `0` means the
+batch id was already delivered (an idempotent success, nothing
+double-counted). Old batch ids are pruned after 7 days.
+
+Errors: 404 `not_found` (unconfigured); 401 `unauthenticated`; 400
+`invalid_body` (a malformed JSON body — the parser's fixed family error; an
+oversized body answers that same constant body at its own 413); 400
+`invalid_usage_ingest_body` (a shape violation); 500.
+
 ### `GET /api/admin/kept-volumes` (#143)
 
 Who: administrator (`preHandler: app.requireAdmin`; 403 `forbidden` before
@@ -2878,14 +3047,18 @@ phase in the same upsert); a connected channel resets it. The composition
 is a durable create/recreate record (`agent_runtime.chat_composed`) and is
 never reset by an intent, so a Start on an existing chat sandbox keeps
 supervision armed; the resettable phase (`channel_state`) decides only the
-schedule, and every absence on a composed sandbox spends a 20 s grace
-before its first ensure. A row without a recorded chat composition — a
+schedule. A fresh absence on an image-started sandbox (`host_start =
+'image'`, migration 044: the create composed the harness image's canonical
+main process that starts the host with the sandbox) spends a 5 s settle,
+and every other absence — a dropped channel, or a pre-#505 `'exec'`
+sandbox — spends a 20 s grace before its first ensure (which is the
+fallback). A row without a recorded chat composition — a
 restore, a refused create, or a seeded legacy row whose catalog declaration
 is missing, disabled or terminal-only — never execs, and
 terminal-only agents are not supervised.
 
-Freshness: the reconciler observes due rows every ~3 s poll and re-observes
-converged/transitional rows every ~5 s / ~2 s, so a listed status is at most
+Freshness: the reconciler observes due rows every ~1 s poll and re-observes
+converged/transitional rows every ~5 s / ~1 s, so a listed status is at most
 roughly one poll + batch latency old; lifecycle mutations write the intent
 immediately and signal the loop (0 ms wait, ADR-018). A failed projection
 read degrades the list to `error` per agent (200); an enforced read (the
@@ -2982,3 +3155,76 @@ the deadline; the guard re-reads the activity stamp, the delivered-prompt
 ack and the attachment registry under the lock, so a warning that is up to
 30 s stale cannot cause a stop during a just-started turn or a just-attached
 terminal.
+
+### Telegram channel (#390)
+
+A per-agent notifications channel (M28 28.5; ADR-019). A link binds
+`(telegram_user_id, user_sub, agent_id)`: one agent may be followed by
+several Telegram accounts and one account may follow several agents of the
+same owner. Every cookie route below resolves the agent first with
+`requireOwner: true`, answers that decision's 404/403 body unchanged, and
+then refuses an administrator who is not the owner with `403
+admin_metadata_only`: link actions are identity management, the owner's
+only (the session family's one owner-only route precedent).
+
+| Method + path | Success | Errors | Rate |
+|---|---|---|---|
+| `POST /api/agents/:id/channels/telegram/link-codes` | 201 `TelegramLinkCode` `{code, expiresAt, botUsername}` | 403 `agent_owner_required` / `admin_metadata_only`, 404 `agent_not_found` | 5 / 10 min |
+| `GET /api/agents/:id/channels/telegram` | 200 `TelegramChannelState` | 403 / 404 as above | 30 / min |
+| `POST /api/agents/:id/channels/telegram/claims/:claimId/confirm` | 200 `{link: TelegramChannelLink}` | 403 as above, 404 `agent_not_found` / `claim_not_found`, 409 `telegram_link_exists` | 30 / min |
+| `POST /api/agents/:id/channels/telegram/claims/:claimId/deny` | 204 | 403 as above, 404 `agent_not_found` / `claim_not_found` | 30 / min |
+| `DELETE /api/agents/:id/channels/telegram/links/:linkId` | 204 | 403 as above, 404 `agent_not_found` / `link_not_found` | 30 / min |
+
+The three service routes (the `Jukebox-Channel` credential above):
+
+| Method + path | Body/query | Success | Errors | Rate |
+|---|---|---|---|---|
+| `POST /api/channels/telegram/service/link-claims` | `{telegramUserId, telegramUsername?, code}` | 200 `{claimId}` | 400 `invalid_body` / `invalid_telegram_user`, 404 `link_code_not_found`, 409 `telegram_link_exists` / `telegram_claim_limit` | 10 / min |
+| `GET /api/channels/telegram/service/link-status` | `?telegramUserId=` | 200 `{pending, linked}` | 400 `invalid_telegram_user` | 30 / min |
+| `GET /api/channels/telegram/service/feed` | `?limit=` (1..100, default 20) | 200 `TelegramFeedResponse` | 400 `invalid_limit` | 60 / min |
+
+`TelegramChannelState` is `{mode: 'notifications', botUsername: string |
+null, links: TelegramChannelLink[], pendingClaims: TelegramPendingClaim[]}`
+(links newest first; at most three unexpired pending claims).
+`TelegramChannelLink` is `{id, telegramUserId, telegramUsername,
+createdAt}`; `TelegramPendingClaim` adds `expiresAt`.
+
+**The link state machine.** The owner mints a 10-character Crockford base32
+code (50 bits; `sha256` at rest only) valid 600 s; a second mint replaces it.
+The user sends the code to the bot in a direct message (never a URL); the
+bot claims it with the service credential, which creates a *pending claim*
+(900 s, one per account per agent, at most three per agent) after the
+backend re-decides the code's agent owner with `admin: false`. The console
+shows the exact Telegram account and the owner confirms or denies it — the
+second identity proof and the anti-forwarding control. Confirming inserts
+the link; denying marks the claim `denied`; unlinking is an immediate
+DELETE. The claim answer is one body for unknown/expired/already-consumed
+codes (`link_code_not_found`), never an oracle.
+
+**The feed** is content-free by construction:
+`{chats: [{telegramUserId, cursor, items: [{kind, notificationId,
+agentId, agentName, sessionId, requestId?, consoleUrl}]}]}` where `kind` is
+`permission_requested` or `turn_finished` and `requestId` is present exactly
+for a permission. A permission whose request row is no longer `requested`
+is filtered out; every link's cursor advances past everything the read
+considered, so delivery is at-most-once (the console is the truth — a crash
+after the cursor advance loses one notification, never duplicates it). The
+projection table has no column that could hold message text, thinking, a
+tool name/input/output, a file path, a session title or a permission
+description. `mode: full` (conversation in and out, approvals over
+Telegram) is not implemented; the chart accepts only `notifications` and the
+bot refuses to boot otherwise. The service credential, its threats and its
+residual risks are ADR-019.
+
+**Retention and attempts.** `channel_notifications` rows past
+`TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS` (1..365, default 7) are
+purged by every feed read and again by the console's hourly retention
+sweep — the latter runs with the channel off and the bot gone, so leftover
+rows never accumulate while links can no longer be removed. The bot refuses
+a sixth code-shaped DM from one Telegram account inside a rolling 10-minute
+window locally (the fixed throttled reply, no console call); that window is
+in-memory and pod-local (the bot is the chart's singleton), so a restart
+forgets it early and the service route's own 10/min bucket remains the
+cross-restart bound. The link-status read re-asserts
+`agents.owner_sub = channel_links.user_sub` exactly as the feed does, so an
+ownership transfer turns both booleans false immediately.

@@ -67,6 +67,12 @@ interface Waiter {
 export function createMemoryBroker(deps: {
   send: (agentId: string, frame: SessionFrame) => boolean;
   log: (fields: { agentId: string; code: string }, message: string) => void;
+  /** #271 — the multi-replica guard: a request/reply operation needs the
+   *  channel on THIS pod, because the host's result frame arrives on the
+   *  pod holding the channel and only that pod's broker has the waiter.
+   *  Another pod answers the operation with the channel-unavailable code
+   *  instead of committing a request whose reply would be dropped. */
+  localChannel?: (agentId: string) => boolean;
   metadataTimeoutMs?: number;
   pushTimeoutMs?: number;
   now?: () => Date;
@@ -124,6 +130,14 @@ export function createMemoryBroker(deps: {
     if (!supported.has(agentId)) {
       return Promise.resolve({ ok: false, code: 'unsupported' });
     }
+    // #271 — the reply lands on the channel pod (see `localChannel`).
+    if (deps.localChannel !== undefined && !deps.localChannel(agentId)) {
+      deps.log(
+        { agentId, code: 'channel_not_local' },
+        'memory operation refused: channel on another pod',
+      );
+      return Promise.resolve({ ok: false, code: 'io' });
+    }
     const busyKey = `${agentId}\u0000${kind}`;
     if (busy.has(busyKey)) {
       return Promise.resolve({ ok: false, code: 'busy' });
@@ -171,9 +185,12 @@ export function createMemoryBroker(deps: {
     abortAgent,
     status: (agentId) => statuses.get(agentId) ?? { ready: false, lastErrorCode: null },
     setRemote: (agentId, remote) => {
-      if (!supported.has(agentId)) {
-        return false;
-      }
+      // #271 — a live host gets the frame only from the pod holding its
+      // channel, and only when it declared `memory` (a host built before
+      // #381 closes the channel on any `memory_remote_set`, channel.ts). On
+      // another pod the row is committed and the host reads it at its next
+      // hello; the frame is never relayed.
+      if (!supported.has(agentId)) return false;
       return deps.send(agentId, {
         type: 'memory_remote_set',
         url: remote?.url ?? null,

@@ -9,6 +9,10 @@
  * the terminal too (no role gate). Sharing tab is owner/admin only
  * (ADR-011 — role gating comes from the API, never computed client-side).
  */
+
+import { getAgent, getAgentSetup } from '@agents-jukebox/client-logic/agentApi';
+import { refresh, useAgents } from '@agents-jukebox/client-logic/agentStore';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
   AGENT_ID_PATTERN,
   type AgentDetail,
@@ -58,19 +62,17 @@ import { AgentPresenceLabel, PRESENCE_KIND_TEXT } from '../components/AgentPrese
 import { AgentSavePointsSection } from '../components/AgentSavePointsSection';
 import { AgentSharingTab } from '../components/AgentSharingTab';
 import { AgentStatusLabel, SLEEPING_COPY } from '../components/AgentStatusLabel';
+import { AgentTelegramChannelSection } from '../components/AgentTelegramChannelSection';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
 import { listEnabledHarnesses } from '../lib/adminApi';
-import { getAgent, getAgentSetup } from '../lib/agentApi';
 import {
   useAgentPresenceNotifications,
   useAgentStatusNotifications,
 } from '../lib/agentNotifications';
-import { refresh, useAgents } from '../lib/agentStore';
 import { AGENT_TAB_QUERY_PARAM, type AgentTab, parseAgentTab } from '../lib/agentTabs';
-import { ApiError } from '../lib/api';
 import { markSeen } from '../lib/presenceSeen';
 import { Terminal } from '../term/Terminal';
 import './AgentPage.css';
@@ -525,6 +527,11 @@ export function AgentPage() {
   // the list cap the detail's own read stands in).
   const status = liveStatus ?? agent.status;
   const errorCode = (storeSummary !== undefined ? storeSummary.errorCode : agent.errorCode) ?? null;
+  // #508 — the chat channel phase follows the same source as its status; a
+  // present summary's own `null` (an absence just began) is meaningful and
+  // must not be replaced by the detail's stale value.
+  const channelState =
+    (storeSummary !== undefined ? storeSummary.channelState : agent.channelState) ?? null;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
   // #380 acceptance — the one selection, derived here instead of applied by a
   // later effect: PF 6 mounts and retains the first active tab, so any commit
@@ -740,6 +747,7 @@ export function AgentPage() {
                 <Chat
                   agentId={agent.id}
                   agentStatus={status}
+                  channelState={channelState}
                   wakeOnOpen={agent.role !== 'admin'}
                   canDelete={agent.role === 'owner'}
                 />
@@ -828,6 +836,11 @@ export function AgentPage() {
                     setView({ kind: 'ready', agent: { ...agent, keepRunningUntil: until } })
                   }
                 />
+                {/* #390 — the Telegram notifications channel: owner-only by
+                    presentation (the backend's requireOwner routes are the
+                    gate). The section hides itself when the channel is off
+                    (404). */}
+                {agent.role === 'owner' && <AgentTelegramChannelSection agentId={agent.id} />}
                 {(agent.role === 'owner' || agent.role === 'shared') && (
                   <AgentSavePointsSection agentId={agent.id} role={agent.role} />
                 )}

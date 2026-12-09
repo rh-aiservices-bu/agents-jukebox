@@ -31,7 +31,7 @@ docker run --rm --user 1000790000:0 <ref> /usr/local/bin/contract-check.sh base
 
 # harness stage (a harness image)
 docker run --rm --user 1000790000:0 -e JUKEBOX_HARNESS=qcbox \
-  -e JUKEBOX_HARNESS_VERSION=0.25.3 <ref> /usr/local/bin/contract-check.sh harness
+  -e JUKEBOX_HARNESS_VERSION=0.29.6 <ref> /usr/local/bin/contract-check.sh harness
 
 # browser stage (a browser variant of a harness image, #415)
 docker run --rm --user 1000790000:0 -e JUKEBOX_HARNESS=ompbox \
@@ -51,9 +51,21 @@ so a one-sided harness edit fails CI instead of shipping a lying image.
 The published base (`agents-jukebox-images/base`) satisfies entries 1, 2,
 4, 6, 7, 8 and 9 for every harness. A harness image adds its CLI, its
 state directories and the manifest (entries 3 and 5); the ompbox image
-also pre-bakes its tree-sitter grammars (entry 10); the ocbox image also
-carries the session host (entry 15), copied from the digest-pinned #352
-image. Nothing else from the desktop-integration world (clipboard, audio,
+also pre-bakes its tree-sitter grammars (entry 10); ocbox, hmbox, cxbox,
+ccbox, qcbox and ompbox carry the session host (entry 15), copied from the
+digest-pinned #352 image, and the same six install the session-host
+main wrapper (entry 16, #505). The cxbox image also carries the pinned Codex ACP
+adapter and its `cxbox-session` launch wrapper (#384); the ccbox image carries
+the pinned Claude Code ACP adapter (#385) with `CLAUDE_CODE_EXECUTABLE` pinned
+to its own CLI — the adapter's Agent SDK bundled `cli.js` stalls under the MaaS
+proxy while the CLI answers — and declares chat with
+`sessionCommand: ['/usr/local/bin/claude-code-acp']`; the qcbox
+image carries no separate adapter because qwen itself is the ACP server
+(`qwen --acp`, #386); the ompbox image carries no adapter either — omp is its
+own ACP server (`omp acp`), its `ompbox-session` wrapper supplies the
+model flag a bare `omp acp` lacks, and the row declares chat behind that
+wrapper (#387). No adapter is a contract entry. Nothing else from the
+desktop-integration world (clipboard, audio,
 display, firewall scripts, Podman launcher). The base never creates `/sandbox/home` — that
 is the agent-volume mount the driver creates — and never creates
 `/home/coder`.
@@ -63,7 +75,7 @@ Stage map (one line per entry, in `images/contract-check.sh`):
 | Stage | Entries |
 |---|---|
 | `base` | 1, 2, 4, 6, 7, 8, 9 |
-| `harness` | base + 3, 5 + 10 (ompbox only) + 15 (ocbox, hmbox) + the negative browser check |
+| `harness` | base + 3, 5 + 10 (ompbox only) + 15, 16 (ocbox, hmbox, cxbox, ccbox, qcbox, ompbox) + the negative browser check |
 | `browser` | base + 3, 5 + 10 (ompbox only) + 11, 12, 13, 14 |
 
 ## Browser variant (#415)
@@ -116,7 +128,7 @@ key's chat/session declaration. The compiled default stays the plain pin.
 | 1 | Arbitrary non-root uid, no fixed home | Every path a session needs is readable and executable by an arbitrary high uid; nothing depends on uid 0, a passwd entry or `/home/coder`; `/sandbox` is root-owned 0755. | `docs/project/lessons.md:269-272` (`restricted-v2`: arbitrary uid, non-root), `docs/project/lessons.md:395-403` (the `/home/coder` failure and the image-level fix) | `check_nonroot`: uid != 0, `/home/coder` absent, `stat -c %a /sandbox` is 755. |
 | 2 | `HOME` supplied by the console | The login shell keeps an injected `HOME` — the console sets it to `/sandbox/home`, the agent-volume mount — and nothing needs an image-owned home. | `apps/backend/src/agents/runtime.ts:232,258-259` (`composeAgentEnvironment` forces `HOME`), `apps/backend/src/driver-config.ts:12` (`AGENT_HOME_MOUNT_PATH`), `docs/architecture/overview.md:303` | `check_home`: `bash -lc 'printf %s "$HOME"'` echoes the supplied temp home; every harness CLI probe also runs with that `HOME`. |
 | 3 | Per-harness state dirs and the manifest | A harness image pre-creates each `HARNESS_STATE_DIRS` path as a 0777 directory under `/sandbox`, and lists exactly those paths, one per line, in `/etc/codebox/sandbox-state-dirs`. `/sandbox` itself stays 0755. hmbox's path lives under the agent volume (`/sandbox/home/.hermes`): the image copy exists for this check only, `hmbox-init` recreates it in the volume before the harness starts, and `/sandbox` is already granted hierarchically by the filesystem policy. | `packages/shared/src/index.ts:24`, `apps/backend/src/policy/filesystem.ts:75-76`, `docs/project/lessons.md:409-412` | `check_state_dirs`: manifest lines deep-equal the table row, every dir is 0777 and writable by the sandbox uid (probe file); `check_nonroot` pins `/sandbox` 0755. |
-| 4 | tmux, `pipe-pane` tap, usable `/dev/pts` | tmux >= 3.3a starts a detached session as the sandbox uid, allocates a pty and records pane output through `pipe-pane`; `/dev/pts/ptmx` exists. | `apps/backend/src/term/bootstrap.ts:297-318`, `apps/backend/src/agents/presence/collector.ts:110`, `apps/backend/src/policy/filesystem.ts:80-83`, `docs/architecture/overview.md:86` | `check_tmux`: version >= 3.3a, `/dev/pts/ptmx`, then a real session + `pipe-pane` tap + `send-keys` round trip on a private socket under the temp home. |
+| 4 | tmux, `pipe-pane` tap, usable `/dev/pts` | tmux >= 3.3a starts a detached session as the sandbox uid, allocates a pty and records pane output through `pipe-pane`; `/dev/pts/ptmx` exists. The image also copies `images/base/tmux.conf`, which appends `xterm*:RGB` to `terminal-features`, so the browser's xterm 6 receives 24-bit colour instead of tmux's default 256-colour downgrade (S25); `check_tmux` asserts the file exists and names the feature. | `apps/backend/src/term/bootstrap.ts:297-318`, `apps/backend/src/agents/presence/collector.ts:110`, `apps/backend/src/policy/filesystem.ts:80-83`, `docs/architecture/overview.md:86` | `check_tmux`: version >= 3.3a, `/dev/pts/ptmx`, then a real session + `pipe-pane` tap + `send-keys` round trip on a private socket under the temp home. |
 | 5 | Harness CLI word and exact binary paths | `HARNESS_CLI[key]` is installed at `/usr/local/bin/<cli>` and resolves there on `PATH`; every `HARNESS_BINARIES[key]` path exists and is executable (a `/**` entry only requires its prefix directory); the provider profiles' `binaries` lists equal that table. | `packages/shared/src/index.ts:12`, `packages/shared/src/harness-binaries.ts:16-38`, `infra/openshell/profiles/qcbox-qwen.yaml:25-37`, equality pinned by `apps/backend/src/__tests__/profiles-consistency.test.ts:164` | `check_harness`: `/usr/local/bin/<cli>` executable, `command -v` agrees, `--version` succeeds (and contains `JUKEBOX_HARNESS_VERSION` when set), every binary path checked; the drift test pins the table. |
 | 6 | Login shell and `profile.d` defaults | `/bin/bash` exists. `/etc/profile.d/zz-codebox-openshell.sh` is readable and, under `OPENSHELL_SANDBOX`, sets exactly `DISABLE_AUTOUPDATER`, `OPENCODE_DISABLE_AUTOUPDATE`, `PI_CONFIG_FILES`, `PI_NATIVES_DIR` and `CLAUDE_CONFIG_DIR` with `:=`, so an injected value wins. The omp and Qwen configs pin no update checks and no nested sandbox. | `apps/backend/src/term/bootstrap.ts:11,283`, `docs/project/lessons.md:105-110` | `check_login_and_profile`: `env -i` login shells with and without the guard, a pre-set `PI_CONFIG_FILES` wins, the omp config lines, `jq -e` on the Qwen settings. |
 | 7 | Locale and the everyday toolchain | `C.UTF-8` maps to the UTF-8 charmap; `git`, `curl` (with `/etc/pki/tls/certs/ca-bundle.crt`), `jq` and `rg` run. | `packages/shared/src/harness-binaries.ts:17` (both curl paths), `apps/backend/src/term/bootstrap.ts:283` (the wrapper runs `bash -lc`), `docs/architecture/overview.md:304` (agents fetch their repositories under `/sandbox/home/work`) | `check_tools`: `LC_ALL=C.UTF-8 locale charmap` is UTF-8, `--version` for each tool, the CA bundle is non-empty. |
@@ -127,7 +139,8 @@ key's chat/session declaration. The compiled default stays the plain pin.
 | 12 | Browser: pinned Playwright under the image prefix | `playwright` and `playwright-core` 1.65.2 are installed under `/usr/local/lib/jukebox-browser/node_modules`, and `require.resolve('playwright', {paths:['/usr/local/lib/jukebox-browser']})` stays under that prefix, so an arbitrary uid loads the image's pinned driver and never installs one from the network. | `images/browser/playwright-smoke.cjs`; the browser rows above | `check_browser_playwright`: both `package.json` versions are exactly 1.65.2; `require.resolve` starts with the prefix; the versions are printed as evidence. |
 | 13 | Browser: executable-path env | The image config carries `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` and `CHROMIUM_PATH=/usr/bin/chromium-browser`, and that path is executable. Playwright does not read `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, so a script must pass `executablePath` explicitly. | `images/browser/Containerfile`, `images/browser/playwright-smoke.cjs` | `check_browser_env`: both values compared exactly, `/usr/bin/chromium-browser` executable; the values are printed as evidence. |
 | 14 | Browser: real headless launch and screenshot | Playwright drives the packaged Chromium headless as the sandbox uid with `--no-sandbox --disable-dev-shm-usage`, renders a `data:` page and writes a non-empty PNG. No network is opened. | `docs/development/agent-profile.md:314`; the #415 live row | `check_browser_smoke`: `node <prefix>/smoke.cjs <tmp>/shot.png` under `timeout 180`, exit 0, the exact `browser contract OK: <path> (<n> bytes)` line naming the file, the reported size equal to the file size, and the first 8 bytes `89504e470d0a1a0a`; the line is printed on PASS. |
-| 15 | Session host (ocbox and hmbox) | `/usr/local/bin/jukebox-session-host` is the Node 26 SEA copied from the digest-pinned #352 OCI image, root-owned 0755; `/etc/codebox/session-host.sha256` is 0644 and matches its SHA-256. It is deliberately not in `HARNESS_BINARIES` or the MaaS profile; the channel provider profile allow-lists it. | `packages/shared/src/sessions.ts:423-425`, `apps/backend/src/sessions/channel-credential.ts:122`, `apps/backend/src/agents/runtime.ts:555-558`; #357, #378 | `check_session_host`: executable, root-owned 0755, checksum file 0644, `sha256sum -c` passes; size and hash printed. |
+| 15 | Session host (ocbox, hmbox, cxbox, ccbox, qcbox and ompbox) | `/usr/local/bin/jukebox-session-host` is the Node 26 SEA copied from the digest-pinned #352 OCI image, root-owned 0755; `/etc/codebox/session-host.sha256` is 0644 and matches its SHA-256. It is deliberately not in `HARNESS_BINARIES` or the MaaS profile; the channel provider profile allow-lists it. | `packages/shared/src/sessions.ts:423-425`, `apps/backend/src/sessions/channel-credential.ts:122`, `apps/backend/src/agents/runtime.ts:555-558`; #357, #378 | `check_session_host`: executable, root-owned 0755, checksum file 0644, `sha256sum -c` passes; size and hash printed. |
+| 16 | Session-host main wrapper (ocbox, hmbox, cxbox, ccbox, qcbox and ompbox) | `images/session-host-main` is installed at `/usr/local/bin/jukebox-session-host-main`, root-owned 0755: a POSIX shell script that starts the same `jukebox-session-host` tmux host as the reconciler's ensure literal, then holds the sandbox (`exec sleep 2147483647`). A chat-composed sandbox's create spec sets `SandboxSpec.command` to `['/bin/sh','-c', SESSION_HOST_MAIN_SCRIPT]` (the frozen literal naming `SESSION_HOST_MAIN_PATH`), so the host starts with the sandbox (ADR-016 §7); an image without the wrapper holds instead of failing provisioning, and the reconciler's idempotent exec is the fallback. | `packages/shared/src/sessions.ts:1200-1203` (`SESSION_HOST_MAIN_PATH`), `apps/backend/src/agents/runtime.ts:810-825` (the command literal), `apps/backend/src/agents/runtime.ts:507` (the composed `command`), `apps/backend/src/reconciler/steps.ts` (the settle); #505 | `check_session_host_main`: executable, root-owned 0755, `sh -n` parses it, it names `/usr/local/bin/jukebox-session-host`; size printed. |
 
 ## Changing the contract
 

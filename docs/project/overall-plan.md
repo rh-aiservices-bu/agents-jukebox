@@ -165,7 +165,7 @@ documented `ANTHROPIC_API_KEY` alternative breaks ccbox turns); the
 ompbox grammar pre-bake (#117) and the follow-ups #343, #323, #275, #274
 and #271 stay backlog; #135 was delivered in M27.
 
-## Phase 5 — Agent session platform (started 2026-12-03; M22–M26 released)
+## Phase 5 — Agent session platform (started 2026-12-03; released 0.10.0, 2026-12-09)
 
 Direction:
 [`../architecture/target-architecture.md`](../architecture/target-architecture.md)
@@ -193,14 +193,24 @@ Record Store and work with it in a chat.
 | **M27 — Everyone** | Hermes harness, files, the My agents home, save points under git, a first non-coding offering; stable step 0.9.0. |
 | **M28 — Scale out** | Chat for the remaining harnesses, more than one console replica, usage metering, a first messaging channel (Telegram). |
 
-**Delivered so far:** M22 (session spikes, PR #420), M32 (harness images,
-PR #422), M23 (session layer, PR #435) and M24 (chat interface, PR #441,
-2026-12-06) are on `dev`; 0.7.0 closed M24. M30 (credential and audit
-guards), M25 (offerings and delegated identity) and M26 (declarative
-lifecycle) are merged into 0.8.0, and M33 is 0.8.1 (2026-12-07). M27
-(Everyone — #378, #379, #380, #381, #382, #135 and #383) is delivered on
-`milestone/m27-everyone`; its live gate rows and the 0.9.0 tag are owed by
-the deployment owner.
+**Delivered in Phase 5, released as 0.10.0 (2026-12-09):** M22 (session
+spikes, PR #420), M32 (harness images, PR #422), M23 (session layer,
+PR #435) and M24 (chat interface, PR #441; 0.7.0), and M30 (credential and
+audit guards), M25 (offerings and delegated identity) and M26 (declarative
+lifecycle), merged into 0.8.0; M33 (offerings on sessions) was 0.8.1;
+M27 (Everyone — #378, #379, #380, #381, #382, #135 and #383) shipped in
+0.9.0; M34, M35 and M37 closed the 0.9.x hardening and the cold-start/idle
+work; M28 (Scale out) delivered multi-replica (#271),
+usage metering (#388), short-lived GitHub App tokens (#389), the Telegram
+channel (#390) and chat for all four coding harnesses (cxbox #384,
+ccbox #385, qcbox #386, ompbox #387). M36's console-next spike (S25)
+landed beside the console at `/next/`. Migrations end at 046 and ADRs at
+020.
+
+**Outstanding after the phase, tracked outside 0.10.0:** M29's owner-run
+completion rows (#400, #402, #405); #537 (MaaS proxy usage attribution to
+the calling agent); the console-next follow-ups (#546–#548); M38 keeps
+upstream trackers (#393/OpenShell #6212) with no execution slot.
 
 ## Later (coarse, will change)
 

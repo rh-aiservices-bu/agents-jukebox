@@ -6,7 +6,7 @@
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 
 import type { AgentRuntime } from '../agents/runtime.js';
-import type { LifecycleDesiredState } from '../db/stores/agent-runtime-store.js';
+import type { LifecycleDesiredState, SessionHostStart } from '../db/stores/agent-runtime-store.js';
 
 export type ReconcileAction = 'converged' | 'pending' | 'start' | 'stop' | 'recreate';
 
@@ -68,6 +68,7 @@ export interface StepOutcome {
 export type SessionHostAction =
   | 'converged' // channel connected: proof enough, reset the budget
   | 'unsupervised' // recorded terminal-only (or unknown) composition: never exec
+  | 'settle' // #505 image start, fresh absence: one short settle, no exec
   | 'grace' // an absence began: wait one settle window, no exec yet
   | 'ensure' // chat composition, grace elapsed (or a retry due): one exec
   | 'exhausted'; // attempt bound reached: observe only, no exec
@@ -84,16 +85,26 @@ export type SessionHostAction =
  *  create/recreate, never to an existing sandbox, and a terminal-only sandbox
  *  (`chatComposed` false) is never exec'd even if the catalog now says chat.
  *
+ *  #505 — `hostStart` is the second durable composition fact (migration 044):
+ *  `'image'` means the create composed the image wrapper that starts the
+ *  host with the sandbox, so a fresh absence (an exact NULL phase: a fresh
+ *  composition or an intent reset) takes a short `settle` instead of the
+ *  grace, and the next due read's ensure is only a fallback. The value never
+ *  shortens anything else: a DROPPED channel (`'connected'`) and an unknown
+ *  phase word keep the full grace for either value, and an `'exec'`
+ *  composition behaves exactly as pre-#505.
+ *
  *  The phase carries the schedule (D3/D4): `'connecting'` is only readable
- *  once the row is due, i.e. after its 20 s grace, and means "ensure now";
+ *  once the row is due, i.e. after its settle/grace, and means "ensure now";
  *  `'disconnected'` is a recheck/retry after an ensure; `'unavailable'` is
  *  the bound. `NULL` (a fresh composition or an intent reset) and any
  *  unknown value on a composed sandbox mean the absence just began: one
- *  grace first. `'connected'` means a channel existed and dropped, so the
- *  host's own reconnect gets the same grace. */
+ *  settle/grace first. `'connected'` means a channel existed and dropped, so
+ *  the host's own reconnect gets the same grace. */
 export function selectSessionHostAction(input: {
   channelConnected: boolean;
   chatComposed: boolean;
+  hostStart: SessionHostStart;
   channelState: string | null;
 }): SessionHostAction {
   if (input.channelConnected) {
@@ -104,6 +115,13 @@ export function selectSessionHostAction(input: {
     // failed composition record: the sandbox was not composed with the
     // channel, so an exec can never work.
     return 'unsupervised';
+  }
+  if (input.hostStart === 'image' && input.channelState === null) {
+    // #505 — a fresh composition (or an intent reset) on an image-started
+    // sandbox: the host starts with the sandbox, so one short settle (no
+    // exec) replaces the 20 s grace. The next due read sees `'connecting'`
+    // and the existing ensure is the fallback.
+    return 'settle';
   }
   switch (input.channelState) {
     case 'connecting':

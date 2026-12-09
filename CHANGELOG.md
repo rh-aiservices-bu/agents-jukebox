@@ -8,11 +8,308 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-09
+
 ### Added
+
+- build(images): ocbox `1.19.3-50` and hmbox `0.19.0-53` rebuilt on session
+  host `0.1.0-33` (#522) — the first host carrying #566's ended-turn
+  permission guard (a permission decided after its turn ended no longer emits
+  `status working`). The catalog rows pin the new digests. Smoke on the
+  deployed console: ocbox terminal + chat PASS (2.79 s); hmbox terminal PASS;
+  hmbox chat is blocked on this deployment by `LAUNCH_PROVIDER_HMBOX=''`
+  (the M27 workaround — no `OPENAI_API_KEY` for a plain agent), OWED until
+  the platform provider is re-enabled.
+
+- feat(console-next): the second frontend (#522, M36/S25) — a React 19 +
+  Vite workspace served beside the console at `/next/` (no PatternFly; the
+  ADR-013 exemption is scoped to the workspace), two data themes with a
+  mechanical token lint and contrast check, the persistent sidebar with the
+  *By agent* / *Recent* grouping, chat on the live session API, a xterm 6
+  terminal with its own palette, Files on `uploads/` and `outputs/`, a
+  sandboxed HTML preview, the bundled examples gallery and the agent
+  settings surface. The PatternFly-free client logic moved to
+  `packages/client-logic` (both frontends import it; the classic chat and
+  terminal UI are frozen at parity). The harness base image ships
+  `/etc/tmux.conf` with `xterm*:RGB` for true colour; the chart gains the
+  off-by-default `consoleNext.*` block (one static Deployment, one Service,
+  one same-host `/next` Route) and
+  `.github/workflows/console-next-image.yml` builds and verifies the static
+  image. No backend or session-host change.
+- feat(ompbox): ompbox is chat-declared (#387, M28 28.1d) — omp is its own
+  ACP server, and the `ompbox-session` wrapper execs `omp --allow-home
+  --model "aiand/$JUKEBOX_LLM_MODEL" acp` because a bare `omp acp` selects no
+  model and answers `end_turn` with no frames. The image carries the shared
+  digest-pinned session host (now `0.1.0-33`) and the entry-16 main wrapper,
+  and the session host selects a new `OmpAdapter` for `ompbox` (the OpenCode
+  dialect, no ACP `authenticate` — the only method is `agent`, "Use existing
+  local credentials" — and no initial mode: `default` is "Standard ACP
+  headless mode"). The catalog row declares
+  `['/usr/local/bin/ompbox-session']` with `sessionResume: true`; the MaaS
+  proxy now serves publisher-form model ids, so omp's discovered `aiand`
+  catalog resolves the deployment model and turns complete (wire record
+  `logs/m28/387-wire/`, live rows on the 18.12.2-48 image). The egress
+  allowlist is unchanged (`HARNESS_BINARIES.ompbox` lists `/usr/local/bin/omp`).
+- fix(session-host): a present-but-null `rawOutput.error` is not a tool
+  failure, and a harness may declare an initial ACP mode (#386) — qwen
+  always carries `error` (`null` on success), which made successful shell
+  tools render "Failed"; `QwenAdapter` now asks for `default` (Ask
+  Permissions) via `session/set_mode` on new/warm/loaded sessions so the
+  console receives approval requests instead of qwen's classifier
+  auto-approving. Other harnesses are wire-identical.
+- feat(qcbox): qcbox is chat-declared (#386, M28 28.1c) — Qwen Code 0.29.6
+  is its own ACP server (`sessionCommand: ['qwen','--acp']`,
+  `sessionResume: true`), the image carries session host `0.1.0-31`, and the
+  catalog row pins `qcbox:0.29.6-46`. Wire record `logs/m28/386-wire/`;
+  live rows on the deployed image.
+- feat(ccbox): ccbox is chat-declared (#385, M28 28.1b) — the image carries
+  the pinned Claude Code ACP adapter (`@zed-industries/claude-code-acp@0.16.2`
+  at `/usr/local/lib/node_modules/@zed-industries`, npm registry SRI as
+  provenance), the shared digest-pinned session host and the entry-16 main
+  wrapper, and the session host selects a new `ClaudeCodeAdapter` for
+  `ccbox` (no ACP `authenticate`: the adapter offers only `claude-login`).
+  `CLAUDE_CODE_EXECUTABLE=/usr/local/bin/claude` pins the adapter's Agent SDK
+  child to the image CLI: the SDK's bundled `cli.js` yields `system init` and
+  then no turn under the MaaS proxy, while the CLI answers in seconds. The
+  catalog row declares `['/usr/local/bin/claude-code-acp']` with
+  `sessionResume: true`; the wire record is `logs/m28/385-wire2/`. The egress
+  binaries are unchanged: the TLS client is the CLI, already listed.
+- feat(qcbox): the qcbox image carries Qwen Code 0.29.6 (ACP-capable) and
+  the shared digest-pinned session host plus the entry-16 main wrapper
+  (#386, M28 28.1c). qwen is the ACP server itself (`qwen --acp`, checked at
+  build time from the help text; no ACP session runs at build), so there is
+  no separate adapter package to pin; the image copies the #352 host and
+  verifies its published SHA-256. The session host selects a new
+  `QwenAdapter` for `qcbox` (the OpenCode dialect unchanged, no ACP
+  `authenticate` — the only method needs the `OPENAI_API_KEY` env pair the
+  sandbox already carries — and the standard permission mapping stays). The
+  catalog chat row and the live rows follow the image build. The egress
+  allowlist is unchanged: `HARNESS_BINARIES.qcbox` already lists node
+  (`/usr/bin/node-24`, `/usr/local/bin/node`) and
+  `/usr/local/lib/node_modules/@qwen-code/**`, the whole TLS-client set the
+  wire record needs.
+
+- feat(credentials): short-lived GitHub App installation tokens (#389, M29 28.4)
+  — a singleton token service in the platform namespace mints ≤1 h
+  installation tokens from an App key mounted in one Kubernetes Secret,
+  delivers them into one OpenShell provider (`createProvider`/`updateProvider`
+  with per-credential expiry) and renews before expiry; no key or token in a
+  sandbox, a log or the database; the sandbox holds only the provider
+  placeholder; removing the connection ends access at the token's own expiry
+  (≤1 h). Owner-gated live rows OWED.
+
+- feat(cxbox): cxbox is chat-declared (#384, M28 28.1a) — the catalog row
+  carries the pinned adapter image `0.163.0-44`, `interfaces: ['terminal',
+  'chat']`, the `cxbox-session` wrapper as the session command and
+  `sessionResume: true`. The wire record (permission `approved`/`allow_once`,
+  `end_turn`/`cancelled`, `session/load` → modes/configOptions) is
+  `logs/m28/384-wire2/`; live rows follow the deployed image.
+- feat(cxbox): the session host supports a per-harness ACP `authenticate`
+  step (#384, M28 28.1a) — after `initialize` and before any `session/new`
+  the host sends the method the adapter declares and fails the open like an
+  initialize failure when it is refused; the new cxbox adapter declares
+  `codex-api-key` when the sandbox carries a `CODEX_API_KEY`. The cxbox
+  image's `cxbox-session` wrapper writes the references-only
+  `$HOME/.codex/config.toml` on first start (the same `model_provider=maas`
+  wiring as the `codex()` term shim; `env_key = "CODEX_API_KEY"` names the
+  variable, never a value), never overwrites an existing config, and fails
+  loud (exit 78) when the model or base URL name is empty. The catalog chat
+  row is unchanged: it still follows the live wire record.
+
+- feat(cxbox): the cxbox image carries the pinned Codex ACP adapter (#384,
+  M28 28.1a) — `@zed-industries/codex-acp@0.16.0` and its
+  `codex-acp-linux-x64@0.16.0` platform package are installed globally at
+  `/usr/local/lib/node_modules/@zed-industries` (the npm registry SRI is the
+  provenance; the exact pins and the image digest are the control), and the
+  image now also carries the shared digest-pinned session host and the
+  entry-16 main wrapper like ocbox and hmbox. The cxbox egress binaries list
+  gains `/usr/local/lib/node_modules/@zed-industries/**` — the adapter's
+  Rust binary is the process that opens the TLS connection (the node shim
+  only execs it, so node stays out) — in `HARNESS_BINARIES` and
+  `profiles/cxbox-codex.yaml` together. The catalog chat declaration is
+  unchanged: it follows the live ACP wire record, which still stops at the
+  permission option ids.
+
+- feat(chart): an opt-in pre-pull of the harness catalog pins (#509, M37) —
+  `prepull.enabled=true` with `prepull.images` renders one DaemonSet
+  `<release>-prepull` that caches every listed digest-pinned ref on every node
+  (`imagePullPolicy: IfNotPresent`, one no-op initContainer per pin, and a
+  hold container on the first pin; no volumes, no host namespaces, no
+  privileges, no ServiceAccount token, all taints tolerated), so a pin change
+  or a fresh node no longer pays the pull inside a user's start. Off by
+  default, so the default render is unchanged; the six shipped pins and the
+  owner-run steps are in `docs/architecture/deployment.md` § Pre-pulling the
+  catalog pins, and the render fails on an empty list or an unpinned ref.
+
+- feat(usage): admin usage metering (#388, M28 28.3; migration 045) — one
+  `agent_usage_daily` rollup is fed by two counts-only feeds: a stored
+  `usage` session event upserts it inside the event's own transaction
+  (exactly-once on replay; attribution snapshotted from the agent and kept
+  after deletion), and the MaaS translating proxy sniffs its already-relayed
+  2xx responses (messages JSON/SSE, the responses translator's captured
+  usage) into a bounded day/model aggregate flushed every 15 s and on
+  shutdown to a new internal `POST /internal/usage/maas` (bearer file
+  secret, idempotent on the batch id). New `GET /api/usage` (the caller's
+  rows) and `GET /api/admin/usage` (administrator: user/agent/harness/
+  model/day over at most 366 days) plus an Administration *Usage* panel
+  with a client-side CSV export. Counts only — no prompt, answer, tool or
+  file content; proxy counts are unattributed (D1); budgets/limits are out
+  of scope. The internal ingest is a named ADR-015 audit exemption.
+
+- feat(console): a connecting chat state between `running` and channel-ready
+  (#508, M37) — the agent reads now carry the reconciler's resettable
+  `channelState` (the five-word allow-list, `null` = an absence just began,
+  projected on the list and the detail beside `errorCode`; no new endpoint,
+  no client poll). The Chat tab derives starting / connecting / ready from
+  `status` plus `channelState` and shows a `role="status"` skeleton in place
+  of its start control until the channel is connected, so the S23 cold-start
+  grace (~20 s) is visible instead of an offer to start.
+
+- feat(channels): a Telegram notifications channel for an agent's owner
+  (#390, M28 28.5; migration 046, ADR-019) — the owner mints a one-time
+  code on the agent page and sends it to the bot in a direct message; the
+  bot claims it with a service credential, the console shows the exact
+  Telegram account and the owner confirms or denies, binding
+  (telegram_user_id, user_sub, agent_id). Only `permission_requested` and
+  `turn_finished` are posted — ids, the agent name and a console URL, never
+  conversation content: the console writes a content-free projection in the
+  same transaction as the event and the bot reads it from a reviewed
+  service route (`Authorization: Jukebox-Channel`, a route-level allow-list
+  flag matched by route identity — percent-encoded aliases included, HEAD
+  refused — never admin). Off by default
+  (`channels.telegram.enabled`, `mode: notifications` only); the bot is a
+  second entrypoint of the console image, a singleton with no Service, no
+  DB and no ServiceAccount token; both tokens live in one existing Secret.
+
+- feat(scale): the console runs with more than one replica (#271, M28 28.2;
+  migrations 042 and 043) — the last per-pod facts are shared: session events
+  travel `LISTEN`/`NOTIFY` on `jukebox_session_events` (the ids and the pod
+  id only; each other pod loads the row, a skipped seq is filled from the
+  backlog, and every heartbeat compares the store's highest seq — a lost
+  notice never skips an event); a command accepted on one pod announces
+  `drain:<agentId>` so the pod holding the channel runs its ordered outbox
+  walk (a 30 s outbox poll is the lost-notice safety net); the one one-way
+  frame safe for every host generation (`revoked`) is written to
+  `channel_frames` and drained in id order by the holding pod (one-hour TTL);
+  a revocation announces `access:<agentId>`, every pod re-decides its own
+  sockets and streams, and a 30 s poll over the locally attached agents
+  bounds a lost notice; and the configuration/delete/credential/approval locks
+  are PostgreSQL session advisory locks instead of per-process chains. #444's
+  cross-replica backstop lands as `UNIQUE (agent_id, env_var)` on
+  `agent_credentials` (the duplicate maps to the same typed 400). Remaining
+  per-pod facts, documented in `deployment.md` § Console topology: the socket
+  cap totals double with two replicas, a file transfer must start on the pod
+  holding the channel, and the boot-time session-tier clear runs per pod. The
+  chart's `replicaCount` still defaults to `1`.
+
+- feat(offerings): a shared-provider registration carries logical binding
+  names (#454, migration 041) — `shared_provider_bindings` maps each
+  `bindingRef` to a registered provider instance (one name per registration
+  is the minimum, several are allowed and a name is unique across the
+  registry); provisioning and both setup resolvers resolve the logical name
+  first and keep `provider_name` as the fallback only for a registration
+  with no binding names (pre-041 rows), which are never backfilled. The admin POST accepts `bindingRefs` (409 `binding_ref_taken`
+  on a duplicate) and every list response carries them; `api.md` and the
+  ADR-017 §5 amendment record the mapping. The Telegram spike is S24 in the
+  phase plan (S23 is the cold-start spike, #496).
+
+- feat(credentials): link a relayed credential to an offering connection
+  (#455, migration 040) — `agent_credentials.connection_id` records the
+  declared user connection a credential satisfies, one credential per
+  connection by a partial unique index, and the credential POST/list carry
+  `connectionId`; the setup computation prefers the link and keeps the
+  name-equals-connection-id convention for pre-040 rows, which are never
+  backfilled. The setup page sends the link when it opens the credential
+  form for a connection.
 
 ### Changed
 
+- feat(session-host): the host warms one ACP session at the channel hello
+  and the console's first session adopts it (#506, M37) — S23 measured
+  7.033 s from the session row to `lifecycle started` on ocbox (harness
+  spawn + ACP `initialize` + `session/new`), so the host now opens one empty
+  ACP session when its hello goes out and the first `session_new` binds the
+  ordinary `started` event to it instead of paying a second round trip.
+  The session host is re-pinned to `0.1.0-30` and the harness images are
+  rebuilt so the warm code reaches ocbox and hmbox. One
+  attempt per host incarnation (a reconnect never retries), one synchronous
+  claim (a second concurrent open gets its own session), and a failed
+  warm-up is a code-only `acp_warm_failed` log: the console sees nothing and
+  its open retries the normal path, so a broken harness start never blocks
+  the channel. `install_skills` discards an unclaimed warm-up so a
+  first-generation skills agent still starts its harness after its files
+  land. No console, protocol, migration or chart change: an old console and
+  an old image see today's behaviour exactly.
+
+- feat(reconciler): a chat agent's session host starts with its sandbox
+  instead of after a 20 s wait (#505, M37; migration 044) — the create spec
+  of a chat-composed sandbox now carries the harness image's canonical main
+  process (`/usr/local/bin/jukebox-session-host-main`, contract entry 16 in
+  ocbox and hmbox), so a start or wake opens the channel within about a
+  second of the container instead of spending the reconciler's grace plus
+  an exec (S23 measured ≈20.5 s of the cold path). The console records what
+  it composed in the new durable `agent_runtime.host_start` fact: an
+  image-started fresh composition spends a 5 s settle and then one
+  idempotent ensure as the fallback, while a dropped channel and every
+  pre-#505 sandbox keep the 20 s grace unchanged. An image without the
+  wrapper holds the sandbox and takes the existing exec path, so nothing
+  breaks before the catalog pins move; sandboxes created before this change
+  pick the image start up on their next recreate.
+- change(reconciler): the transitional re-observation runs at 1 s instead of
+  the tick-bounded 2 s/3 s pair (#507, M37) — the tick cadence and the
+  pending interval are both 1 s (the pending interval is a deps seam now,
+  like the other loop constants), so a sandbox's `running` is observed within
+  ~1 s of ready instead of S23's measured 0–3 s. The claim still gates on
+  `next_attempt_at` and the wake signal still coalesces, so the shorter
+  cadence adds claim queries only; each due row is observed once, leases stay
+  per agent, and no gateway watch is added (SDK 0.1.11 has none).
+
 ### Fixed
+
+- fix(console-next): the terminal palette repaints and the preview says when
+  external content is blocked (#522) — the live rows showed two defects in
+  the second frontend. Switching **Terminal colours** updated the select and
+  the surrounding surface while the xterm canvas stayed dark: a palette
+  write repaints only new cells, so the engine now drops the WebGL texture
+  atlas and refreshes the viewport in place (the emulator, scrollback and
+  socket are still never recreated). The HTML preview never showed the
+  "external content is blocked" notice: the sandbox shell filled the frame
+  with `document.write`, which drops the window listeners registered before
+  it, so its CSP listener never fired. The notice is now decided from the
+  document source (an absolute `http(s)` reference cannot load under the
+  frame's `default-src 'none'`), and the dead shell listener is gone.
+- fix(session-host): a permission decided after its turn ended no longer
+  claims a running turn (#522 live finding) — a harness can end its turn
+  while a console permission request is still open (hermes does after its own
+  wait). The decision then answered nobody, but the host still emitted
+  `status working`, leaving both frontends showing a turn that would never
+  end. The `working` status (decision and auto-timeout backstop) is now
+  emitted only while the host holds an open turn.
+- fix(reconciler): the idle sweep stops a past-due agent again (#510) — the
+  guarded stop compared the raw microsecond `agent_status.last_activity_at`
+  and `agent_runtime.running_since` columns against the sweep's
+  millisecond-precision evidence, so a row whose value *was* the stamp read
+  as "moved" on every sweep and the stop rolled back silently (`stopped 0`
+  for hours, past-due agents holding their CPU requests). Both sides are now
+  compared at the sweep's precision; a DB test reproduces a sub-millisecond
+  evidence row and fails on the 0.9.0 code.
+- fix(memory): a save-point push reaches the owner's git remote (#514) — the
+  composed sandbox policy carried only the harness's egress binaries, while a
+  `git push https://…` connects as git's separate HTTPS helper
+  (`/usr/libexec/git-core/git-remote-http`, verified live in the supervisor's
+  OCSF log). One rule is now composed for the remote's own host/port with the
+  push executables (source `memory-remote`), at create/recreate and live on
+  `PUT /memory-remote` so a running agent needs no recreate. Admission is
+  still the administrator's ceiling (a blocked host composes no rule and the
+  report says `blockedByAdmin`); nothing outside the named host/port widens.
+- fix(offerings): a same-key retry never reports ready without its `hosts`
+  entry or starts past an unresolved host/attach failure, and a lost attempt
+  holder is never recorded as a `start_failed`/`hosts` failure on the
+  takeover winner (#458) — the resumed-start decision now uses the resolved
+  partial state, holder rejection is rethrown from the host/start steps, the
+  holder is re-checked before clearing a recorded failure, and both setup
+  surfaces have a sentinel test proving no credential value or placeholder
+  is emitted.
 
 ## [0.9.0] — 2026-12-08
 
@@ -20,9 +317,24 @@ The M27 Everyone release. A person who is not a developer creates the
 data-analysis agent from its offering file, drops a file into its chat and
 gets a report with a chart back, never opening a terminal: the sixth harness
 (Hermes, `hmbox`), Files over the agent's authenticated session channel, the
-My agents home, git-backed save points with an archive and a plain git remote,
+My agents home, git-backed save points with an archive and a remote definition,
 exact-username sharing with display names, and the first non-coding offering.
-GATE_PLACEHOLDER
+
+**Gate (0.9.0 re-run, 2026-12-08, an independent verifier).** The M27 live
+gate re-ran on the release tree (`dev` `91f3273d3`, console
+`dev-91f3273@sha256:438fb015…`): rows 0, 1, 2, 3, 4, 7, 8, 10 **PASS**;
+row 5 wake PASS, the idle→sleeping leg OWED (`idleStopMinutes: 120`);
+row 6 OWED — a save-point push answers `502 {"code":"network"}` because the
+bundled policy opens `curl`/`hermes` only for the remote host and denies
+`git` (#514); every other save-point sub-check passes; row 9 PASS for four
+of five harnesses (ompbox OWED on the namespace PVC quota, 34/34). M33's
+old-way-agent row PASS (the console accepts a skills-free host with zero
+install frames).
+
+**Known limits in this release:** the save-point git push above (#514);
+multi-replica is not supported (one console replica); the M29 live items
+(#400 stable deploy, #402 the GitHub App, #405 the second-instance bring-up)
+are OWED.
 
 ### Added
 

@@ -10,8 +10,9 @@
   `node --build-sea` (CI only — the container's Node 22 cannot build it).
 - Files: `src/index.ts` (env + entry), `src/host.ts` (wiring, commands,
   permission backstop), `src/acp/client.ts` (stdio JSON-RPC), `src/adapters/`
-  (ACP → shared session events; `hermes.ts` is the hmbox subclass and
-  `factory.ts` selects it), `src/channel/client.ts` (ws, hello, ack,
+  (ACP → shared session events; `hermes.ts` (hmbox), `codex.ts` (cxbox),
+  `claude.ts` (ccbox), `qwen.ts` (qcbox) and `omp.ts` (ompbox) are the
+  harness subclasses and `factory.ts` selects them), `src/channel/client.ts` (ws, hello, ack,
   heartbeat, backoff), `src/journal.ts` (NDJSON journal + command dedupe),
   `src/log.ts`.
 - Env comes only from `SESSION_ENV_NAMES` in `@agents-jukebox/shared`:
@@ -22,7 +23,7 @@
   | `JUKEBOX_AGENT_ID` | agent uuid; must match the URL path |
   | `JUKEBOX_SESSION_COMMAND` | JSON argv for the harness (`["opencode","acp"]`) |
   | `JUKEBOX_PERMISSION_TIMEOUT_S` | console setting; the host backstop is +30 s |
-  | `JUKEBOX_HARNESS` | harness key; selects the ACP adapter (ocbox → OpenCode, hmbox → Hermes); absent on a pre-#378 console = ocbox |
+  | `JUKEBOX_HARNESS` | harness key; selects the ACP adapter (ocbox → OpenCode, hmbox → Hermes, cxbox → Codex, ccbox → Claude Code, qcbox → Qwen Code, ompbox → Oh My Pi); absent on a pre-#378 console = ocbox |
   | `JUKEBOX_JOURNAL_MAX_BYTES` | optional, default 64 MiB |
   | `HOME` | journal root `$HOME/.jukebox/session-host/` |
   | `JUKEBOX_CHANNEL_TOKEN` | `openshell:resolve:env:` placeholder; sent as `Authorization: Bearer`, substituted by the egress proxy (S18). The real secret never reaches the host. |
@@ -51,6 +52,11 @@
   re-executed.
 - `session/load` replay is suppressed: exactly one `lifecycle resumed`, no
   replayed message/tool events.
+- The ACP warm session (#506) is in-memory only, one per host incarnation:
+  created at the first channel hello, claimed once by the first `session_new`,
+  never journaled or emitted, and discarded by `install_skills`, a harness
+  exit or `stop()`. A failed warm-up is a code-only `acp_warm_failed` log —
+  the first console open retries the normal `session/new`.
 - ACP `agent_thought_chunk` is a `message` event with the additive
   `kind: 'thinking'` payload field; it has its own buffer key (so a thought
   and the following answer never merge) and the same 250 ms/payload-bound

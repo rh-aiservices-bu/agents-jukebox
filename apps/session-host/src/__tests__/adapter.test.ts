@@ -205,6 +205,43 @@ describe('OpenCode adapter (#352, S19 mapping)', () => {
     expect(new Set(events.map((event) => event.hostEventId)).size).toBe(events.length);
   });
 
+  it('treats a present-but-null rawOutput.error as success (#386, qwen)', () => {
+    const { adapter } = makeAdapter();
+    const events = adapter.toEvents({
+      type: 'session_update',
+      sessionId: SESSION,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-2',
+        status: 'in_progress',
+        rawOutput: { output: 'finished', error: null },
+      },
+    });
+    expect(events[0]?.payload).toMatchObject({ callId: 'call-2', state: 'updated' });
+    const done = adapter.toEvents({
+      type: 'session_update',
+      sessionId: SESSION,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-2',
+        status: 'completed',
+        rawOutput: { output: 'finished', error: null },
+      },
+    });
+    expect(done[0]?.payload).toMatchObject({ outcome: 'ok' });
+    const failed = adapter.toEvents({
+      type: 'session_update',
+      sessionId: SESSION,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-3',
+        status: 'completed',
+        rawOutput: { error: 'boom' },
+      },
+    });
+    expect(failed[0]?.payload).toMatchObject({ outcome: 'failed' });
+  });
+
   it('coalesces chunks and streams non-final at the cadence', () => {
     const { adapter, emitted, timers } = makeAdapter();
     take(adapter, emitted, chunk('aaa'));

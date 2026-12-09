@@ -9,6 +9,10 @@ Deployment topology](overview.md) section for the conceptual picture.
 
 ## Console topology
 
+The optional Telegram bot is one more dial-out Deployment, not part of the
+console Service (#390): nothing connects to it, it polls `api.telegram.org`
+and calls the console Service. See § Telegram notifications channel below.
+
 One namespace `$NS` holds:
 
 - the gateway release `openshell` (StatefulSet/Service `openshell`, gRPC
@@ -32,17 +36,99 @@ One namespace `$NS` holds:
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
 
+The optional console-next demo (#522, M36/S25) adds, only when
+`consoleNext.enabled=true`, one static Deployment
+`<release>-console-next` (nginx, port 8080, `/next/healthz` probes,
+read-only root, no ServiceAccount token), one ClusterIP Service and one
+Route on the **console Route's host** at path `/next`. The console Route
+stays hostless and pathless; OpenShift serves the most specific path, so
+`/next` and `/next/*` reach the static image and everything else stays on
+the console. The app therefore shares the console's origin: the session
+cookie, the Origin checks, `/api` and `/term` work unchanged, and the
+static container never sees an API request (its fallback is a 404). The
+image is built from `apps/console-next/Containerfile`; the live runbook
+is [`../development/console-next-demo.md`](../development/console-next-demo.md).
+
 Harness images: the six catalog rows start from `DEFAULT_HARNESS_CATALOG`
 (`apps/backend/src/config.ts`). All six harnesses are built and
 published by `.github/workflows/harness-images.yml` from `images/<key>/`
 to `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` only after the
-contract check passes; ocbox and hmbox additionally carry the session host
-from #352's digest-pinned image. The console consumes them through the full
+contract check passes; ocbox, hmbox, cxbox (#384), ccbox (#385), qcbox
+(#386) and ompbox (#387) additionally carry the session host from #352's
+digest-pinned image and the entry-16 main-process wrapper; cxbox and ccbox
+also carry their pinned ACP adapters (Codex and Claude Code respectively;
+ccbox's adapter runs the image CLI as its SDK child via
+`CLAUDE_CODE_EXECUTABLE`), qcbox's qwen is its own ACP server, and ompbox's
+omp is its own ACP server behind the `ompbox-session` wrapper that carries
+the required model flag. All six catalog rows declare chat. The console consumes them
+through the full
 `tag@sha256:<digest>` pin, and a deploy does not re-seed catalog rows (the
 seed is `ON CONFLICT DO NOTHING`), so an existing install switches a row
 through `PUT /api/admin/harnesses/:key`. See
 [`harness-image-contract.md`](harness-image-contract.md) and
 [`../../images/README.md`](../../images/README.md).
+
+### Pre-pulling the catalog pins (#509)
+
+A pin change or a fresh node otherwise pays the image pull inside the user's
+first start; the warm path never touches it (spike S23). The chart carries an
+OPT-IN pre-pull — `prepull.enabled` (default `false`) and `prepull.images` (an
+operator list of full digest-pinned refs) — so the default render's object set
+stays unchanged. With `prepull.enabled=true` the chart renders one DaemonSet
+`<release>-prepull` on every node; the `operator: Exists` toleration covers a
+single-node cluster whose only node is the control plane. Each listed pin is an
+initContainer with `imagePullPolicy: IfNotPresent` and a no-op command (the
+kubelet pulls it before running it), and one hold container keeps the pod
+Running on the first pin, so no image beyond the pins is introduced. The pod
+mounts no volumes, uses no host namespaces, has no privileges and no
+ServiceAccount token, and requests 10m CPU / 16Mi memory per node. A ref
+without `@sha256:<64 hex>` fails the render: the digest is the supply-chain
+guarantee (invariant 5).
+
+The six shipped pins at the time of writing (2026-12-08), from
+`DEFAULT_HARNESS_CATALOG`:
+
+- `ccbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b`
+- `ocbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-37@sha256:9340b33740e9f0799269045880376266c270329b7dade6bfbb05fa12cd09dba9`
+- `qcbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912`
+- `cxbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061`
+- `ompbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
+- `hmbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-38@sha256:de70c3c2606eee2d23b4128b4c282d80a9b51f0b770874d16991c10227c471c4`
+
+A catalog change (audited, #194) moves these, so re-read the list before
+rendering:
+
+```bash
+grep -oE "quay\.io/rh-aiservices-bu/agents-jukebox-images/[^']+" apps/backend/src/config.ts
+```
+
+Owner-run steps (Helm is owner-run; `infra/dev-install` never writes these
+values):
+
+1. Put the pins in a values overlay of your own, e.g.
+   `prepull-values.yaml`:
+
+   ```yaml
+   prepull:
+     enabled: true
+     images:
+       - quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b
+       # ...the other five pins...
+   ```
+
+2. Install or upgrade the release with that overlay
+   (`helm upgrade --install agents-jukebox infra/helm/agents-jukebox -f prepull-values.yaml ...`).
+3. Verify: `oc -n <namespace> rollout status ds/<release>-prepull`, then
+   `oc -n <namespace> get pods -l app.kubernetes.io/component=prepull` shows
+   one Running pod per node.
+
+A changed pin means re-rendering with the new list: the DaemonSet rolls and the
+kubelet pulls the new ref on every node. Dropping a pin, or setting
+`prepull.enabled=false`, stops caching it — the chart never prunes an image
+that is already on a node. Node disk budget: the six shipped pins are 321–471
+MiB compressed each (~2.5 GiB resident on every node). The live S23 cold-node
+rows stay OWED until a fresh, image-less node exists; a rendered DaemonSet
+listing every catalog pin is #509's merge bar.
 
 Cluster-scoped, installed by the charts but not held in `$NS`:
 
@@ -97,31 +183,66 @@ Mounted Secrets (file paths, invariant 3 — never a value):
 | `agents-jukebox-session` | `/etc/agents-jukebox-auth/session-secret` |
 | `agents-jukebox-console-client` (confidential mode only; the console **web** client's secret) | `/etc/agents-jukebox-auth/client-secret` |
 
-Single-replica: `replicaCount: 1` still stands, for three per-pod facts —
-not for the session or the tickets. The session is an HttpOnly signed
-cookie with no server-side state, so it was never a per-pod blocker.
-`/term` upgrade tickets are shared now (#101): PostgreSQL `term_tickets`
-(migration `016`) stores only `sha256(ticket)`, a mint on any pod is
-consumed on another by one atomic `DELETE … RETURNING`, and the 30 s TTL
-plus a purge of expired rows on every mint bounds the table — single use
-holds across replicas and under concurrency, so ticket statelessness is no
-longer a reason for one replica. What remains per pod: (1) `#179`'s
-per-agent config/delete locks and the credential/approval locks
-(`agents/agent-lock.ts`) — no DB-level lock guard is built for those;
-during a rollout the reconciler's DB lease (#372, ADR-018) is cross-pod
-but the config writes are not, so two pods can still race a config PUT;
-(2) the live-revocation registry
-(`term/revocation.ts`) — a share replacement closes only the sockets
-registered on the pod that served it; (3) the per-agent/per-user socket
-caps (`socketsByAgent`/`socketsBySub`, `term/term.ts`) — two pods double
-the effective cap. Lifecycle is **no longer** a per-pod fact: start/stop/
-recreate write the desired state and a PostgreSQL-leased reconciler
-converges the sandbox, so #271 still holds for the other three facts, not
-for lifecycle. The chart pins no pod update strategy, so
-Kubernetes' default RollingUpdate briefly runs old and new pods side by
-side during a rollout — inside that window the config locks, the
-registry and the caps are per pod. Scaling out (or a long-lived two-pod
-window) needs those three shared, not the ticket store.
+**Multi-replica (#271).** The chart's `replicaCount` defaults to `1`, but
+the console supports `2` replicas: the session is an HttpOnly signed cookie
+with no server-side state, `/term` tickets are shared (#101, PostgreSQL
+`term_tickets`), lifecycle is a PostgreSQL-leased reconciler (#372,
+ADR-018), and the three per-pod facts that used to forbid it are now
+shared:
+
+- **configuration/delete/credential/approval locks** (`#179`) — a
+  PostgreSQL session advisory lock on `hashtext(key)` once the bootstrap
+  calls `configureAgentLockPool` (the in-process FIFO chain stays the
+  DB-free test path). Two pods cannot both hold one agent's write lock;
+  cross-pod acquisition order is not FIFO, which the invariant does not
+  need;
+- **session channel delivery** — the channel lives on one pod; another
+  pod's `requestDrain` announces `drain:<agentId>` on `jukebox_channel`,
+  the holding pod runs its ordered outbox walk, and the one one-way frame
+  safe for every host generation (`revoked`; never one carrying a
+  credential) is written to `channel_frames` (migration `042`) and drained
+  by the holding pod in id order. A permission decision is an outbox row: the deciding pod announces
+  the agent and the holding pod's walk delivers it. A lost notice is repaired by the 30 s poll;
+- **session events** — `jukebox_session_events` carries the session id, its
+  seq and a pod id (the pod id stops the publisher re-reading its own
+  write); every other pod loads that row and delivers it to its local
+  streams, and a lost notice is repaired by the stream's backlog read;
+- **revocation** — a share replacement closes this pod's sockets and
+  streams, then announces `access:<agentId>`; every other pod re-decides
+  its own attachments within the same bound.
+
+**Rolling upgrade.** During a rollout an old pod (pre-#271) and a new one run
+side by side: the old pod neither announces nor listens, so a command it
+accepts for a channel on the new pod, and a revocation it performs, are
+reconciled by the NEW pod's 30 s outbox and revocation polls; the reverse (a
+new pod accepting while the channel reconnects to the old one) follows the
+same polls. No mixed-version pod pair loses a stored event — the stream's
+backlog and its heartbeat max-seq check repair a notice the old pod never
+sent.
+
+Remaining per-pod facts, documented rather than hidden: the terminal and
+stream **caps** (`socketsByAgent`/`socketsBySub`, `term/term.ts`,
+`sessionMaxStreams*`) are per pod, so `replicaCount: 2` doubles the
+effective total (2× the chart's value); the **file-transfer** chunk path
+(`sendAsync`) and the **save-point / memory request-reply** path are
+local-pod only — the host's reply frame lands on the pod holding the
+channel, where that pod's broker has the waiter, so both must start on the
+channel pod and another pod answers their typed refusal (a file 502, a
+memory operation `io`) instead of a hang or a partial stream — a memory
+**remote** change is saved on any pod but reaches a live host only from the
+channel pod (another pod's host reads it at its next hello; the frame is
+never relayed, because a host built before #381 closes on it); the
+**reconciler's #373 live-channel proof** (`has`/`connectedSince`) is per pod
+— the lease holder may not hold the agent's channel, so a redundant exec is
+possible in that window (the DB presence tier the idle rules read is the
+cross-pod signal); the **boot-time session tier clear** runs once per pod and
+can transiently clear a tier another pod wrote until that agent's next
+status event; and the terminal-attachment registry stays in-process (the DB
+guard is the cross-replica safety — ADR-018's residual). The gateway's admission
+ceiling (#145) applies per service principal, shared by both pods.
+Kubernetes' default RollingUpdate runs old and new pods side by side
+during a rollout; that window is now safe for the four shared facts
+above.
 
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
@@ -136,6 +257,16 @@ Two layers, each owning what only it can set:
 |---|---|---|
 | Router (edge TLS) | `Strict-Transport-Security: max-age=31536000` | Route annotation `haproxy.router.openshift.io/hsts_header`, `templates/route.yaml` |
 | Console backend | `Content-Security-Policy`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` | one app-wide Fastify `onSend` hook (`apps/backend/src/security-headers.ts`) on every reply: `/api/*`, the SPA document, `/assets/*` and the unified 404 |
+| console-next image | the same four headers, with `frame-src 'self'` instead of `'none'` (it embeds the sandbox shell) | `apps/console-next/security-headers.conf`, included by every `/next/*` location; hashed assets immutable, documents/themes/examples `no-cache` |
+| console-next sandbox page | `sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; frame-ancestors 'self'` | `location = /next/sandbox.html` in `apps/console-next/nginx.conf` |
+
+The console-next sandbox policy is the preview boundary (#522): the app
+embeds `/next/sandbox.html` with `sandbox="allow-scripts"` (no
+`allow-same-origin`, so the document runs in an opaque origin), and the
+served page's own CSP allows inline report scripts and data/blob images
+only — every external origin is blocked. The app posts documents only to its
+own frame's `contentWindow`; the shell accepts messages only from its
+parent and never forwards a blocked URL (invariant 9).
 
 HSTS belongs to the router because the Route terminates TLS and the console
 serves plain HTTP behind it — a browser ignores HSTS received over HTTP.
@@ -215,6 +346,30 @@ upstream status and an allowlist of response headers (`content-type`,
 the value is a plain id — a CR/LF-bearing value is dropped on both paths)
 reach the client, the body is streamed so SSE survives, and an upstream 3xx
 is refused with the proxy's own 502 (no `Location`, no redirect following).
+
+### Usage metering hand-off (#388)
+
+`usage.ingestSecret.secretName` + `.secretKey` (an existing Secret in the
+release namespace) and `usage.mountPath` mount that Secret, by name only,
+into both the console and (with `maasProxy.enabled`) the proxy; the env
+carries the file PATH only — `USAGE_INGEST_SECRET_PATH` for both, and
+`USAGE_INGEST_URL=http://<release>-console:<port>/internal/usage/maas` for
+the proxy. With `secretName` empty (the default) both env vars are absent:
+the console's ingest route answers a constant 404 and the proxy starts no
+flusher. When set, the proxy meters only 2xx turns, aggregates per UTC
+day/model in memory (bounded: 256 keys and 8 pending batches, dropping the
+oldest with a count-only log) and flushes every 15 s
+(`USAGE_FLUSH_INTERVAL_MS`, the compiled default — not a chart key) and on
+shutdown; a failed flush retries the SAME batch id, so a lost HTTP response
+counts once, and repeated failures back off (1, 2, 4, 8 … skipped ticks,
+capped at 20 ticks ≈ 5 min) so a permanent 401/404 does not warn every
+tick. A crash loses at most the unflushed window. Create the Secret once,
+e.g.:
+
+```sh
+oc create secret generic agents-jukebox-usage \
+  --from-literal=ingest-secret="$(openssl rand -base64 48)"
+```
 
 ### Responses path (#125)
 
@@ -426,6 +581,183 @@ Requirements and consequences:
   egress below. The #125 row is explicitly **deferred** on that preflight
   plus a console image carrying the translator, a proxy-enabled deployment
   and a cxbox agent with a relayed credential.
+
+## GitHub App token service (#389, M29 28.4)
+
+Agents that work for hours need GitHub access that expires within the hour: a
+GitHub App **installation token** lives ≤60 min and is minted from the App's
+private key. The token service is a second Deployment of the **same console
+image** (`node apps/backend/dist/token-service.js`) that owns the minting
+loop, so the console never sees the key and no sandbox ever holds the token
+(ADR-020, ADR-012).
+
+It is opt-in and off by default (`tokenService.enabled=false` renders
+nothing new). When enabled it runs **one replica** (`strategy: Recreate`) in
+the release namespace with no database, no Kubernetes API access, no
+ServiceAccount token, no Service and no Route; its only surface is the
+kubelet's `GET /health`. It reads each App key **once at boot** from one
+existing Kubernetes Secret mounted at `tokenService.keyDir` (the env carries
+the directory PATH only — invariant 6), registers the keys and every minted
+token with the log scrubber, mints an RS256 App JWT, exchanges it at
+`POST {apiBaseUrl}/app/installations/{id}/access_tokens`, and delivers the
+token into one OpenShell **provider instance** per connection
+(`createProvider` the first time, `updateProvider` in place afterwards) with
+`credentialExpirationTimes` = GitHub's `expires_at`. It re-mints when at most
+`tokenService.renewBeforeMs` remain; each connection has its own wake-up, at
+most `tokenService.pollMs` apart and shortened to land on its renewal point,
+so its renewal starts no later than the instant the lead remains and a slow
+delivery for one connection never delays another (the service refuses to boot
+when the lead is shorter than two polls, and at most one renewal per
+connection is in flight).
+
+Values (`tokenService.*`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Opt-in switch: false renders nothing new. |
+| `port` | `8090` | `PORT`: the container port the `/health` probes use. |
+| `profile` | `github-https` | `TOKEN_SERVICE_PROVIDER_PROFILE`: the OpenShell profile id of every instance the service creates. Must be imported platform-scoped (below). |
+| `apiBaseUrl` | `https://api.github.com` | `GITHUB_API_BASE_URL`: https only, no query/fragment. A GHES path (`https://ghe.example/api/v3`) is preserved; the service refuses to boot otherwise. |
+| `pollMs` | `60000` | `TOKEN_SERVICE_POLL_MS` (1000–600000): the maximum wait between renewal passes, and at most half `renewBeforeMs` (the service refuses to boot otherwise). |
+| `renewBeforeMs` | `1200000` | `TOKEN_SERVICE_RENEW_BEFORE_MS` (60000–3540000, strictly below one hour, and at least twice `pollMs`): re-mint when this much remains. A shorter lead could pass the renewal point between two passes and renew only at expiry, so the loader fails loud naming both keys. |
+| `mintTimeoutMs` | `10000` | `TOKEN_SERVICE_MINT_TIMEOUT_MS` (1000–60000): the GitHub mint request timeout. |
+| `githubAppSecretName` | `""` | REQUIRED when enabled: the existing Secret holding the Apps' private keys, one key per connection `keyFile`. Mounted by name only, read-only, `defaultMode: 0400`; the value never enters the chart or env. |
+| `keyDir` | `/etc/agents-jukebox-github-apps` | `GITHUB_APP_KEY_DIR`: the mount path of that Secret (the env carries this path only). |
+| `connections` | `[]` | `GITHUB_APP_CONNECTIONS`: one entry per GitHub App installation (1–16 when enabled). `name` (`^[a-z][a-z0-9-]{0,30}$`, unique), `appId` and `installationId` (non-secret decimal **strings**), `provider` (unique OpenShell instance name), optional `keyFile` (default `<name>.pem`) and optional `credentialKeys` (1–4 unique env-var names, default `["GIT_TOKEN"]`). |
+| `resources` | `{}` | The container's resources; the service mints on a timer and writes one provider per connection. |
+
+The Deployment's other env is shared with the console — `OPENSHELL_GATEWAY`,
+`OPENSHELL_WORKSPACE`, the `OPENSHELL_CLIENT_CERT`/`KEY`/`CA_CERT` **paths**,
+the `OIDC_*` non-secret values plus `OIDC_CLIENT_SECRET_PATH` (only when
+`console.openshell.oidc.secretName` is set), and `GATEWAY_RPC_TIMEOUT_MS` /
+`GATEWAY_RPC_CREATE_TIMEOUT_MS` from `agentGateway` — and its volumes are the
+chart's `openshell-client` Secret, the console's `openshell-oidc` Secret when
+configured, and the `github-apps` Secret projected to exactly the configured
+`keyFile`s.
+
+Create the key Secret from **files only** (never `--from-literal`, never a
+value on a command line):
+
+```bash
+oc -n "$NS" create secret generic agents-jukebox-github-apps \
+  --from-file=pilot.pem=/secure/pilot.pem \
+  --from-file=implementers.pem=/secure/implementers.pem
+```
+
+Prerequisites (operator):
+
+- the chosen profile (`github-https` by default; the owner-run `github-api`
+  for the REST leg, below) is imported
+  **platform-scoped** (`.install.sh profiles`,
+  [§ 11. Provider profiles](#11-provider-profiles--profiles)); provider
+  creation itself stays the user-only step § 10 points at
+  ([`infra/dev-install/providers.md`](../../infra/dev-install/providers.md));
+- the gateway admits the App's credentialed host(s) — `github.com` and, for
+  the REST leg, `api.github.com`, per the
+  [#212 amendment](#credentialed-hosts-and-l4-only-rules-212): without
+  it every start that attaches the provider answers
+  `502 credential_rule_l4_only`, and the live rows are BLOCKED on the
+  prerequisite, not a code defect.
+
+Binding an agent is the **existing** shared-provider flow (the token service
+owns credentials, the console owns bindings):
+
+1. wait for the first
+   `token-service: installation token delivered` line (connection, provider,
+   expiry, target count);
+2. as admin, register the instance:
+   `POST /api/admin/shared-providers` with the `provider` name;
+3. as the agent owner, attach it:
+   `PUT /api/agents/:id/shared-providers`;
+4. start (or recreate) the agent — the attach lands on the next create.
+
+The sandbox only ever holds the **placeholder**: the profile substitutes the
+token at the endpoint, and the sandbox env carries
+`openshell:resolve:env:<NAME>` (never the value). A git client must present
+the placeholder in the authorized header — e.g. a credential helper that
+echoes it, with `username=x-access-token`:
+
+```bash
+git config --global credential.helper \
+  '!f() { echo username=x-access-token; echo "password=$GIT_TOKEN"; }; f'
+```
+
+**`gh` and the REST API (bearer) — owner-run profile.** The shipped
+`github-https` profile substitutes the token as HTTPS **basic** auth on
+`github.com:443` only (git clone/push). A harness that calls the GitHub REST
+API needs its own profile for `api.github.com:443` with
+`auth_style: bearer`; the same installation token then rides
+`Authorization: Bearer <token>`, which is what `gh` sends for `GH_TOKEN`.
+This profile is **not shipped**: it is owner-run material, imported
+platform-scoped exactly like `github-https`
+(`.install.sh profiles`,
+[§ 11. Provider profiles](#11-provider-profiles--profiles)), and its live
+behaviour is OWED with live row B. Exact content:
+
+```yaml
+id: github-api
+display_name: GitHub REST API (installation token)
+description: "GitHub REST API bearer credential for gh/curl; scoped to api.github.com:443"
+category: source_control
+credentials:
+- name: token
+  description: GitHub App installation token (minted by the token service)
+  env_vars:
+  - GH_TOKEN
+  required: true
+  auth_style: bearer
+  header_name: authorization
+discovery:
+  credentials:
+  - token
+endpoints:
+- host: api.github.com
+  port: 443
+  path: /**
+  protocol: rest
+  access: read-write
+  enforcement: enforce
+  allow_uninspected_credentials: true
+binaries:
+- /usr/bin/curl
+- /usr/local/bin/curl
+- /usr/bin/gh
+- /usr/local/bin/gh
+```
+
+Two constraints on that snippet:
+
+- **One profile for every instance.** `tokenService.profile` is one value
+  for all connections, so a deployment picks one leg: `github-https` (git on
+  `github.com`, basic) **or** `github-api` (REST, bearer). The connection
+  that uses this profile must deliver the token under its env name:
+  `credentialKeys: ["GH_TOKEN"]` (`gh` reads `GH_TOKEN`/`GITHUB_TOKEN`; the
+  git-over-HTTPS helper above stays on `github-https`). Serving both legs
+  from one token service would need a second profile and a second
+  deployment — not supported here; live row B records which recipe worked.
+- **`binaries` name the processes that open the connection**, and they are
+  checked against the sandbox image: the `curl` paths above are the ones the
+  shipped `github-https` already lists; if the API leg runs through `gh`,
+  list the harness image's real `gh` path (confirm it in a sandbox with
+  `readlink -f "$(command -v gh)"`) — a profile is binary-, host- and
+  path-scoped, so a glob on an entry-point script never matches. The gateway
+  must also admit the credentialed `api.github.com:443` rule (the #212
+  amendment above).
+
+Removal and revocation: drop the connection from `tokenService.connections`
+and roll the Deployment (the config is boot-fixed). Renewals stop; the last
+token dies at GitHub's own `expires_at`, within one renewal period (≤60 min),
+enforced by GitHub rather than the gateway. Removing a connection does **not**
+delete the provider instance (documented cleanup:
+`openshell provider delete <name>`, or the admin's provider delete). The
+immediate cut is deleting the provider, but the supervisor snapshot's live-cut
+behaviour is unverified — do not overclaim it; record what the sandbox sees.
+
+Live status: **not live-verified** — code + unit evidence only. Every live
+row (first delivery, an agent working >2 h across ≥3 renewals,
+removal-within-one-period, the no-value-surfaces check and a mid-window pod
+restart) is owner-gated and OWED; each starts with the § Sandbox egress
+preflight below, and a failed preflight invalidates the row.
 
 ## Exposed app services (#113)
 
@@ -861,17 +1193,20 @@ The declarative lifecycle has **no chart value**: the loop's cadence and
 bounds are compiled constants (`reconciler/loop.ts`, `lease.ts`) with test
 seams, and the projection and lease live in `agent_runtime` (the intent is
 `agents.desired_state`; migration `026`, with `028`'s
-`chat_composed`/`intent_version`, `029`'s idle fields and `031`'s
-`running_since`). One loop runs per console replica,
+`chat_composed`/`intent_version`, `029`'s idle fields, `031`'s
+`running_since` and `044`'s `host_start`). One loop runs per console
+replica,
 and every replica is safe on the lifecycle path: a due row is claimed with
 `FOR UPDATE SKIP LOCKED` plus a time lease and every finish is
-holder-checked. Configuration writes, the revocation registry and the socket
-caps are still per pod, so `replicaCount: 1` stays for those.
+holder-checked. Configuration writes, revocation and session delivery are
+shared across replicas (#271, § Console topology); the socket caps stay
+per pod (the effective total doubles with two replicas). The chart's
+`replicaCount` defaults to `1`.
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| poll | `3 s` | cadence, not a latency bound: the next tick starts 3 s after the previous one finishes (a busy tick awaits its workers first); a route's intent signals the loop immediately |
-| re-observe | `5 s` / `2 s` | converged / transitional rows |
+| poll | `1 s` | cadence, not a latency bound: the next tick starts 1 s after the previous one finishes (a busy tick awaits its workers first); a route's intent signals the loop immediately. #507 — 1 s makes the transitional re-observe below real (a 2 s interval under a 3 s tick was tick-bounded), and adds claim queries only: the claim gates on `next_attempt_at`, so each due row is still observed once per due interval |
+| re-observe | `5 s` / `1 s` | converged / transitional rows |
 | observation retry | `10 s` | a failed gateway read burns no attempt |
 | step bound | `8` | attempts 1–7 back off 2 s → 128 s; the 8th parks the row one hour and projects `error` |
 | lease TTL | derived | the next whole minute strictly above the full supported step envelope; 2 940 000 ms (49 min) at the shipped 45 s delete default, 3 000 000 ms (50 min) only at the compiled fallback bounds |
@@ -966,9 +1301,9 @@ saving that row are the owner's gate step, and neither is a chart value.
 
 A committed stop writes exactly one `agent.stop` line with `reason: 'idle'`
 and `actor: 'system'` (ADR-015 amendment). The terminal-attachment registry
-is in-process: the console runs one replica, so an attachment on another
-replica would be invisible (the DB guard is the only cross-replica safety) —
-a documented residual, ADR-018.
+is in-process: the attachment registry is in-process, so an attachment
+on another replica is invisible to the idle sweep (the DB guard is the only
+cross-replica safety) — a documented residual, ADR-018.
 
 ### Session channel bound (#353)
 
@@ -1001,6 +1336,73 @@ constants (a slow consumer is disconnected and resumes from
 `Last-Event-ID`). Revocation and shutdown end a stream with the final
 `event: revoked` frame and FIN, so a draining pod never waits on a
 keep-alive SSE connection.
+
+### console-next (consoleNext.*) (#522)
+
+`consoleNext.enabled` (default `false`) renders exactly three extra objects:
+the static Deployment, its Service and the same-host `/next` Route. With the
+switch off the chart renders the pre-#522 object set byte for byte (the
+`chart-console-next.test.sh` leg asserts it); uninstall the demo by setting
+it back to `false` and upgrading (or by deleting the workspace, the workflow
+and the three templates).
+
+| Key | Meaning |
+|---|---|
+| `consoleNext.image.repository` | `quay.io/rh-aiservices-bu/agents-jukebox-console-next` (the image workflow's image). |
+| `consoleNext.image.tag`, `.digest` | Both required when enabled; the image ref is always `repo:tag@sha256:…`. The schema's digest pattern rejects a non-digest value even while the demo is off. |
+| `consoleNext.host` | Required when enabled: the console Route's host **verbatim** (`oc get route agents-jukebox -o jsonpath='{.spec.host}'`). A different host is cross-origin and breaks the session cookie and the Origin checks; the render fails on a URL, a path or a port. |
+| `consoleNext.extraThemes` | Optional existing ConfigMap in the release namespace, mounted read-only at `/usr/share/nginx/html/next/themes/extra` — the directory nginx serves as `/next/themes/extra/` (`optional: true`, so deleting it leaves the pod running). Its keys are theme files; `index.json` adds themes to the picker without a rebuild. |
+| `consoleNext.resources` | Container resources; default `{}`. |
+
+The render fails loud when the demo is enabled without `route.enabled`
+(there is no origin to share), without the host, without the tag or without
+the digest.
+
+### Telegram notifications channel (channels.telegram.*) (#390)
+
+The channel is OFF by default: with `channels.telegram.enabled=false` the
+render is byte-identical to the pre-#390 set (no object, no `TELEGRAM_`
+env, no new mount). Enabling it adds ONE dial-out Deployment of the console
+image (`<release>-telegram-bot`, entrypoint
+`apps/backend/dist/telegram-bot.js`) — no Service, no Route, no probes, no
+database, no gateway and no ServiceAccount token — plus the console's
+channel env and service-credential mount.
+
+| Value | Env | Default | Notes |
+| --- | --- | --- | --- |
+| `channels.telegram.enabled` | — | `false` | The switch; off renders nothing. |
+| `channels.telegram.mode` | `TELEGRAM_CHANNEL_MODE` | `notifications` | The only implemented mode; `full` fails the render and the backend/bot refuse to boot. |
+| `channels.telegram.existingSecret` | — | `agents-jukebox-telegram` | A Secret NAME; the chart never templates a value. |
+| `channels.telegram.botTokenKey` | `TELEGRAM_BOT_TOKEN_PATH` (bot) | `bot-token` | The bot token's key; the console never mounts it. |
+| `channels.telegram.serviceTokenKey` | `TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH` (console) / `TELEGRAM_SERVICE_TOKEN_PATH` (bot) | `service-token` | The shared service credential (>=43 chars); both pods mount it. |
+| `channels.telegram.botUsername` | `TELEGRAM_BOT_USERNAME` | `""` | Non-secret; shown in the console; empty = no t.me link. |
+| `channels.telegram.pollTimeoutSeconds` | `TELEGRAM_POLL_TIMEOUT_SECONDS` | `25` | getUpdates long poll, 1..50. |
+| `channels.telegram.feedIntervalSeconds` | `TELEGRAM_FEED_INTERVAL_SECONDS` | `3` | Feed read cadence, 1..60. |
+| `channels.telegram.notificationsRetentionDays` | `TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS` | `7` | The notification retention bound, 1..365: the console's hourly retention sweep purges `channel_notifications` past it (independent of the bot and of session retention), and every feed read purges too. With the channel off the sweep uses this default. |
+| `channels.telegram.resources` | — | `{}` | The bot container's requests/limits. |
+
+Create the Secret before the upgrade (never echoed to a log):
+
+```sh
+oc create secret generic agents-jukebox-telegram \
+  --from-literal=bot-token=<the BotFather token> \
+  --from-literal=service-token="$(openssl rand -base64 48)"
+```
+
+The console's volume projects exactly `serviceTokenKey`; the bot's volume
+projects both keys. Both files are read at boot; a rotation needs both pods
+restarted. The bot is a hard-coded singleton (`replicas: 1`,
+`strategy: Recreate`) because Telegram's `getUpdates` is exclusive — two
+pollers on one token must never race. egress: the bot needs
+`api.telegram.org:443` outbound plus the console Service in-cluster; the
+console itself needs no new egress (it never calls Telegram). Setting
+`enabled=false` and upgrading removes the bot Deployment and the console
+env/mount; the Secret and the database rows stay (an inert pair of tokens
+and four tables nothing reads). The console's hourly retention sweep still
+purges `channel_notifications` past the retention bound (the default 7 days
+while the channel is off), so a switch-off cannot grow the table while the
+links — now unremovable — remain. The `mode: full` conversation channel is a
+separately reviewed follow-up, not a value this chart accepts.
 
 ### `storageQuota.*` (#139)
 
@@ -1301,6 +1703,31 @@ denies the allowed host (verified 2026-12-04: `example.com:443`
 Pass = `CONNECTED` and no `panicked` line. Any `Input/output error`
 with the auxv panic means #295 is still live: stop, do not record the
 leg as passed.
+
+### DNS resolution and the console Route (#423, decided 2026-12-08)
+
+The supervisor's resolver maps **every hostname** to a synthetic
+`198.18.0.x` address; DNS is not policy-filtered. Inside a live 0.9.0
+hmbox sandbox on 0.1.11 (2026-12-08):
+
+```text
+getent hosts <console Route>  -> 198.18.0.2 <console Route>
+getent hosts example.com      -> 198.18.0.5 example.com
+curl https://<console Route>/api/health -> curl (7), Could not connect
+curl https://example.com                -> curl (7), Could not connect
+```
+
+The denial is the transparent proxy's **host + resolved binary** check,
+not name resolution: a host is reachable only through a rule that names
+both. The console Route has one platform rule, composed for the
+session-host binary only (endpoint exclusivity, ADR-016 §3), so a browser
+process in a sandbox is denied — and adding it would let any page reach
+`/agent-channel/**` with the channel bearer substituted (the provider's
+substitution is endpoint-scoped, not binary-scoped: S18). Not widened.
+Browser rows that load the console URL run on the workstation browser
+(the `test-ui` seat); the sandbox-local `data:` browser smoke stays the
+sandbox check. Reopen #423 if upstream adds path/binary-scoped
+substitution isolation for the channel endpoint.
 
 ### Gateway admission limit (#145)
 
@@ -1801,11 +2228,10 @@ PVC is **retained on uninstall** (no `volumeClaimTemplates` cleanup) —
 delete it manually to fully tear down a release. The migration step
 alone is safe under multiple pods: the migration runner serialises on
 a Postgres advisory lock, so the first console pod to reach
-`runMigrations` wins and the rest no-op — this does not lift the
-`replicaCount: 1` requirement from [§ Console topology](#console-topology),
-which is about `#179`'s in-process locks, the per-pod revocation
-registry and the per-pod socket caps — not migrations; `/term` tickets are
-shared now (`#101`, `016`). The first console pod may restart a few times
+`runMigrations` wins and the rest no-op. `replicaCount: 2` is supported
+([§ Console topology](#console-topology)); the remaining per-pod facts are
+the socket caps and the local-pod file-transfer path, not migrations;
+`/term` tickets are shared (`#101`, `016`). The first console pod may restart a few times
 until PostgreSQL's readiness probe passes — this is expected, not a
 failure.
 
@@ -2162,11 +2588,10 @@ on them — unlike the PostgreSQL exactly-one-of guard above), but
 startup (`loadAuthConfig` requires both). The session is a stateless
 signed cookie (ADR-011 as amended by issue #74) — no server-side
 revocation, no refresh; expiry forces re-login. See
-[§ Console topology](#console-topology) for the single-replica
-constraint this depends on: the session stays a stateless signed cookie;
-the console still runs one replica for the three per-pod facts named
-there (#179's locks, the revocation registry, the socket caps) —
-`/term` tickets are shared now (#101).
+[§ Console topology](#console-topology): the session stays a
+stateless signed cookie; with `replicaCount: 2` the locks, revocation and
+session delivery are shared (#271), and the socket caps stay per pod —
+`/term` tickets are shared (#101).
 
 **Logout.** See
 [`keycloak-configuration.md` § Logout](keycloak-configuration.md#logout)

@@ -1,7 +1,7 @@
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type { AgentCredential } from '@agents-jukebox/shared';
 import { fireEvent, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { stubApi } from '../test/api';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { CredentialModal, REPLACE_CONFLICT_MESSAGE } from './CredentialModal';
 
@@ -205,6 +205,32 @@ describe('CredentialModal', () => {
     const methods = mock.mock.calls.map(([, init]) => init?.method);
     expect(methods.indexOf('DELETE')).toBeGreaterThanOrEqual(0);
     expect(methods.indexOf('DELETE')).toBeLessThan(methods.indexOf('POST'));
+  });
+
+  it("replace mode keeps the credential's connectionId instead of dropping the link (#455)", async () => {
+    const linked: AgentCredential = { ...CREDENTIAL, connectionId: 'github' };
+    const mock = stubApi({
+      [`DELETE /api/agents/${AGENT_ID}/credentials/${CREDENTIAL.id}`]: { status: 204 },
+      [`POST /api/agents/${AGENT_ID}/credentials`]: { status: 201, body: linked },
+    });
+    const onSaved = vi.fn();
+    renderWithProviders(
+      <CredentialModal
+        agentId={AGENT_ID}
+        mode={{ kind: 'replace', credential: linked }}
+        onClose={vi.fn()}
+        onSaved={onSaved}
+      />,
+    );
+    fireEvent.change(passwordValue(), { target: { value: SENTINEL } });
+    fireEvent.click(screen.getByRole('button', { name: 'Replace' }));
+    await vi.waitFor(() => expect(onSaved).toHaveBeenCalled());
+    const post = mock.mock.calls.find(([, init]) => init?.method === 'POST');
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({
+      name: 'github-token',
+      connectionId: 'github',
+    });
   });
 
   it('a POST failure after a successful DELETE keeps the modal open with the removed-but-not-recreated alert, and a retry tolerates the now-404 DELETE', async () => {

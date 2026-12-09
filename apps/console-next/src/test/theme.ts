@@ -1,0 +1,87 @@
+/** A complete theme for component tests (the real documents are covered by
+ *  the contract tests reading the shipped JSON). */
+import type { Theme } from '../theme/contract';
+
+const ANSI = [
+  '#000000',
+  '#111111',
+  '#222222',
+  '#333333',
+  '#444444',
+  '#555555',
+  '#666666',
+  '#777777',
+  '#888888',
+  '#999999',
+  '#aaaaaa',
+  '#bbbbbb',
+  '#cccccc',
+  '#dddddd',
+  '#eeeeee',
+  '#ffffff',
+];
+
+export const TEST_THEME: Theme = {
+  id: 'redhat',
+  name: 'Red Hat',
+  mode: 'dark',
+  color: {
+    bg: '#151515',
+    surface: '#151515',
+    surfaceAlt: '#1f1f1f',
+    raised: '#292929',
+    line: '#383838',
+    controlLine: '#4d4d4d',
+    text: '#ffffff',
+    textMuted: '#c7c7c7',
+    accent: '#c00000',
+    accentMark: '#ee0000',
+    onAccent: '#ffffff',
+    link: '#f89b9b',
+    selectedBg: '#292929',
+    selectedEdge: '#ee0000',
+    okBg: '#1e3a25',
+    okText: '#afdc8f',
+    warnBg: '#1f1f1f',
+    warnLine: '#f5921b',
+    dangerText: '#f89b9b',
+    idle: '#c7c7c7',
+  },
+  font: {
+    text: 'sans-serif',
+    display: 'sans-serif',
+    mono: 'monospace',
+    baseSize: '14px',
+  },
+  shape: {
+    control: '999px',
+    item: '6px',
+    card: '0px',
+    cardShadow: 'none',
+    workspaceInset: '0px',
+  },
+  terminal: {
+    dark: {
+      background: '#151515',
+      foreground: '#f2f2f2',
+      cursor: '#ee0000',
+      selection: '#4d4d4d',
+      ansi: ANSI,
+    },
+    light: {
+      background: '#ffffff',
+      foreground: '#151515',
+      cursor: '#c00000',
+      selection: '#e0e0e0',
+      ansi: ANSI,
+    },
+  },
+  syntax: {
+    keyword: '#f89b9b',
+    string: '#afdc8f',
+    number: '#ffe072',
+    comment: '#a3a3a3',
+    function: '#a6d6ff',
+  },
+  avatar: ['#f89b9b', '#afdc8f', '#a6d6ff'],
+};

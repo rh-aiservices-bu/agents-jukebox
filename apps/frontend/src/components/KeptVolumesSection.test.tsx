@@ -3,10 +3,11 @@
 // 502-keeps-the-row outcomes, the error + Retry state and the truncation
 // notice in both modes (#251). The section owns its data; every test stubs
 // the fetch through `stubApi` (no real network, no Keycloak).
+
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider, useNotifications } from '../contexts/NotificationContext';
-import { stubApi } from '../test/api';
 import { makeKeptVolume } from '../test/fixtures';
 import { KeptVolumesSection } from './KeptVolumesSection';
 

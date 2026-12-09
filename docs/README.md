@@ -31,10 +31,16 @@ harmful — prune it.
   engineer or agent could plausibly get it wrong at real cost without it.
   One short file per decision: context, options, choice, consequences,
   status (`decided` / `provisional` / `superseded by ADR-X`).
-- **Spikes are recorded.** Every reality check gets a file under
+- **Spikes are recorded, and their artifact is kept when it is
+  product-shaped (owner, 2026-12-09).** Every reality check gets a file under
   `project/spikes/`: the question, the assumption it gates, the method,
   success criteria, and — after running it — the findings and the design
-  impact. An unrun spike gates the surfaces that depend on it.
+  impact. An unrun spike gates the surfaces that depend on it. A spike that
+  produces product-shaped code is **not** thrown away: the code lands in the
+  repository (a workspace or module), with tests and a way to run it, and the
+  record points at it. A throwaway is for a measurement (a probe script, a
+  timing run), never for an interface; if the outcome is meant to be
+  demonstrable or comparable, build it in the tree from the start.
 - **Status is disposable.** `project/status.md` is rewritten constantly,
   never archived; durable facts move to `project/lessons.md`. Everything
   else is append-mostly.

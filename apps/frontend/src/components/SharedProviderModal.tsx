@@ -12,6 +12,8 @@
  * credential env vars, a display name, and a harness scope. No credential
  * value exists anywhere in this flow (invariant 3).
  */
+
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { AvailableProviderProfile, Harness } from '@agents-jukebox/shared';
 import { HARNESS_NAMES, platformEnvConflicts } from '@agents-jukebox/shared';
 import {
@@ -36,7 +38,6 @@ import {
 import { useEffect, useState } from 'react';
 import { createSharedProvider, listAvailableProviderProfiles } from '../lib/adminApi';
 import { validateSharedDisplayName } from '../lib/adminValidation';
-import { ApiError } from '../lib/api';
 
 export interface SharedProviderModalProps {
   onClose: () => void;

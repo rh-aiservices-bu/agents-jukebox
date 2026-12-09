@@ -62,10 +62,10 @@ operation toward the intent, and records the outcome with backoff.
    second axis. Storing a finer phase would duplicate the gateway's state
    machine; storing the projection would lose the ability to re-derive.
 3. **One loop, leases in PostgreSQL.** Each console replica runs one loop.
-   Every poll (3 s, or immediately on a route's signal) claims up to 20 due
-   rows with `FOR UPDATE SKIP LOCKED` + a time lease, runs one step per row
-   in a 4-worker pool, and records the outcome only if the lease is still
-   its own (holder-checked `finishClaim`). The TTL is derived at boot from
+   Every poll (1 s since #507, or immediately on a route's signal) claims up
+   to 20 due rows with `FOR UPDATE SKIP LOCKED` + a time lease, runs one step
+   per row in a 4-worker pool, and records the outcome only if the lease is
+   still its own (holder-checked `finishClaim`). The TTL is derived at boot from
    the deployment's configured deadlines (`reconciler/lease.ts`) and covers
    the FULL supported step envelope without any renewal: the supported worst
    case is one chat-declared recreate, with its outcome write, and the sum
@@ -687,3 +687,16 @@ observed phase: the gateway phase is authoritative, the token is cleared by
 that outcome, and only the next claim decides start/pending/recreate. A
 failure of the resolve keeps the token (r17's rule) and the next claim
 retries; no other step can run while the ambiguity exists.
+
+**Amendment 2026-12-08, #505 — the second durable composition fact.** The
+composition record beside `chat_composed` gains `host_start` (`'image'` =
+the create composed the image's canonical main process that starts the
+session host with the sandbox, `'exec'` = the pre-#505 empty command; the
+pre-create marker fails closed to `'exec'`). Like `chat_composed` it is
+written only by the create step's accepted record (`setComposition`, the
+same statement as the runtime status) and the fail-closed pre-create
+marker (`markCompositionUnknown`), never by an intent, a claim, a renewal,
+`finishClaim`, the upgrade seed, a discard or a restore; every default is
+`'exec'`. It is read at claim time only and selects the short image-start
+settle instead of the 20 s grace for a fresh absence; the grace stays the
+dropped channel's. It is not part of the projection or `readPreExecState`.

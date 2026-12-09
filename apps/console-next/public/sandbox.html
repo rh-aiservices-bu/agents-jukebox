@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Preview sandbox</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 16px;
+        font-family: system-ui, sans-serif;
+        font-size: 14px;
+        line-height: 1.45;
+      }
+    </style>
+  </head>
+  <body>
+    <p>Sandbox shell — the app posts document HTML to this frame.</p>
+    <script>
+      // window listeners survive document.open()/write(); a document listener
+      // would be replaced by the written report (the spike's caveat).
+      addEventListener('message', (event) => {
+        if (event.source !== window.parent) return;
+        if (event.data?.type !== 'render' || typeof event.data.html !== 'string') return;
+        document.open();
+        document.write(event.data.html);
+        document.close();
+      });
+      // No CSP-violation listener here: `document.write` above replaces the
+      // document and drops every window listener registered before it, so a
+      // listener put here never fires. The app decides the "external content
+      // is blocked" notice from the document source (`usesExternalContent`).
+      parent.postMessage({ type: 'preview-ready' }, '*');
+    </script>
+  </body>
+</html>

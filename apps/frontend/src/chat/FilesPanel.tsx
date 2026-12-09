@@ -10,6 +10,15 @@
  * limits come from `GET /files/list` (the deployment's real values), and a
  * selection over them is refused before any request.
  */
+
+import {
+  downloadFileUrl,
+  FILE_TOO_LARGE_MESSAGE,
+  listFiles,
+  mapSessionError,
+  TOO_MANY_FILES_MESSAGE,
+  uploadFile,
+} from '@agents-jukebox/client-logic/sessionApi';
 import type { FileListEntry, FileListResponse, SessionFileDir } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -30,14 +39,6 @@ import {
   Title,
 } from '@patternfly/react-core';
 import { useCallback, useEffect, useState } from 'react';
-import {
-  downloadFileUrl,
-  FILE_TOO_LARGE_MESSAGE,
-  listFiles,
-  mapSessionError,
-  TOO_MANY_FILES_MESSAGE,
-  uploadFile,
-} from '../lib/sessionApi';
 
 export interface FilesPanelProps {
   agentId: string;

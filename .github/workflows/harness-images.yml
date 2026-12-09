@@ -422,8 +422,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # The shared session-host pin for both carriers (ocbox and hmbox). It
-      # is refreshed from a session-host.yml run before an hmbox dispatch.
+      # The shared session-host pin for every image that carries the host
+      # (ocbox, hmbox, cxbox, ccbox, qcbox and ompbox). It is refreshed from
+      # a session-host.yml run before a dispatch.
       - name: Read the session host pin
         id: session_host
         run: |
@@ -645,6 +646,15 @@ jobs:
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "ref=${IMAGE_ORG}/ompbox:${tag}" >> "$GITHUB_OUTPUT"
 
+      # The shared session-host pin (#387): ompbox carries the host too, so
+      # it builds with the same digest-pinned reference as every carrier.
+      - name: Read the session host pin
+        id: session_host
+        run: |
+          set -euo pipefail
+          test -s images/ocbox/session-host.pin
+          echo "image=$(cat images/ocbox/session-host.pin)" >> "$GITHUB_OUTPUT"
+
       - name: Log in to Quay.io
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
@@ -670,6 +680,7 @@ jobs:
           build-args: |
             BASE_IMAGE=${{ needs.base.outputs.ref }}
             HARNESS_VERSION=${{ needs.plan.outputs.ompbox_version }}
+            SESSION_HOST_IMAGE=${{ steps.session_host.outputs.image }}
           provenance: false
           sbom: false
           cache-from: type=gha,scope=harness-ompbox

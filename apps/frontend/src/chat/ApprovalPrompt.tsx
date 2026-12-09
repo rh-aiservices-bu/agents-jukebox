@@ -24,6 +24,11 @@
  * `NetworkDecisionNote` says that an advisor proposal was recorded but does
  * not take effect — never that the rule is live.
  */
+
+import { ApiError } from '@agents-jukebox/client-logic/api';
+import { decidePermission, mapSessionError } from '@agents-jukebox/client-logic/sessionApi';
+import { useNetworkRequests } from '@agents-jukebox/client-logic/useNetworkRequests';
+import type { ChatPermissionItem } from '@agents-jukebox/client-logic/viewModel';
 import {
   type NetworkRequest,
   PERMISSION_OPTIONS,
@@ -39,10 +44,6 @@ import {
   unsupportedText,
 } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
-import { ApiError } from '../lib/api';
-import { decidePermission, mapSessionError } from '../lib/sessionApi';
-import { useNetworkRequests } from '../lib/useNetworkRequests';
-import type { ChatPermissionItem } from './viewModel';
 
 const PERMISSION_OPTION_TEXT: Record<PermissionOption, string> = {
   allow_once: 'Allow once',

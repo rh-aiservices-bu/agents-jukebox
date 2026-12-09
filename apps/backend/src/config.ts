@@ -116,6 +116,11 @@ export interface BackendConfig {
   credentialMaxPerAgent: number; // CREDENTIAL_MAX_PER_AGENT, default 20, 0 = off
   termMaxSocketsPerAgent: number; // TERM_MAX_SOCKETS_PER_AGENT, default 3
   termMaxSocketsPerUser: number; // TERM_MAX_SOCKETS_PER_USER, default 8
+  // #388 — the internal usage ingest's bearer, read ONCE at boot from
+  // USAGE_INGEST_SECRET_PATH's content (a mounted-Secret file PATH in
+  // chart/env; the value never appears in either — invariant 3/6). Absent =
+  // the ingest route answers 404 and the proxy starts no flusher.
+  usageIngestSecret?: string;
   // #113 — the proxied-app surface's bounds. Optional with the compiled-in
   // defaults below as the production values (the `statusMapCacheMs`
   // precedent), so the many literal test `BackendConfig` objects stay
@@ -212,21 +217,32 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Only ocbox and hmbox declare chat; the other four rows are terminal-only.
+// Six rows declare chat: ocbox and hmbox natively, cxbox through the pinned
+// Codex ACP adapter its image carries (#384), qcbox through Qwen Code's own
+// `--acp` server (#386), ccbox through the pinned Claude Code ACP adapter
+// with its Agent SDK child pinned to the image CLI (#385) and ompbox through
+// omp's own `acp` server behind the model-flag wrapper (#387).
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   ccbox: {
+    // #385 — chat through the pinned Claude Code ACP adapter
+    // (@zed-industries/claude-code-acp 0.16.2). The image pins the adapter's
+    // Agent SDK child to the image CLI (CLAUDE_CODE_EXECUTABLE); the SDK's
+    // bundled cli.js stalls under the MaaS proxy while the CLI answers. Wire
+    // record: logs/m28/385-wire2.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-49@sha256:ad3edea6c3c61d617eb895aab583fd46ca3f0f6f6ebb2d0ce6fc224eec04046a',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/claude-code-acp'],
+    sessionResume: true,
     memoryDir: null,
   },
   ocbox: {
+    // #522 — rebuilt on session host 0.1.0-33 (the first carrying the
+    // ended-turn permission guard); harness-images run 48341053308.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-37@sha256:9340b33740e9f0799269045880376266c270329b7dade6bfbb05fa12cd09dba9',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-50@sha256:12ae8e3e4d2388426eb5d139b2fcde0ad56a93358a0632e09e5f01c610b9ed5d',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
@@ -235,41 +251,55 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     memoryDir: null,
   },
   qcbox: {
+    // #386 — chat: Qwen Code 0.29.6 is its own ACP server (`--acp`); the
+    // image also carries session host 0.1.0-31. Wire record:
+    // logs/m28/386-wire/README.md.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.29.6-47@sha256:5c81b1434e24fc57b3b3b97279a1c6b5888a1ddf3019507ccc4c0a1ed9bb45aa',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['qwen', '--acp'],
+    sessionResume: true,
     memoryDir: null,
   },
   cxbox: {
+    // #384 — chat through the pinned ACP adapter (codex-acp 0.16.0) the image
+    // carries; the `cxbox-session` wrapper writes the references-only Codex
+    // provider config and execs the adapter (the wire record is
+    // logs/m28/384-wire2/). The image also carries session host 0.1.0-31.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-44@sha256:a6ee6fd0a7929b25005168b5448f975eba23983b2b257c1bad0d9505aa5fb63e',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/cxbox-session'],
+    sessionResume: true,
     memoryDir: null,
   },
   ompbox: {
+    // #387 — chat through omp's own ACP server: the image carries the
+    // `ompbox-session` wrapper, which expands JUKEBOX_LLM_MODEL into the
+    // `aiand/<model>` flag a bare `omp acp` lacks. The MaaS proxy's
+    // `/v1/models` lists publisher-style ids (`publishers/prelude-maas/...`),
+    // so omp's discovered `aiand` catalog resolves them and turns complete
+    // (wire record logs/m28/387-wire/; live rows on 18.12.2-48).
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-52@sha256:16764d7f36c708745486a0e608646dd74cb0a130c731f80d8720186d90a3b072',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/ompbox-session'],
+    sessionResume: true,
     memoryDir: null,
   },
   hmbox: {
-    // #378: the CI build of this branch (harness-images run 48101352723,
-    // Pinned ref; rebuilt on session host 0.1.0-28 for #488). A catalog
-    // image change is audited (#194).
+    // #378: built in this repository; #522 rebuilt it on session host
+    // 0.1.0-33 (the first carrying the ended-turn permission guard),
+    // harness-images run 48343043328. A catalog image change is audited
+    // (#194).
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-38@sha256:de70c3c2606eee2d23b4128b4c282d80a9b51f0b770874d16991c10227c471c4',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-53@sha256:57f53a4f046c04fb9e3ac429ac9445f734b0ecb9f8777dd70e52034ecbc5fe0e',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
@@ -391,6 +421,32 @@ function readPemFile(env: Record<string, string | undefined>, name: string): Buf
     throw new Error(`${name} file ${path} is empty`);
   }
   return Buffer.from(content);
+}
+
+/** #388 — a secret file's CONTENT (trimmed), read once at boot. The KEY and
+ *  PATH may appear in an error; the content never does (invariant 3). An
+ *  absent/empty env value = undefined (the ingest stays off). Deliberately
+ *  local: `db/connection.ts`'s `readSecretFileAt` imports this module, a
+ *  cycle. */
+function readSecretTextFile(
+  env: Record<string, string | undefined>,
+  name: string,
+): string | undefined {
+  const path = env[name];
+  if (path === undefined || path.trim().length === 0) {
+    return undefined;
+  }
+  let content: string;
+  try {
+    content = readFileSync(path, 'utf8');
+  } catch (err) {
+    throw new Error(`${name} file ${path} is not readable: ${(err as Error).message}`);
+  }
+  const trimmed = content.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${name} file ${path} is empty`);
+  }
+  return trimmed;
 }
 
 /** #86 — the admin ceiling for agent egress, `AGENT_NETWORK_GLOBAL_ALLOW`
@@ -972,6 +1028,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     credentialMaxPerAgent,
     termMaxSocketsPerAgent,
     termMaxSocketsPerUser,
+    usageIngestSecret: readSecretTextFile(env, 'USAGE_INGEST_SECRET_PATH'),
     appProxy,
     offerings: loadOfferingsConfig(env),
   };

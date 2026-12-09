@@ -1,8 +1,8 @@
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type { AgentCredential } from '@agents-jukebox/shared';
 import { fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useNotifications } from '../contexts/NotificationContext';
-import { stubApi } from '../test/api';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { AgentCredentialsSection, PROFILE_OUT_OF_DATE_LABEL } from './AgentCredentialsSection';
 import { AlertToastGroup } from './AlertToastGroup';
@@ -131,6 +131,18 @@ describe('AgentCredentialsSection', () => {
     expect(screen.queryByRole('button', { name: 'Add credential' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Value', { exact: false })).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
+  });
+
+  it('a linked credential shows its connection id, and an unlinked one does not (#455)', async () => {
+    stubApi({
+      [`GET /api/agents/${AGENT_ID}/credentials`]: {
+        status: 200,
+        body: [{ ...CRED, connectionId: 'github' }],
+      },
+    });
+    renderSection();
+    const link = await screen.findByText('github');
+    expect(link.closest('.pf-v6-c-label')).not.toBeNull();
   });
 
   it('hosts render as compact Labels', async () => {

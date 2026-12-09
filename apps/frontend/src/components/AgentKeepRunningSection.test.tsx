@@ -1,10 +1,11 @@
 // #374 — the Configuration tab's keep-running switch: the admin cap gate, the
 // on/off writes (immediate, no Save button), the shared-user read-only line
 // and the 403 mapping. Every request is stubbed (`stubApi`), no network.
+
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider, useNotifications } from '../contexts/NotificationContext';
-import { stubApi } from '../test/api';
 import { AGENT_OWNED, authenticatedApi, makeAgent, makeQuotasUsage } from '../test/fixtures';
 import { AgentKeepRunningSection } from './AgentKeepRunningSection';
 

@@ -1,0 +1,209 @@
+import type { AgentSummary, CurrentUserResponse, SessionSummary } from '@agents-jukebox/shared';
+import { act, fireEvent, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from './App';
+import { dismissNotice, notifyNotice } from './data/notices';
+import { WAKE_UPLOAD_CANCELLED_MESSAGE } from './lib/useWakeUpload';
+import { renderWithUi } from './test/renderApp';
+
+const USER: CurrentUserResponse = {
+  sub: 'user-sub',
+  username: 'console-user',
+  groups: ['admins'],
+  roles: ['admin'],
+  authMode: 'oauth',
+  expiresAt: '2030-01-01T00:00:00.000Z',
+};
+
+const AGENT: AgentSummary = {
+  id: 'a1',
+  name: 'Data analysis',
+  description: '',
+  ownerSub: 'user-sub',
+  harness: 'ocbox',
+  storageMode: 'private',
+  volumeName: 'agent-a1',
+  sharedVolumeName: null,
+  generation: 1,
+  sandboxName: 'sb-a1',
+  createdAt: '2026-12-01T00:00:00.000Z',
+  updatedAt: '2026-12-01T00:00:00.000Z',
+  status: 'running',
+  role: 'owner',
+  primaryInterface: 'chat',
+  pendingNetworkRequests: 2,
+};
+
+const TERMINAL_AGENT: AgentSummary = { ...AGENT, primaryInterface: 'terminal' };
+
+const SESSION: SessionSummary = {
+  id: 's1',
+  agentId: 'a1',
+  title: 'Q4 report',
+  state: 'active',
+  createdBy: 'user-sub',
+  createdAt: '2026-12-07T09:00:00.000Z',
+  lastEventAt: '2026-12-07T10:00:00.000Z',
+  lastSeq: 3,
+};
+
+interface FetchState {
+  me: 'signed-out' | 'signed-in';
+  agents: AgentSummary[];
+  sessions: SessionSummary[];
+}
+
+function installFetch(state: FetchState): ReturnType<typeof vi.fn> {
+  const mock = vi.fn(async (input: unknown) => {
+    const url = String(input);
+    const reply = (status: number, body?: unknown) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => body,
+    });
+    if (url === '/api/auth/me') {
+      return state.me === 'signed-in'
+        ? reply(200, USER)
+        : reply(401, { error: { code: 'unauthenticated', message: 'not signed in' } });
+    }
+    if (url === '/api/auth/info') {
+      return reply(200, { mode: 'oauth', oauthLoginUrl: '/api/auth/login' });
+    }
+    if (url === '/api/harnesses') {
+      return reply(200, [{ key: 'ocbox', interfaces: ['chat', 'terminal'] }]);
+    }
+    if (url === '/api/agents') {
+      return reply(200, { agents: state.agents, total: state.agents.length, truncated: false });
+    }
+    if (url === '/api/agents/a1/sessions') {
+      return reply(200, { sessions: state.sessions });
+    }
+    if (url === '/api/quotas') {
+      return reply(200, {
+        maxAgentsPerUser: 8,
+        maxRunningAgentsPerUser: 4,
+        ownedAgents: 1,
+        runningAgents: 1,
+        keptVolumes: 0,
+      });
+    }
+    return reply(404, { error: { code: 'route_not_found', message: 'not stubbed' } });
+  });
+  vi.stubGlobal('fetch', mock);
+  return mock;
+}
+
+beforeEach(() => {
+  localStorage.clear();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  dismissNotice();
+});
+
+describe('App auth', () => {
+  it('shows the sign-in screen on a 401 from /api/auth/me', async () => {
+    installFetch({ me: 'signed-out', agents: [], sessions: [] });
+    renderWithUi(<App />);
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.getByText(/opens in a separate tab/i)).toBeInTheDocument();
+  });
+
+  it('opens the auth URL in a popup, polls me and renders the shell on success', async () => {
+    vi.useFakeTimers();
+    const state: FetchState = { me: 'signed-out', agents: [], sessions: [] };
+    installFetch(state);
+    const close = vi.fn();
+    const open = vi.spyOn(window, 'open').mockReturnValue({ close } as unknown as Window);
+    renderWithUi(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0]?.[0]).toBe('/api/auth/login');
+    expect(open.mock.calls[0]?.[1]).toBe('aj-next-signin');
+
+    state.me = 'signed-in';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(screen.getByText('Jukebox')).toBeInTheDocument();
+    expect(close).toHaveBeenCalled();
+  });
+
+  it('returns to the sign-in screen when a call reports auth:unauthorized', async () => {
+    installFetch({ me: 'signed-in', agents: [], sessions: [] });
+    renderWithUi(<App />);
+    expect(await screen.findByText('Mine')).toBeInTheDocument();
+    act(() => {
+      window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+    });
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+  });
+});
+
+describe('App routes', () => {
+  it('renders Home at /next/', async () => {
+    installFetch({ me: 'signed-in', agents: [AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/'] });
+    expect(await screen.findByText('Mine')).toBeInTheDocument();
+    expect((await screen.findAllByText('Data analysis')).length).toBeGreaterThan(0);
+  });
+
+  it('renders the workspace at a session route and links sessions under /next', async () => {
+    installFetch({ me: 'signed-in', agents: [AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/agents/a1/sessions/s1'] });
+    expect(await screen.findByRole('heading', { name: 'Q4 report' })).toBeInTheDocument();
+    const link = await screen.findByRole('link', { name: /Q4 report/ });
+    expect(link).toHaveAttribute('href', '/next/agents/a1/sessions/s1');
+  });
+
+  it('opens the New agent dialog from the shell providers', async () => {
+    installFetch({ me: 'signed-in', agents: [AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/'] });
+    fireEvent.click(await screen.findByRole('button', { name: 'New agent' }));
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
+  });
+
+  it('opens Chat by its explicit path for a terminal-first agent with both interfaces', async () => {
+    installFetch({ me: 'signed-in', agents: [TERMINAL_AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/agents/a1/chat'] });
+    expect(
+      await screen.findByText('Pick a session above, or start a new one.'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Chat' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Terminal' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+  });
+
+  it('resolves a session deep link to Chat for a terminal-first agent', async () => {
+    installFetch({ me: 'signed-in', agents: [TERMINAL_AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/agents/a1/sessions/s1'] });
+    expect(await screen.findByRole('heading', { name: 'Q4 report' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Chat' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('renders NotFound for an unknown route', async () => {
+    installFetch({ me: 'signed-in', agents: [], sessions: [] });
+    renderWithUi(<App />, { entries: ['/next/nope'] });
+    expect(await screen.findByText('Page not found')).toBeInTheDocument();
+  });
+
+  it('renders an app-level notice in the shell and dismisses it', async () => {
+    installFetch({ me: 'signed-in', agents: [AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/'] });
+    await screen.findByText('Mine');
+    act(() => {
+      notifyNotice(WAKE_UPLOAD_CANCELLED_MESSAGE);
+    });
+    expect(screen.getByText(WAKE_UPLOAD_CANCELLED_MESSAGE)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByText(WAKE_UPLOAD_CANCELLED_MESSAGE)).toBeNull();
+  });
+});

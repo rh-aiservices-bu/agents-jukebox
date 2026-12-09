@@ -6,6 +6,7 @@ export {
   replaceAgentConfig,
 } from './agent-config-store.js';
 export {
+  AgentCredentialConnectionTakenError,
   AgentCredentialLimitError,
   AgentCredentialNameTakenError,
   type AgentCredentialRefreshRow,
@@ -25,6 +26,7 @@ export {
   type LifecycleActor,
   type LifecycleDesiredState,
   type LifecycleState,
+  type SessionHostStart,
 } from './agent-runtime-store.js';
 export {
   type AgentStatusRow,
@@ -232,6 +234,7 @@ export {
   type CreateSharedVolumeRowInput,
   deleteSharedProviderGuarded,
   deleteSharedVolumeGuarded,
+  getSharedProvidersByBindingRefs,
   getSharedProvidersByNames,
   getSharedVolume,
   insertSharedProvider,
@@ -243,6 +246,7 @@ export {
   listSharedVolumesForUser,
   listSharedVolumesWithUsage,
   replaceAgentSharedProviders,
+  SharedBindingTakenError,
   SharedProviderMissingError,
   SharedRegistryConflictError,
 } from './shared-registry-store.js';
@@ -252,10 +256,36 @@ export {
   recordAgentSkillInstall,
 } from './skill-install-store.js';
 export {
+  claimTelegramLinkCode,
+  confirmTelegramClaim,
+  denyTelegramClaim,
+  getTelegramChannelState,
+  getTelegramLinkStatus,
+  insertChannelNotification,
+  listTelegramFeed,
+  mintTelegramLinkCode,
+  peekTelegramLinkCode,
+  purgeExpiredChannelNotifications,
+  type TelegramClaimRow,
+  type TelegramFeedNotification,
+  type TelegramFeedRow,
+  type TelegramLinkCodeRow,
+  type TelegramLinkRow,
+  unlinkTelegramChannel,
+} from './telegram-channel-store.js';
+export {
   consumeTermTicket,
   deleteExpiredTermTickets,
   insertTermTicket,
 } from './term-ticket-store.js';
+export {
+  ingestUsageBatch,
+  listAdminUsage,
+  listOwnUsage,
+  recordSessionUsage,
+  type SessionUsageDraft,
+  saturatingCount,
+} from './usage-store.js';
 export {
   bindUserDirectory,
   findUsersByUsername,

@@ -57,12 +57,25 @@ export function createMemoryCredentialStore(): MemoryCredentialStore {
         // `aj-<uuid>` cannot collide in practice) — a plain 500.
         throw new Error('agent credential provider name already exists');
       }
+      if (
+        input.connectionId !== undefined &&
+        input.connectionId !== null &&
+        rows.some((s) => s.row.connectionId === input.connectionId)
+      ) {
+        // #455 — the `(agent_id, connection_id)` partial unique.
+        const err = new Error(`connection ${input.connectionId} already linked`);
+        err.name = 'AgentCredentialConnectionTakenError';
+        throw err;
+      }
       const row: AgentCredential = {
         id: input.id,
         name: input.name,
         envVar: input.envVar,
         hosts: [...input.hosts],
         createdAt: new Date().toISOString(),
+        ...(input.connectionId !== undefined && input.connectionId !== null
+          ? { connectionId: input.connectionId }
+          : {}),
       };
       rows.push({ row, providerName: input.providerName });
       byAgent.set(input.agentId, rows);

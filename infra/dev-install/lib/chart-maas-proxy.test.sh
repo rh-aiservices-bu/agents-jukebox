@@ -7,9 +7,10 @@
 # computed from), the Deployment runs the proxy entrypoint on the console
 # image with no ServiceAccount token, the console securityContext plus a
 # read-only root filesystem, the maxInflight env, 63-char-capped object
-# names, the three render guards fail loud, and the dev-install plumbing
+# names, the three render guards fail loud, the dev-install plumbing
 # (MAAS_PROXY_ENABLED / MAAS_PROXY_HOST, `_maas_proxy_values`, the ccbox
-# profile rewrite) holds.
+# profile rewrite) holds, and (#388) the usage hand-off keys mount the
+# existing Secret into both pods only when configured.
 # Needs helm + yq + jq (present on the CI runners and the dev-install
 # operator image). Standalone, not sourced by install.sh — run by hand or
 # from CI:
@@ -561,6 +562,102 @@ if [ "$got" = $'maasProxy:\n  enabled: true\n  host: "agents-jukebox-maas-proxy-
   echo "ok: _maas_proxy_values on renders the derived host"
 else
   echo "FAIL: on _maas_proxy_values = '$got'" >&2
+  fail=1
+fi
+
+# 12. usage metering (#388): off by default; a secret name+key mounts the
+#     existing Secret into both pods as a file PATH and lights the proxy's
+#     internal URL; a name without key fails the render.
+got=$(console_env "$TMPD/default.yaml" USAGE_INGEST_SECRET_PATH)
+if [ -z "$got" ]; then
+  echo "ok: the default console has no USAGE_INGEST_SECRET_PATH"
+else
+  echo "FAIL: default USAGE_INGEST_SECRET_PATH = '$got' (want empty)" >&2
+  fail=1
+fi
+got=$(yq -N ea "select(.kind == \"Deployment\" and $CONSOLE) | [.spec.template.spec.containers[0].volumeMounts[]?.name, .spec.template.spec.volumes[]?.name] | join(\"|\")" "$TMPD/default.yaml")
+case "$got" in
+  *usage-ingest*)
+    echo "FAIL: the default console mounts a usage-ingest volume: $got" >&2
+    fail=1
+    ;;
+  *) echo "ok: the default console mounts no usage-ingest volume" ;;
+esac
+
+if ! render_to "$TMPD/usage.yaml" --set usage.ingestSecret.secretName=usage-secret; then
+  echo "FAIL: helm template failed with the usage Secret" >&2
+  fail=1
+else
+  got=$(console_env "$TMPD/usage.yaml" USAGE_INGEST_SECRET_PATH)
+  if [ "$got" = "/etc/agents-jukebox-usage/ingest-secret" ]; then
+    echo "ok: the console env names the mounted usage secret file PATH"
+  else
+    echo "FAIL: console USAGE_INGEST_SECRET_PATH = '$got'" >&2
+    fail=1
+  fi
+  got=$(yq -N ea "select(.kind == \"Deployment\" and $CONSOLE) | .spec.template.spec.containers[0].volumeMounts[] | select(.name == \"usage-ingest\") | .mountPath" "$TMPD/usage.yaml")
+  if [ "$got" = "/etc/agents-jukebox-usage" ]; then
+    echo "ok: the console mounts usage-ingest at /etc/agents-jukebox-usage (read-only)"
+  else
+    echo "FAIL: console usage-ingest mountPath = '$got'" >&2
+    fail=1
+  fi
+  got=$(yq -N ea "select(.kind == \"Deployment\" and $CONSOLE) | .spec.template.spec.volumes[] | select(.name == \"usage-ingest\") | .secret.secretName" "$TMPD/usage.yaml")
+  if [ "$got" = "usage-secret" ]; then
+    echo "ok: the console usage volume names the existing Secret"
+  else
+    echo "FAIL: console usage volume secretName = '$got'" >&2
+    fail=1
+  fi
+  got=$(yq -N ea "select(.kind == \"Deployment\" and $CONSOLE) | .spec.template.spec.volumes[] | select(.name == \"usage-ingest\") | .secret.items | map(.key + \"=\" + .path) | join(\",\")" "$TMPD/usage.yaml")
+  if [ "$got" = "ingest-secret=ingest-secret" ]; then
+    echo "ok: the console usage volume projects exactly the configured key"
+  else
+    echo "FAIL: console usage volume items = '$got'" >&2
+    fail=1
+  fi
+fi
+
+if ! render_on "$TMPD/usage-on.yaml" --set usage.ingestSecret.secretName=usage-secret; then
+  echo "FAIL: helm template failed with the proxy on and the usage Secret" >&2
+  fail=1
+else
+  got=$(proxy_env "$TMPD/usage-on.yaml" USAGE_INGEST_URL)
+  if [ "$got" = "http://agents-jukebox-console:3000/internal/usage/maas" ]; then
+    echo "ok: the proxy targets the console's internal ingest"
+  else
+    echo "FAIL: proxy USAGE_INGEST_URL = '$got'" >&2
+    fail=1
+  fi
+  got=$(proxy_env "$TMPD/usage-on.yaml" USAGE_INGEST_SECRET_PATH)
+  if [ "$got" = "/etc/agents-jukebox-usage/ingest-secret" ]; then
+    echo "ok: the proxy env names the same mounted file PATH"
+  else
+    echo "FAIL: proxy USAGE_INGEST_SECRET_PATH = '$got'" >&2
+    fail=1
+  fi
+  got=$(yq -N ea "select(.kind == \"Deployment\" and $PROXY) | .spec.template.spec.containers[0].volumeMounts[] | select(.name == \"usage-ingest\") | .mountPath" "$TMPD/usage-on.yaml")
+  if [ "$got" = "/etc/agents-jukebox-usage" ]; then
+    echo "ok: the proxy mounts usage-ingest at /etc/agents-jukebox-usage"
+  else
+    echo "FAIL: proxy usage-ingest mountPath = '$got'" >&2
+    fail=1
+  fi
+  got=$(yq -N ea "select(.kind == \"Deployment\" and $PROXY) | .spec.template.spec.volumes[] | select(.name == \"usage-ingest\") | .secret.secretName" "$TMPD/usage-on.yaml")
+  if [ "$got" = "usage-secret" ]; then
+    echo "ok: the proxy usage volume names the existing Secret"
+  else
+    echo "FAIL: proxy usage volume secretName = '$got'" >&2
+    fail=1
+  fi
+fi
+
+status=0
+out=$(render_to "$TMPD/usage-invalid.yaml" --set usage.ingestSecret.secretName=usage-secret --set usage.ingestSecret.secretKey= 2>&1) || status=$?
+if [ "$status" -ne 0 ] && printf '%s' "$out" | grep -q 'usage\.ingestSecret'; then
+  echo "ok: a usage secret name without a key fails the render naming the key"
+else
+  echo "FAIL: usage name without key (status=$status, err=$out)" >&2
   fail=1
 fi
 

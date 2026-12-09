@@ -24,9 +24,9 @@
 // intent marker and phase: a same-state Start that committed during the
 // renewal reset the phase and bumped `intent_version`, so the claimed ensure
 // is requeued without an exec or an attempt charge and the Start gets its
-// fresh grace on the next claim. An absence on a composed sandbox — a fresh
-// create/recreate (NULL phase), an intent reset (NULL), a dropped channel
-// (`connected`) or an unknown value — first spends one 20 s grace
+// fresh absence window on the next claim. An absence on a composed sandbox —
+// a fresh create/recreate (NULL phase), an intent reset (NULL), a dropped
+// channel (`connected`) or an unknown value — first spends one settle/grace
 // (absorbing the host's own reconnect backoff and covering a fresh create),
 // then one bounded ensure, then rechecks. A terminal-only or unknown
 // composition (`chat_composed` false: terminal-only, a seeded legacy row
@@ -40,6 +40,20 @@
 // restart resumes it. No readiness poll: the loop's observation is the
 // readiness signal.
 //
+// #505 — the harness image can own the start (ADR-016 §7). The create spec
+// of a chat-composed sandbox carries the image's canonical main process
+// (`SandboxSpec.command`: the fixed wrapper literal), and the create records
+// that fact in the durable `agent_runtime.host_start` ('image') beside
+// `chat_composed`; a terminal-only or pre-#505 composition records 'exec'
+// and is byte-identical to the pre-#505 path. On an 'image' row a FRESH
+// absence (an exact NULL phase) spends the short RECONCILE_IMAGE_HOST_SETTLE_MS
+// (5 s: the host boots in 0.26–0.50 s and dials immediately, S23) instead of
+// the 20 s grace, then one idempotent ensure is the fallback. The grace is
+// now the DROPPED channel's (and the pre-#505 sandbox's): a `connected`
+// phase, an unknown phase word and every 'exec' row keep it unchanged. The
+// wrapper's `has-session` makes a healthy image start's fallback ensure a
+// no-op; a broken start is still reported by the ensure's failure path.
+//
 // #374 — idle stop is the THIRD path: once per RECONCILE_IDLE_INTERVAL_MS the
 // tick sweeps the running/current rows after the upgrade seed and BEFORE the
 // claim (so a stop intent committed by the sweep is claimed and stepped in
@@ -47,6 +61,15 @@
 // the guarded system `setDesiredState`, so a message wake, a keep-running
 // switch or an activity change serializes on the agents row. A sweep failure
 // never fails the tick.
+//
+// #507 — the transition cadence: the tick runs every 1 s and a transitional
+// observation (starting/stopping) re-arms the row 1 s out, so `running` is
+// observed within ~1 s of `SandboxReady` (S23 measured 0–3 s under the 3 s
+// tick). The wake-on-intent path is unchanged (every intent writer's `notify`
+// signals a zero-delay tick; `busy` + `wake` coalesce a burst into ONE
+// follow-up tick) and nothing here fans out: the claim still gates on
+// `next_attempt_at`, leases stay per agent, and no gateway watch is added
+// (SDK 0.1.11 has none).
 import { randomUUID } from 'node:crypto';
 import {
   type Agent,
@@ -83,14 +106,23 @@ import {
 } from './lease.js';
 import { runStep, type StepOutcome, selectAction, selectSessionHostAction } from './steps.js';
 
-export const RECONCILE_POLL_MS = 3_000;
+/** #507 — tick cadence: the next tick starts this long after the previous one
+ *  finishes. A tick claims only rows due at that instant (lease.ts), so a
+ *  shorter cadence adds claim queries only: each due row is still observed
+ *  exactly once per due interval, and the upgrade seed's `statusMap` read is
+ *  the 3 s-cached sweep. 1 s makes the transitional re-observation real — a
+ *  2 s pending interval under a 3 s tick was bounded by the tick, the S23
+ *  "running observed 0–3 s after SandboxReady" jitter. */
+export const RECONCILE_POLL_MS = 1_000;
 /** Converged/pending re-observation: an out-of-band sandbox death surfaces
  *  within this interval (the list's freshness bound). */
 export const RECONCILE_OBSERVE_INTERVAL_MS = 5_000;
 /** Observation failed (gateway down): retry the read; no attempt is burned. */
 export const RECONCILE_OBSERVE_RETRY_MS = 10_000;
-/** Transitional observed state: poll again soon. */
-export const RECONCILE_PENDING_INTERVAL_MS = 2_000;
+/** Transitional observed state: poll again soon. #507 — 1 s, the bounded
+ *  ≤1–2 s cut S23 predicted (it must stay at or below the tick cadence to
+ *  bind the observation). */
+export const RECONCILE_PENDING_INTERVAL_MS = 1_000;
 /** Exponential backoff between consecutive failed steps: attempts 1–7 walk
  *  this table (2 s → 128 s); the 8th failure parks the row 1 h. */
 export const RECONCILE_STEP_BACKOFF_MS = [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000];
@@ -99,8 +131,18 @@ export const RECONCILE_EXHAUSTED_RETRY_MS = 3_600_000;
 /** #373 — settle window before the first ensure for an absent channel. The
  *  host reconnects by itself with a 1 s → 15 s exponential backoff and ×1.2
  *  jitter (session-host channel/client.ts), so 20 s absorbs a console restart
- *  or a blip without an exec into a healthy sandbox. */
+ *  or a blip without an exec into a healthy sandbox. #505 — this is now the
+ *  DROPPED channel's (and a pre-#505 sandbox's) window: an image-started
+ *  fresh composition spends the short settle below instead. */
 export const RECONCILE_CHANNEL_GRACE_MS = 20_000;
+/** #505 — the settle window for a FRESH composition on an image-started
+ *  sandbox (`host_start = 'image'`): the image wrapper starts the host with
+ *  the container (S23: hello ≈0.3–0.5 s after boot), while `running` is
+ *  observed 1.9–3.5 s after `SandboxReady`; 5 s covers the host's first
+ *  three dials (t≈0, 1, 3 s on the 1 s → 2 s → 4 s ladder) plus one poll
+ *  cycle, so the fallback exec never races a healthy start. No exec is
+ *  issued in the settle branch. A dropped channel keeps the grace. */
+export const RECONCILE_IMAGE_HOST_SETTLE_MS = 5_000;
 /** #373 — re-observe window after an ensure: the host connects within a
  *  couple of seconds; 10 s spaces the bounded retries (8 × 10 s ≈ 80 s). */
 export const RECONCILE_CHANNEL_RECHECK_MS = 10_000;
@@ -154,9 +196,13 @@ export interface ReconcileLoopDeps {
   pollMs?: number;
   leaseTtlMs?: number;
   observeIntervalMs?: number;
+  /** #507 — the transitional re-observe interval (compiled default 1 s). */
+  pendingIntervalMs?: number;
   /** Test seams only (compiled defaults; the #372 D12 pattern). */
   channelGraceMs?: number;
   channelRecheckMs?: number;
+  /** #505 — the image-start settle window (compiled 5 s). */
+  imageHostSettleMs?: number;
   holder?: string;
 }
 
@@ -249,8 +295,10 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
   const pollMs = deps.pollMs ?? RECONCILE_POLL_MS;
   const leaseTtlMs = deps.leaseTtlMs ?? RECONCILE_LEASE_TTL_MS;
   const observeIntervalMs = deps.observeIntervalMs ?? RECONCILE_OBSERVE_INTERVAL_MS;
+  const pendingIntervalMs = deps.pendingIntervalMs ?? RECONCILE_PENDING_INTERVAL_MS;
   const channelGraceMs = deps.channelGraceMs ?? RECONCILE_CHANNEL_GRACE_MS;
   const channelRecheckMs = deps.channelRecheckMs ?? RECONCILE_CHANNEL_RECHECK_MS;
+  const imageHostSettleMs = deps.imageHostSettleMs ?? RECONCILE_IMAGE_HOST_SETTLE_MS;
   const idleIntervalMs = deps.idleIntervalMs ?? RECONCILE_IDLE_INTERVAL_MS;
   const lease: LeaseFns = deps.lease ?? {
     claim: claimDueAgents,
@@ -432,7 +480,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         // A transitional observation (starting/stopping) must not erase the
         // composition the create recorded: preserve the stored phase.
         channelState: undefined,
-        nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+        nextAttemptAt: new Date(Date.now() + pendingIntervalMs),
       });
       return;
     }
@@ -614,7 +662,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       // channel to keep and clears the phase. The durable `chat_composed`
       // marker is never touched by a step outcome — only the create writes it.
       channelState: action === 'stop' ? null : undefined,
-      nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+      nextAttemptAt: new Date(Date.now() + pendingIntervalMs),
     });
   }
 
@@ -637,6 +685,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     const hostAction = selectSessionHostAction({
       channelConnected: connected,
       chatComposed: row.chatComposed,
+      hostStart: row.hostStart,
       channelState: row.channelState,
     });
     if (hostAction === 'converged') {
@@ -667,11 +716,30 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       });
       return;
     }
+    if (hostAction === 'settle') {
+      // #505 — a fresh composition on an image-started sandbox: the wrapper
+      // starts the host with the container, so one short settle replaces the
+      // 20 s grace. The phase word is `connecting` ("ensure due") and its
+      // DUE TIME carries the settle: the next due read runs exactly one
+      // ensure, which the wrapper's `has-session` makes a no-op when the
+      // host is healthy, and the existing pre-exec re-check and attempt
+      // budget are untouched. No exec here, nothing charged.
+      await lease.finish(deps.db, agent.id, holder, intent, {
+        observedState: 'running',
+        appliedGeneration,
+        attempts: 'keep',
+        lastError: row.lastError,
+        channelState: 'connecting',
+        nextAttemptAt: new Date(Date.now() + imageHostSettleMs),
+        keepStopIntent: row.stopIntentPending,
+      });
+      return;
+    }
     if (hostAction === 'grace') {
-      // An absence just began (a fresh create/recreate, an intent reset, a
-      // dropped channel, or no phase at all): wait one settle window and
-      // record `connecting`, whose due read issues the ensure. No exec here,
-      // nothing charged.
+      // An absence just began (a fresh create/recreate on a pre-#505
+      // composition, an intent reset, a dropped channel, or no phase at
+      // all): wait one settle window and record `connecting`, whose due
+      // read issues the ensure. No exec here, nothing charged.
       await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,
@@ -772,7 +840,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         attempts: 'keep',
         lastError: row.lastError,
         channelState: null,
-        nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+        nextAttemptAt: new Date(Date.now() + pendingIntervalMs),
         keepStopIntent: row.stopIntentPending,
       });
       return;

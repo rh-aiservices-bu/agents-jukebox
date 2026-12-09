@@ -1,3 +1,8 @@
+# #271 — 1 is the default; 2 is supported (the session bus, channel relay,
+# revocation and configuration locks are cross-replica). The per-pod socket
+# caps double with two replicas, and a file transfer must start on the pod
+# holding the agent's channel (docs/architecture/deployment.md § Console
+# topology). `2` also scales the maas-proxy, which is stateless.
 replicaCount: 1
 
 # Renamed from `backend:` in #72 (single image); a values overlay
@@ -206,6 +211,104 @@ maasProxy:
   upstreamTimeoutMs: 120000
   requestTimeoutMs: 120000
   maxInflight: 32
+  resources: {}
+# Telegram notifications channel (#390, M28 28.5; spike S24, ADR-019). Off by
+# default: the rendered object set is byte-identical. `enabled=true` adds ONE
+# dial-out bot Deployment (same console image, entrypoint
+# `apps/backend/dist/telegram-bot.js`, no Service, no Route, no DB, no
+# ServiceAccount token) plus the console's channel env and service-token
+# mount. `mode` accepts only `notifications` in this release; full
+# conversation is a separately reviewed follow-up. Both tokens live in ONE
+# existing Secret in the release namespace; the chart never templates a value
+# (invariant 3). The console mounts ONLY `serviceTokenKey`; the bot mounts
+# both keys.
+channels:
+  telegram:
+    enabled: false
+    mode: notifications
+    existingSecret: agents-jukebox-telegram   # Secret NAME only
+    botTokenKey: bot-token
+    serviceTokenKey: service-token
+    botUsername: ""            # non-secret, shown in the console; empty = no t.me link
+    pollTimeoutSeconds: 25     # getUpdates long poll, 1..50
+    feedIntervalSeconds: 3     # 1..60
+    notificationsRetentionDays: 7  # 1..365; the feed's purge bound
+    resources: {}
+
+# #509 — OPT-IN pre-pull of the harness catalog pins on EVERY sandbox node.
+# A new pin, or a fresh node, otherwise pays the image pull inside the user's
+# start; the warm path never touches it (spike S23). When enabled, one
+# DaemonSet `<release>-prepull` renders: each listed pin is an initContainer
+# with `imagePullPolicy: IfNotPresent` and a no-op command (the kubelet pulls
+# it before running it), and one hold container keeps the pod Running on the
+# first pin, so no image other than the pins is introduced. The pod carries no
+# host mounts, no host namespaces, no privileges and no ServiceAccount token,
+# and tolerates every node taint — a single-node cluster whose only node is the
+# control plane is covered too. A changed pin rolls the pods (RollingUpdate);
+# kubelet then pulls the new pin on every node again.
+# Node disk budget: the six shipped pins are 321-471 MiB compressed each
+# (~2.5 GiB resident on every node) and are never removed by this chart.
+# `images` is the operator's list of FULL digest-pinned refs (invariant 5).
+# The shipped catalog defaults live in apps/backend/src/config.ts
+# (DEFAULT_HARNESS_CATALOG) and docs/architecture/deployment.md
+# § Pre-pulling the catalog pins names the current six and the re-read
+# command; the chart never guesses them, so a catalog change means rendering
+# with the new pins. Empty while `enabled=true` fails the render.
+prepull:
+  enabled: false
+  images: []
+# Usage metering (#388, M28 28.3) — the MaaS proxy's counts hand-off to the
+# console (POST /internal/usage/maas, authenticated by a mounted file secret;
+# counts only, never a body, bearer or upstream text). `ingestSecret.secretName`
+# empty (the default) = the hand-off is OFF: the console route answers 404 and
+# the proxy starts no flusher. The Secret is an existing one in the release
+# namespace, mounted by name only (invariant 6 — no value in the chart).
+usage:
+  ingestSecret:
+    secretName: ""
+    secretKey: ingest-secret # e.g. oc create secret generic agents-jukebox-usage --from-literal=ingest-secret="$(openssl rand -base64 48)"
+  mountPath: /etc/agents-jukebox-usage
+# GitHub App token service (#389, M29 28.4) — OPT-IN, default OFF. A second
+# Deployment of the SAME image runs `apps/backend/dist/token-service.js` in
+# the release namespace: it mints ≤1 h GitHub App installation tokens from the
+# Apps' private keys (ONE existing Secret, mounted by this pod only) and
+# delivers them into one OpenShell provider instance per connection, renewing
+# before expiry. No DB, no ServiceAccount token, no Service, no Route, no
+# console API. `false` keeps the rendered object set byte-identical
+# (CONTRIBUTING § Quality gate). Enabling it requires the `github-https` (or
+# `profile`) provider profile imported platform-scoped and the gateway to
+# admit the credentialed host(s) its endpoints name (github.com:443 for the
+# shipped profile; deployment.md § Credentialed hosts and L4-only rules).
+tokenService:
+  enabled: false
+  port: 8090
+  # OpenShell profile id used for every provider instance this service creates.
+  profile: github-https
+  apiBaseUrl: https://api.github.com
+  # TOKEN_SERVICE_POLL_MS / TOKEN_SERVICE_RENEW_BEFORE_MS /
+  # TOKEN_SERVICE_MINT_TIMEOUT_MS (the service refuses to boot outside the
+  # ranges in values.schema.json, and when renewBeforeMs < 2 × pollMs: a
+  # shorter lead could step over the renewal point between polls).
+  pollMs: 60000
+  renewBeforeMs: 1200000
+  mintTimeoutMs: 10000
+  # Existing Secret in the release namespace, one key per connection's
+  # keyFile; mounted name-only (the value never enters the chart or env).
+  # e.g. oc -n "$NS" create secret generic agents-jukebox-github-apps \
+  #        --from-file=pilot.pem=/secure/pilot.pem
+  githubAppSecretName: ""
+  keyDir: /etc/agents-jukebox-github-apps
+  # One entry per GitHub App installation. `keyFile` defaults to `<name>.pem`;
+  # `credentialKeys` defaults to ["GIT_TOKEN"] and must match the profile's
+  # env_vars (two keys deliver one token under two names, e.g. GIT_TOKEN and
+  # GH_TOKEN). appId/installationId are non-secret ids (strings).
+  connections: []
+  #  - name: pilot
+  #    appId: "123456"
+  #    installationId: "78901234"
+  #    provider: github-app-pilot
+  #    keyFile: pilot.pem
+  #    credentialKeys: ["GIT_TOKEN"]
   resources: {}
 # Per-agent volumes (#79, ADR-010 as amended; #401): one PVC `agent-<id>`
 # per agent, created by the backend. `accessMode` is the claim's access
@@ -652,3 +755,27 @@ route:
   # Raising maxAgents does not add to this sum (the budget bounds starts),
   # but neither knob is scaled automatically.
   timeoutSeconds: 130
+
+# console-next (#522, M36/S25) — a separate static image served on the console
+# Route's host at path /next. OFF by default: with enabled=false the chart
+# renders exactly the pre-change objects (the chart test asserts it). Removing
+# the demo = enabled=false + helm upgrade (or deleting the workspace, the
+# workflow and the three templates).
+consoleNext:
+  enabled: false
+  image:
+    # Built from apps/console-next/Containerfile (context = repo root).
+    repository: quay.io/rh-aiservices-bu/agents-jukebox-console-next
+    # Both required when enabled (always digest-pinned).
+    tag: ""
+    digest: ""
+  # REQUIRED when enabled: the console Route's host, verbatim
+  #   oc get route agents-jukebox -o jsonpath='{.spec.host}'
+  # A different host is cross-origin and breaks the session cookie and the
+  # Origin checks (docs/development/console-next-demo.md).
+  host: ""
+  # Optional existing ConfigMap mounted at /usr/share/nginx/html/next/themes/extra
+  # (the nginx-served /next/themes/extra/ path); its keys are theme files and
+  # may include index.json. Absent = built-ins only.
+  extraThemes: ""
+  resources: {}

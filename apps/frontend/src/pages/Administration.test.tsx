@@ -4,10 +4,11 @@
 // 'admin'`), so the non-admin case asserts through the real guard — Access
 // denied, no Quotas section (invariant 8 stays backend-side; the route guard
 // only hides the form).
+
+import { type StubReply, stubApi } from '@agents-jukebox/client-logic/testing';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { type StubReply, stubApi } from '../test/api';
 import { authenticatedApi, ME_ADMIN, makeHarnessEntry, makeQuotasUsage } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 

@@ -23,6 +23,7 @@ import {
   enqueueOutbox,
   type LifecycleState,
   seedHarnessCatalog,
+  updateHarness,
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
@@ -120,7 +121,7 @@ async function setup(
   await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
   if (opts?.harnesses !== undefined) {
     // The boot seed's effect, so the #373 composition derivation sees real
-    // catalog rows (chat for ocbox, terminal-only for ccbox).
+    // catalog rows (every shipped row declares chat since #385).
     await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
   }
   await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
@@ -181,6 +182,7 @@ function makeLoop(
     leaseTtlMs?: number;
     channelGraceMs?: number;
     channelRecheckMs?: number;
+    imageHostSettleMs?: number;
   },
 ): { loop: ReconcileLoop; logs: string[] } {
   const logs: string[] = [];
@@ -219,6 +221,7 @@ function makeLoop(
     ...(opts?.leaseTtlMs !== undefined ? { leaseTtlMs: opts.leaseTtlMs } : {}),
     ...(opts?.channelGraceMs !== undefined ? { channelGraceMs: opts.channelGraceMs } : {}),
     ...(opts?.channelRecheckMs !== undefined ? { channelRecheckMs: opts.channelRecheckMs } : {}),
+    ...(opts?.imageHostSettleMs !== undefined ? { imageHostSettleMs: opts.imageHostSettleMs } : {}),
   });
   return { loop, logs };
 }
@@ -402,6 +405,13 @@ describeWithDatabase('reconciler (integration, #372)', () => {
     // Running with no host and no named error.
     const { s, pools, agentIds } = await setup(2, { harnesses: ['ocbox', 'ccbox'] });
     const pool = pools[0] as Pool;
+    // ccbox declares chat by default since #385: make it the terminal-only
+    // pre-M26 shape this test needs.
+    await updateHarness(pool, 'ccbox', {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
+    });
     try {
       const [chatId, terminalId] = agentIds as [string, string];
       const phases = new Map<string, AgentStatus>([
@@ -986,7 +996,11 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       const actor = { type: 'user' as const, sub: 'alice' };
       await runtimeStore.setDesiredState(agentId, 'running', actor);
       // The create records `starting` before the sandbox reports running.
-      await runtimeStore.setComposition(agentId, { chatComposed: true, channelState: null });
+      await runtimeStore.setComposition(agentId, {
+        chatComposed: true,
+        hostStart: 'exec',
+        channelState: null,
+      });
       expect((await row(pool, agentId))?.running_since).toBeNull();
 
       const claimAndFinish = async (holder: string, observedState: 'running' | 'stopping') => {
@@ -1043,7 +1057,11 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
       // The accepted create's record writes the durable composition in the
       // same statement as the runtime status of that create.
-      await runtimeStore.setComposition(agentId, { chatComposed: true, channelState: null });
+      await runtimeStore.setComposition(agentId, {
+        chatComposed: true,
+        hostStart: 'exec',
+        channelState: null,
+      });
       let after = await row(pool, agentId);
       expect(after?.chat_composed).toBe(true);
       expect(after?.channel_state).toBeNull();
@@ -1071,6 +1089,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       // The create recorded a chat composition: only the phase is resettable.
       await runtimeStore.setComposition(agentId, {
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'connecting',
       });
       const claimed = await claimDueAgents(pool, { holder: 'reset-holder' });
@@ -1146,7 +1165,11 @@ describeWithDatabase('reconciler (integration, #372)', () => {
 
       // A chat-composed create with a NULL phase (a fresh create or an
       // intent reset) is NOT observe-only: it spends the grace first.
-      await runtimeStore.setComposition(agentId, { chatComposed: true, channelState: null });
+      await runtimeStore.setComposition(agentId, {
+        chatComposed: true,
+        hostStart: 'exec',
+        channelState: null,
+      });
       await dueNow();
       await loop.tickOnce();
       after = await row(pool, agentId);
@@ -1164,7 +1187,11 @@ describeWithDatabase('reconciler (integration, #372)', () => {
 
       // A terminal-only composition is never exec'd — the durable flag is
       // the gate, not the live catalog row an admin may have edited since.
-      await runtimeStore.setComposition(agentId, { chatComposed: false, channelState: 'none' });
+      await runtimeStore.setComposition(agentId, {
+        chatComposed: false,
+        hostStart: 'exec',
+        channelState: 'none',
+      });
       await dueNow();
       await loop.tickOnce();
       after = await row(pool, agentId);
@@ -1188,6 +1215,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       // into the recheck phase with the budget at 0.
       await runtimeStore.setComposition(agentId, {
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'disconnected',
       });
       const claimed = await claimDueAgents(pool, { holder: 'same-state-holder' });
@@ -1265,6 +1293,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
       await runtimeStore.setComposition(agentId, {
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'connecting',
       });
       const claimed = await claimDueAgents(pool, { holder: 'keep-phase-holder' });
@@ -1308,7 +1337,11 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       const actor = { type: 'user' as const, sub: 'alice' };
       await runtimeStore.setDesiredState(agentId, 'running', actor);
       // What an accepted create records: chat composed, no phase yet.
-      await runtimeStore.setComposition(agentId, { chatComposed: true, channelState: null });
+      await runtimeStore.setComposition(agentId, {
+        chatComposed: true,
+        hostStart: 'exec',
+        channelState: null,
+      });
       const fake = makeFakeRuntime(new Map<string, AgentStatus>([[agentId, 'running']]));
       const { loop } = makeLoop(pool, fake.runtime, {
         channelGraceMs: 60_000,
@@ -1348,6 +1381,66 @@ describeWithDatabase('reconciler (integration, #372)', () => {
     }
   });
 
+  it('#505: the recorded image start takes the settle path end to end', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      // What an accepted chat create composes since #505: chat + the image
+      // canonical main process, a fresh absence.
+      await runtimeStore.setComposition(agentId, {
+        chatComposed: true,
+        hostStart: 'image',
+        channelState: null,
+      });
+      expect((await row(pool, agentId))?.host_start).toBe('image');
+
+      // The durable fact reaches supervision through the claim.
+      const claim = (await claimDueAgents(pool, { holder: 'image-holder' }))[0] as ClaimedRuntime;
+      expect(claim.hostStart).toBe('image');
+      await pool.query(
+        `UPDATE agent_runtime
+            SET lease_holder = NULL, lease_expires_at = NULL,
+                next_attempt_at = now() - interval '1 second'
+          WHERE agent_id = $1`,
+        [agentId],
+      );
+
+      const fake = makeFakeRuntime(new Map<string, AgentStatus>([[agentId, 'running']]));
+      const { loop } = makeLoop(pool, fake.runtime, {
+        imageHostSettleMs: 30_000,
+        channelGraceMs: 60_000,
+        channelRecheckMs: 10_000,
+      });
+
+      // The short settle replaces the 20 s grace: no exec, `connecting`, and
+      // the due time is the settle's (not the grace's).
+      await loop.tickOnce();
+      let after = await row(pool, agentId);
+      expect(fake.ensures).toEqual([]);
+      expect(after?.channel_state).toBe('connecting');
+      expect(after?.attempts).toBe(0);
+      const dueAt = new Date(after?.next_attempt_at as string).getTime();
+      expect(dueAt).toBeGreaterThan(Date.now() + 20_000);
+      expect(dueAt).toBeLessThan(Date.now() + 35_000);
+
+      // Due: exactly one ensure — the fallback — then the ordinary recheck.
+      await pool.query(
+        "UPDATE agent_runtime SET next_attempt_at = now() - interval '1 second' WHERE agent_id = $1",
+        [agentId],
+      );
+      await loop.tickOnce();
+      after = await row(pool, agentId);
+      expect(fake.ensures).toEqual([agentId]);
+      expect(after?.channel_state).toBe('disconnected');
+      expect(after?.attempts).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('#373: a connect inside the fresh-create grace suppresses the ensure', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;
@@ -1356,7 +1449,11 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       const runtimeStore = bindAgentRuntimeStore(pool);
       const actor = { type: 'user' as const, sub: 'alice' };
       await runtimeStore.setDesiredState(agentId, 'running', actor);
-      await runtimeStore.setComposition(agentId, { chatComposed: true, channelState: null });
+      await runtimeStore.setComposition(agentId, {
+        chatComposed: true,
+        hostStart: 'exec',
+        channelState: null,
+      });
       const fake = makeFakeRuntime(new Map<string, AgentStatus>([[agentId, 'running']]));
       const connected = new Set<string>();
       const { loop } = makeLoop(pool, fake.runtime, {
@@ -1405,6 +1502,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       // The create records chat; every intent resets the phase, not the flag.
       await runtimeStore.setComposition(agentId, {
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'connecting',
       });
       await runtimeStore.setDesiredState(agentId, 'running', actor);
@@ -1427,7 +1525,11 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       expect(recreated?.state.channelState).toBeNull();
 
       // A terminal-only composition resets to `none` and stays fail-closed.
-      await runtimeStore.setComposition(agentId, { chatComposed: false, channelState: 'none' });
+      await runtimeStore.setComposition(agentId, {
+        chatComposed: false,
+        hostStart: 'exec',
+        channelState: 'none',
+      });
       const terminal = await runtimeStore.setDesiredState(agentId, 'running', actor);
       expect(terminal?.chatComposed).toBe(false);
       expect(terminal?.channelState).toBe('none');
@@ -1450,6 +1552,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       await runtimeStore.setDesiredState(agentId, 'stopped', actor);
       await runtimeStore.setComposition(agentId, {
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'disconnected',
       });
       let after = await row(pool, agentId);

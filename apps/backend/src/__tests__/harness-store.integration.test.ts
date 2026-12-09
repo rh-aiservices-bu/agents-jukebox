@@ -7,7 +7,12 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { type Harness, isChatCatalogDeclared, parseImagePin } from '@agents-jukebox/shared';
+import {
+  type Harness,
+  type HarnessCatalogEntry,
+  isChatCatalogDeclared,
+  parseImagePin,
+} from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 
@@ -154,19 +159,37 @@ describeWithDatabase('harness catalog store (integration)', () => {
     await withSchema(async (pool) => {
       await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
       const seeded = new Map((await listHarnesses(pool)).map((row) => [row.key, row]));
-      expect(seeded.get('ocbox')).toMatchObject({
-        interfaces: ['terminal', 'chat'],
-        sessionCommand: ['opencode', 'acp'],
-        sessionResume: true,
-      });
-      for (const key of ['ccbox', 'cxbox', 'ompbox', 'qcbox'] as const) {
+      // Every shipped row lands exactly as compiled (ccbox chat since #385).
+      for (const key of Object.keys(DEFAULT_HARNESS_CATALOG) as Array<
+        keyof typeof DEFAULT_HARNESS_CATALOG
+      >) {
+        const compiled = DEFAULT_HARNESS_CATALOG[key];
         expect(seeded.get(key)).toMatchObject({
-          interfaces: ['terminal'],
-          sessionCommand: [],
-          sessionResume: false,
+          interfaces: [...compiled.interfaces],
+          sessionCommand: [...compiled.sessionCommand],
+          sessionResume: compiled.sessionResume,
         });
       }
+      expect(isChatCatalogDeclared(seeded.get('ccbox') as HarnessCatalogEntry)).toBe(true);
 
+      // The reverse direction: an admin terminal-only declaration survives a
+      // re-seed (the seed never clobbers an existing row).
+      await updateHarness(pool, 'ccbox', {
+        interfaces: ['terminal'],
+        sessionCommand: [],
+        sessionResume: false,
+      });
+      await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
+      const terminal = await getHarness(pool, 'ccbox');
+      if (terminal === undefined) throw new Error('ccbox row missing after the re-seed');
+      expect(terminal).toMatchObject({
+        interfaces: ['terminal'],
+        sessionCommand: [],
+        sessionResume: false,
+      });
+      expect(isChatCatalogDeclared(terminal)).toBe(false);
+
+      // A declared chat row round-trips and survives the re-seed too.
       await updateHarness(pool, 'ccbox', {
         interfaces: ['terminal', 'chat'],
         sessionCommand: ['opencode', 'acp'],

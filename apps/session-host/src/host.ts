@@ -85,6 +85,20 @@ interface SessionState {
   setupChain: Promise<void>;
 }
 
+/** #506 — the ACP session warmed at hello, before any console session
+ *  exists. In memory only, one per host incarnation: the client that
+ *  created it owns it, so a harness exit or a host restart discards it. */
+interface WarmSession {
+  /** The in-flight (or settled) warm-up: the creating client and its
+   *  harness session id, or undefined when it failed or was cancelled. */
+  result: Promise<{ client: AcpClient; harnessSessionId: string } | undefined>;
+  /** The id once the warm-up settled while still unclaimed; used only to
+   *  drop its notifications without the lost-binding warning. */
+  harnessSessionId?: string;
+  /** Claimed synchronously by the first `session_new` (one winner). */
+  claimed: boolean;
+}
+
 interface PendingPermission {
   requestId: string;
   sessionId: string;
@@ -145,6 +159,10 @@ export class SessionHost {
   private readonly allowSessionKinds = new Map<string, Set<string>>();
   private acp: AcpClient | undefined;
   private acpStarting: Promise<AcpClient> | undefined;
+  /** #506 — the warm ACP session (one per incarnation), and whether the one
+   *  attempt has been spent (a reconnect never retries). */
+  private warm: WarmSession | undefined;
+  private warmAttempted = false;
   private lastProtocolError: string | undefined;
   private resendTimer: NodeJS.Timeout | undefined;
   /** #374 fix r6 — from hello until the boot replay flush, live event frames
@@ -282,6 +300,7 @@ export class SessionHost {
   }
 
   stop(): void {
+    this.warm = undefined;
     this.files.close();
     this.memory?.close();
     this.adapter.reset();
@@ -313,6 +332,9 @@ export class SessionHost {
         // closes; resend the last one so a reconnect never reports unknown.
         this.memory?.resendStatus();
         this.scheduleResend();
+        // #506 — the sandbox is idle: open the ACP session now so the first
+        // console "Start session" finds it (S23: 7.03 s on ocbox).
+        this.warmAcpSession();
       },
       onFrame: (frame) => this.onFrame(frame),
       onFatal: (code) => {
@@ -562,6 +584,7 @@ export class SessionHost {
   private async runInstallSkills(
     command: SessionCommand & { kind: 'install_skills' },
   ): Promise<void> {
+    this.discardWarmForSkills();
     if (this.skillInstaller === undefined) {
       if (command.chunkIndex === 0) {
         this.channel.send(
@@ -596,6 +619,25 @@ export class SessionHost {
     }
   }
 
+  /** #506 — a harness process must not outlive the pre-install state: today
+   *  the first command that starts it (a prompt or `session_new`) can only
+   *  run after the console's skill gate, so the skill files are always on
+   *  disk first. A warm-up that started before the install burst is dropped
+   *  and its client stopped — nothing is bound to it yet (skill delivery
+   *  precedes execution), so the first real session starts a fresh harness. */
+  private discardWarmForSkills(): void {
+    const warm = this.warm;
+    if (warm === undefined || warm.claimed) {
+      return;
+    }
+    this.warm = undefined;
+    this.log({ level: 'info', code: 'acp_warm_cancelled' });
+    if (this.consoleByHarness.size === 0) {
+      this.acp?.stop();
+      this.acp = undefined;
+    }
+  }
+
   private sessionState(sessionId: string): SessionState {
     let state = this.sessions.get(sessionId);
     if (state === undefined) {
@@ -617,6 +659,12 @@ export class SessionHost {
     }
     state.harnessSessionId = harnessSessionId;
     this.consoleByHarness.set(harnessSessionId, state.sessionId);
+    // #506 — once a console session owns the id, the warm slot must never
+    // hand it to a second session. (The claim cleared it; this also covers a
+    // `session/load` naming the warm id, reachable only in a replay test.)
+    if (this.warm?.harnessSessionId === harnessSessionId) {
+      this.warm = undefined;
+    }
   }
 
   /** #376 — the prompt `chain`'s shape for session setup: the stored chain
@@ -668,11 +716,26 @@ export class SessionHost {
     if (this.droppedByRevoke(sessionId, commandId)) {
       return;
     }
-    const result = await acp.request('session/new', { cwd: this.options.home, mcpServers: [] });
-    const harnessSessionId = stringField(result, 'sessionId');
-    if (harnessSessionId === undefined) {
-      this.emitStatus(sessionId, 'error', 'session_new_failed', commandId);
+    // #506 — the host may already hold an empty ACP session it warmed at
+    // hello. The console's first `session_new` adopts it; the ordinary
+    // `started` event is the binding (the console stores its
+    // harnessSessionId first-wins, sessions.bindHarnessSession). A warm-up
+    // that failed falls through to the one `session/new` below — the retry.
+    let harnessSessionId = await this.claimWarmSession(acp, sessionId);
+    if (this.droppedByRevoke(sessionId, commandId)) {
       return;
+    }
+    if (harnessSessionId === undefined) {
+      const result = await acp.request('session/new', {
+        cwd: this.options.home,
+        mcpServers: [],
+      });
+      harnessSessionId = stringField(result, 'sessionId');
+      if (harnessSessionId === undefined) {
+        this.emitStatus(sessionId, 'error', 'session_new_failed', commandId);
+        return;
+      }
+      await this.applyInitialMode(acp, harnessSessionId);
     }
     this.bindHarness(state, harnessSessionId);
     this.emit(
@@ -720,6 +783,9 @@ export class SessionHost {
       // non-error empty object (Hermes `session/load` → `{}`); only the
       // adapter knows. Absent hook = every non-throwing response is a load.
       loaded = this.adapter.isLoadResultValid?.(result) ?? true;
+      if (loaded) {
+        await this.applyInitialMode(acp, harnessSessionId);
+      }
       if (!loaded) {
         this.log({ level: 'warn', code: 'session_load_failed', sessionId });
       }
@@ -865,7 +931,13 @@ export class SessionHost {
       return;
     }
     this.resolvePermission(pending, this.adapter.fromDecision(pending.request, decision), decision);
-    this.emitStatus(sessionId, 'working', 'permission_decided');
+    // A harness can end its turn while a request is still open (hermes does
+    // after its own wait). The decision then answers nobody: claiming
+    // `working` leaves both frontends showing a running turn that never ends
+    // (live finding on console-next, 2026-12-09).
+    if (this.openTurns.has(sessionId)) {
+      this.emitStatus(sessionId, 'working', 'permission_decided');
+    }
   }
 
   private resolvePermission(
@@ -892,48 +964,160 @@ export class SessionHost {
     pending.resolve(reply);
   }
 
-  private async ensureAcp(sessionId?: string): Promise<AcpClient> {
-    if (this.acp?.running === true) {
-      return this.acp;
+  /** #506 — warm the harness's ACP session while the sandbox is idle (S23:
+   *  7.03 s on ocbox for initialize + session/new). Detached on purpose: the
+   *  channel never waits for it, a failure is a code-only log, and the first
+   *  console `session_new` either adopts the result or pays the normal path.
+   *  One attempt per host incarnation; a reconnect is not evidence the
+   *  harness can start, so it never retries. */
+  private warmAcpSession(): void {
+    if (this.warmAttempted) {
+      return;
     }
-    if (this.acpStarting !== undefined) {
-      return this.acpStarting;
-    }
-    this.acpStarting = (async () => {
-      this.lastProtocolError = undefined;
-      const client = new AcpClient({
-        command: this.options.sessionCommand,
-        cwd: this.options.home,
-        log: this.log,
-        handlers: {
-          onNotification: (method, params) => this.onNotification(method, params),
-          onRequest: (method, params, id) => this.onRequest(method, params, id),
-          onExit: (info) => this.onAcpExit(info.code),
-          onProtocolError: (code) => this.onProtocolError(code),
-        },
-      });
-      this.acp = client;
-      client.start();
+    this.warmAttempted = true;
+    const startedAt = Date.now();
+    const slot: WarmSession = { result: Promise.resolve(undefined), claimed: false };
+    this.warm = slot;
+    slot.result = (async () => {
       try {
-        await client.request('initialize', {
-          protocolVersion: ACP_PROTOCOL_VERSION,
-          clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+        const client = await this.ensureAcp();
+        // The exact request the console's first `session_new` would send, so
+        // the adopted session is indistinguishable from a console-made one.
+        const result = await client.request('session/new', {
+          cwd: this.options.home,
+          mcpServers: [],
         });
-      } catch (error) {
-        if (sessionId === undefined) {
-          this.log({ level: 'error', code: 'acp_initialize_failed' });
-        } else {
-          this.emitStatus(sessionId, 'error', 'acp_initialize_failed');
+        const harnessSessionId = stringField(result, 'sessionId');
+        if (harnessSessionId !== undefined) {
+          await this.applyInitialMode(client, harnessSessionId);
         }
-        client.stop();
-        this.acp = undefined;
-        throw error;
+        if (harnessSessionId === undefined) {
+          if (this.warm === slot) {
+            this.log({ level: 'warn', code: 'acp_warm_failed' });
+          }
+          return undefined;
+        }
+        if (this.warm === slot) {
+          slot.harnessSessionId = harnessSessionId;
+          this.log({ level: 'info', code: 'acp_warm_ready', delayMs: Date.now() - startedAt });
+        }
+        return { client, harnessSessionId };
+      } catch {
+        // initialize/session-new failure, a stopped client or a spawn error:
+        // the first console open retries the normal path (§3).
+        if (this.warm === slot) {
+          this.log({ level: 'warn', code: 'acp_warm_failed' });
+        }
+        return undefined;
       }
-      return client;
-    })().finally(() => {
-      this.acpStarting = undefined;
+    })();
+  }
+
+  /** #506 — hand a console session the warm ACP session instead of paying a
+   *  second `session/new`. The claim is synchronous, so two first opens have
+   *  exactly one winner; an in-flight warm-up is awaited, never duplicated.
+   *  Refused when the warm-up failed, was cancelled (skill delivery) or
+   *  dropped (harness exit), belongs to another harness process, or another
+   *  session already took it. */
+  private async claimWarmSession(
+    client: AcpClient,
+    sessionId: string,
+  ): Promise<string | undefined> {
+    const warm = this.warm;
+    if (warm === undefined || warm.claimed) {
+      return undefined;
+    }
+    warm.claimed = true;
+    const result = await warm.result;
+    if (this.warm !== warm) {
+      return undefined;
+    }
+    this.warm = undefined;
+    if (result === undefined || result.client !== client || client.running !== true) {
+      return undefined;
+    }
+    this.log({ level: 'info', code: 'acp_warm_adopted', sessionId });
+    return result.harnessSessionId;
+  }
+
+  /** The shared harness process. #506 — the error is reported per waiter:
+   *  the warm-up has no console session (a code-only log), while a console
+   *  command reports `acp_initialize_failed` on its own session exactly as
+   *  the single-caller path always did. */
+  private ensureAcp(sessionId?: string): Promise<AcpClient> {
+    if (this.acp?.running === true) {
+      return Promise.resolve(this.acp);
+    }
+    if (this.acpStarting === undefined) {
+      this.acpStarting = this.startAcp().finally(() => {
+        this.acpStarting = undefined;
+      });
+    }
+    return this.acpStarting.catch((error: unknown) => {
+      if (sessionId === undefined) {
+        this.log({ level: 'error', code: 'acp_initialize_failed' });
+      } else {
+        this.emitStatus(sessionId, 'error', 'acp_initialize_failed');
+      }
+      throw error;
     });
-    return this.acpStarting;
+  }
+
+  /** #386 — a harness that declares an initial ACP mode gets
+   *  `session/set_mode {sessionId, modeId}` once per harness session (new,
+   *  warm or loaded), before any prompt. Undeclared = no call; a refusal is
+   *  a code-only warning, never a command failure (the harness keeps its own
+   *  default mode). */
+  private async applyInitialMode(acp: AcpClient, harnessSessionId: string): Promise<void> {
+    const modeId = this.adapter.initialModeId?.();
+    if (modeId === undefined || modeId.length === 0) {
+      return;
+    }
+    try {
+      await acp.request('session/set_mode', { sessionId: harnessSessionId, modeId });
+    } catch {
+      this.log({ level: 'warn', code: 'session_set_mode_failed' });
+    }
+  }
+
+  /** Spawn the harness and initialize ACP; the one place that owns the
+   *  client's life so a failed start never leaves `this.acp` set. */
+  private async startAcp(): Promise<AcpClient> {
+    this.lastProtocolError = undefined;
+    const client = new AcpClient({
+      command: this.options.sessionCommand,
+      cwd: this.options.home,
+      log: this.log,
+      handlers: {
+        onNotification: (method, params) => this.onNotification(method, params),
+        onRequest: (method, params, id) => this.onRequest(method, params, id),
+        onExit: (info) => this.onAcpExit(info.code),
+        onProtocolError: (code) => this.onProtocolError(code),
+      },
+    });
+    this.acp = client;
+    client.start();
+    try {
+      await client.request('initialize', {
+        protocolVersion: ACP_PROTOCOL_VERSION,
+        clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+      });
+      // #384 — a harness that needs an explicit ACP authenticate (codex-acp
+      // refuses `session/new` until `codex-api-key` is accepted) gets it on
+      // this one path, so the warm-up and the first console open both send
+      // it. A refusal fails the start exactly like a refused initialize.
+      const methodId = this.adapter.authenticateMethodId?.();
+      if (methodId !== undefined && methodId.length > 0) {
+        await client.request('authenticate', { methodId });
+      }
+    } catch (error) {
+      client.stop();
+      if (this.acp === client) {
+        this.acp = undefined;
+      }
+      throw error;
+    }
+    return client;
   }
 
   private onProtocolError(code: string): void {
@@ -958,6 +1142,11 @@ export class SessionHost {
     }
     const sessionId = this.consoleByHarness.get(harnessSessionId);
     if (sessionId === undefined) {
+      // #506 — the unclaimed warm session is expected to be unbound; its
+      // updates are not a lost binding.
+      if (this.warm?.harnessSessionId === harnessSessionId) {
+        return;
+      }
       this.log({ level: 'warn', code: 'acp_unknown_session' });
       return;
     }
@@ -1103,7 +1292,9 @@ export class SessionHost {
         this.adapter.fromDecision(request, 'deny'),
         undefined,
       );
-      this.emitStatus(sessionId, 'working', 'permission_timeout');
+      if (this.openTurns.has(sessionId)) {
+        this.emitStatus(sessionId, 'working', 'permission_timeout');
+      }
     }, this.backstopMs);
     this.pendingPermissions.set(requestId, {
       requestId,
@@ -1119,6 +1310,9 @@ export class SessionHost {
 
   private onAcpExit(code: number | null): void {
     this.log({ level: 'warn', code: 'acp_exited', closeCode: code ?? undefined });
+    // #506 — the warm ACP session died with its harness process; a later
+    // console open must start a fresh one, never adopt a stale id.
+    this.warm = undefined;
     const protocolError = this.lastProtocolError;
     this.lastProtocolError = undefined;
     for (const state of this.sessions.values()) {

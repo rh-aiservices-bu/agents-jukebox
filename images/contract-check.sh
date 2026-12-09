@@ -56,6 +56,10 @@ PLAYWRIGHT_VERSION=1.65.2
 # entry (the MaaS profile); only the channel profile allow-lists it.
 SESSION_HOST=/usr/local/bin/jukebox-session-host
 SESSION_HOST_SUM=/etc/codebox/session-host.sha256
+# Session-host main wrapper (#505, contract entry 16): the canonical main
+# process a chat-composed sandbox's create spec runs; equals
+# SESSION_HOST_MAIN_PATH in packages/shared/src/sessions.ts.
+SESSION_HOST_MAIN=/usr/local/bin/jukebox-session-host-main
 
 fails=0
 ROW_CLI=''
@@ -77,7 +81,7 @@ ROW_BINS=()
 ccbox|claude|/sandbox/.claude|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/claude
 ocbox|opencode|/sandbox/.config/opencode,/sandbox/.local/share/opencode,/sandbox/.local/state/opencode,/sandbox/.cache/opencode|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/opencode,/usr/local/lib/node_modules/opencode-ai/**
 qcbox|qwen|/sandbox/.qwen|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/qwen,/usr/local/lib/node_modules/@qwen-code/**,/usr/bin/node-24,/usr/local/bin/node
-cxbox|codex|/sandbox/.codex|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/codex,/usr/local/lib/node_modules/@openai/codex/**
+cxbox|codex|/sandbox/.codex|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/codex,/usr/local/lib/node_modules/@openai/codex/**,/usr/local/lib/node_modules/@zed-industries/**
 ompbox|omp|/sandbox/.omp|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/omp
 hmbox|hermes|/sandbox/home/.hermes|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/hermes,/usr/local/lib/hermes/**,/usr/local/lib/hermes/venv/bin/python3.12
 # END HARNESS TABLE
@@ -296,6 +300,13 @@ check_tmux() {
   fi
   if [ ! -e /dev/pts/ptmx ]; then
     printf '/dev/pts/ptmx missing; tmux windows cannot allocate a pty\n'
+    rc=1
+  fi
+  # #522 / spike S25 — the browser terminal's true-colour guarantee. The
+  # config is static (the live check runs tmux with -f /dev/null), so assert
+  # the shipped file carries the RGB terminal-features line.
+  if ! grep -q 'terminal-features.*RGB' /etc/tmux.conf 2>/dev/null; then
+    printf '/etc/tmux.conf is missing the RGB terminal-features line (#522)\n'
     rc=1
   fi
   if [ "$rc" -ne 0 ]; then
@@ -848,9 +859,10 @@ check_browser_smoke() {
   return "$rc"
 }
 
-# 15. ocbox and hmbox (#357, #378): the session host is the SEA copied from
-#     the digest-pinned #352 image, root-owned 0755, and its installed bytes
-#     match the published checksum. The size and hash are the evidence.
+# 15. ocbox, hmbox, cxbox, ccbox, qcbox and ompbox (#357, #378, #384, #385,
+#     #386, #387): the session host is the SEA copied from the digest-pinned
+#     #352 image, root-owned 0755, and its installed bytes match the
+#     published checksum. The size and hash are the evidence.
 check_session_host() {
   local rc=0 expected actual bytes mode
   if [ ! -x "$SESSION_HOST" ]; then
@@ -894,6 +906,39 @@ check_session_host() {
   return "$rc"
 }
 
+# 16. ocbox, hmbox, cxbox, ccbox, qcbox and ompbox (#505, #384, #385, #386,
+#     #387): the canonical-main-process wrapper is present at the shared
+#     constant's path, root-owned 0755, a parseable POSIX shell script, and
+#     names the session host it starts. A chat sandbox's create spec runs it
+#     in the image (ADR-016 §7).
+check_session_host_main() {
+  local rc=0 mode bytes
+  if [ ! -x "$SESSION_HOST_MAIN" ]; then
+    printf '%s missing or not executable\n' "$SESSION_HOST_MAIN"
+    return 1
+  fi
+  if [ "$(stat -c '%u' "$SESSION_HOST_MAIN")" != 0 ]; then
+    printf '%s is not root-owned\n' "$SESSION_HOST_MAIN"
+    rc=1
+  fi
+  mode=$(stat -c '%a' "$SESSION_HOST_MAIN")
+  if [ "$mode" != 755 ]; then
+    printf '%s mode is %s, expected 755\n' "$SESSION_HOST_MAIN" "$mode"
+    rc=1
+  fi
+  if ! sh -n "$SESSION_HOST_MAIN" 2>/dev/null; then
+    printf '%s is not a parseable POSIX shell script\n' "$SESSION_HOST_MAIN"
+    rc=1
+  fi
+  if ! grep -qF -- "$SESSION_HOST" "$SESSION_HOST_MAIN"; then
+    printf '%s does not name %s\n' "$SESSION_HOST_MAIN" "$SESSION_HOST"
+    rc=1
+  fi
+  bytes=$(stat -c '%s' "$SESSION_HOST_MAIN" 2>/dev/null || echo 0)
+  printf 'session host main wrapper %s bytes\n' "$bytes"
+  return "$rc"
+}
+
 run_base_stage() {
   run_check nonroot check_nonroot
   run_check home check_home
@@ -912,8 +957,10 @@ run_harness_stage() {
   if [ "$ROW_CLI" = omp ]; then
     run_check grammars check_grammars
   fi
-  if [ "$ROW_CLI" = opencode ] || [ "$ROW_CLI" = hermes ]; then
+  if [ "$ROW_CLI" = opencode ] || [ "$ROW_CLI" = hermes ] || [ "$ROW_CLI" = codex ] ||
+    [ "$ROW_CLI" = claude ] || [ "$ROW_CLI" = qwen ] || [ "$ROW_CLI" = omp ]; then
     run_check session_host check_session_host
+    run_check session_host_main check_session_host_main
   fi
   run_check browser_absent check_browser_absent
 }

@@ -1,4 +1,10 @@
-import type { Agent, AgentSetupResponse, Harness, MemoryRemote } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentSetupResponse,
+  Harness,
+  MemoryRemote,
+  SessionFrame,
+} from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
@@ -42,6 +48,11 @@ import { appProxyPlugin } from './apps/routes.js';
 import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
 import {
+  registerTelegramChannelRoutes,
+  registerTelegramServiceRoutes,
+  type TelegramChannelDeps,
+} from './channels/telegram/index.js';
+import {
   type BackendConfig,
   DEFAULT_PROVIDERS,
   SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
@@ -54,11 +65,26 @@ import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/st
 import { getCredentialValue } from './credentials/value-relay.js';
 import { checkDbReady, type UserDirectory } from './db/index.js';
 import {
+  createNotifier,
+  createPgListeners,
+  NOTIFY_CHANNELS,
+  type PgListeners,
+} from './db/notify.js';
+import {
+  deleteChannelFrames,
+  enqueueChannelFrame,
+  listChannelFrameAgents,
+  listChannelFrames,
+  purgeChannelFrames,
+} from './db/stores/channel-frame-store.js';
+import {
   clearMemoryRemote,
   getMemoryRemote,
   recordPushOutcome,
   setMemoryRemote,
 } from './db/stores/memory-remote-store.js';
+import { getSessionEvent, maxSessionEventSeq } from './db/stores/session-event-store.js';
+import { listOutboxAgents } from './db/stores/session-outbox-store.js';
 import type { GatewayClient } from './gateway/client.js';
 import type { Offerings } from './offerings/index.js';
 import type { ProvisionRequestStore } from './offerings/provision.js';
@@ -69,16 +95,27 @@ import {
 } from './policy/network-ceiling.js';
 import { registerSecurityHeaders } from './security-headers.js';
 import {
+  createClusterRegistry,
+  createClusterRevocation,
+  createFrameRelay,
+  type FrameRelay,
+  parseAccessNotice,
+  parseChannelNotice,
+} from './sessions/cluster.js';
+import {
   type ChannelRegistry,
+  type CrossPodWire,
   createChannelRegistry,
   createFileTransfers,
   createMemoryBroker,
+  createPostgresSessionBus,
   createSessionBus,
   createSessionStreams,
   FILE_LIMITS_DEFAULT,
   type FileLimits,
   type FileTransfers,
   type MemoryBroker,
+  type PostgresSessionBus,
   registerSessionChannelRoutes,
   registerSessionRoutes,
   type SessionApiStores,
@@ -94,6 +131,7 @@ import { createTermAttachments, type TermAttachments } from './term/attachments.
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
 import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
+import { registerUsageRoutes, type UsageRouteDeps } from './usage/index.js';
 
 export interface CreateAppOptions {
   term?: { gateway: GatewayClient; config: BackendConfig; attachments?: TermAttachments };
@@ -255,6 +293,9 @@ export interface CreateAppOptions {
     bus?: SessionBus;
     registry?: ChannelRegistry;
     streamHeartbeatMs?: number;
+    /** #271 — the heartbeat's repair check (the highest stored seq); absent =
+     *  the DB-backed read when `options.db` exists, none in DB-free apps. */
+    streamMaxSeq?: (sessionId: string) => Promise<number | undefined>;
     permissions: SessionPermissionStore;
     permissionTimeoutS: number;
     /** #376 — the harness catalog's `sessionResume` for the connect gate
@@ -280,6 +321,11 @@ export interface CreateAppOptions {
     /** #381 — test seam: a pre-bound save-point broker (the `files`
      *  precedent). Absent = app.ts builds one from the registry. */
     memory?: MemoryBroker;
+    /** #271 — the multi-replica wiring: present = cross-pod LISTEN/NOTIFY
+     *  delivery is built over this pool (production passes its own; a test
+     *  passes a second pool on one database). Absent = the single-pod
+     *  in-process behaviour every DB-free test keeps. */
+    crossPod?: { pool: Pool; wire?: CrossPodWire };
     /** #381 — test seam: the memory remote row store; absent = the DB-backed
      *  store when a pool exists, otherwise the routes refuse (`no_remote`). */
     memoryRemote?: {
@@ -293,6 +339,10 @@ export interface CreateAppOptions {
     };
     /** #381 — test seam: the credential-value relay lookup. */
     credentialValue?: (agentId: string, name: string) => string | undefined;
+    /** #514 — recompose + live-apply after a save-point remote change (the
+     *  app wires the same expression every other live apply uses). Absent =
+     *  no live apply (a DB-free test app). */
+    applyMemoryRemotePolicy?: (agentId: string) => Promise<void>;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,
@@ -300,6 +350,13 @@ export interface CreateAppOptions {
     ) => Promise<unknown>;
     clearSession: (agentId: string) => Promise<unknown>;
   };
+  // #390 — the Telegram notifications channel. Present = the eight channel
+  // routes register (five owner/cookie routes and three service routes);
+  // absent = they stay off (404), the default for every existing app. Each
+  // service registration carries `config.channelService: true`; the auth
+  // gate admits only the platform service credential on a route with that
+  // flag (matched by route identity, not path text).
+  channels?: { telegram?: TelegramChannelDeps };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   // #182 — the /api/ready DB leg. Optional like every other block: absent =
@@ -344,6 +401,10 @@ export interface CreateAppOptions {
     };
   };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
+  /** #388 — usage metering: present = GET /api/usage, GET /api/admin/usage and
+   *  the internal POST /internal/usage/maas register. `ingestSecret` absent =
+   *  the ingest route answers 404 (D2). Production always wires it (index.ts). */
+  usage?: UsageRouteDeps;
   logger?: FastifyServerOptions['logger']; // default false, preserving test silence
 }
 
@@ -519,11 +580,22 @@ export async function registerRoutes(
   // this is the only place the registrations meet; only meaningful when the
   // agent API is wired (a term-only app has no agent API, so no socket can
   // attach), and #355 needs it without `/term`.
-  const revocation =
+  // #271 — the multi-replica seam: present only when the bootstrap passes
+  // its pool. Without it every object below is the single-pod instance.
+  const crossPod = options?.sessions?.crossPod;
+  const crossPodNotifier =
+    crossPod === undefined ? undefined : createNotifier(crossPod.pool, app.log);
+  const revocationInner =
     options?.agents !== undefined &&
     (options.term !== undefined || options.sessions?.api !== undefined)
       ? createTermRevocation({ store: options.agents.store, log: app.log })
       : undefined;
+  // The agent routes and the streams call `redecide`: the local pass first,
+  // then the other pods (their own sockets close on their own notice).
+  const revocation =
+    revocationInner === undefined || crossPodNotifier === undefined
+      ? revocationInner
+      : createClusterRevocation(revocationInner, crossPodNotifier);
   // #113 — the ONE upgrade table: term pushes `/term/`, the apps plugin
   // pushes `/apps/`; the listener closes over the array (`upgrade.ts`).
   const upgradeRoutes: UpgradeRoute[] = [];
@@ -534,12 +606,63 @@ export async function registerRoutes(
   // agent API can authorize callers; both test seams are optional.
   const sessionApi = options?.sessions?.api;
   const sessionsOptions = options?.sessions;
-  const sessionBus: SessionBus | undefined =
-    sessionApi === undefined ? undefined : (sessionsOptions?.bus ?? createSessionBus());
-  const channelRegistry: ChannelRegistry | undefined =
+  // #271 — with the multi-replica seam and no explicit bus, the cross-pod
+  // bus (LISTEN/NOTIFY over the same pool) replaces the in-process one.
+  // `wire` hands the built instances back to the bootstrap for the
+  // reconciler and the sweeper, which are wired after `createApp`.
+  let crossPodBusClose: (() => Promise<void>) | undefined;
+  let crossPodSessionBus: PostgresSessionBus | undefined;
+  let sessionBus: SessionBus | undefined;
+  if (sessionApi !== undefined) {
+    if (sessionsOptions?.bus !== undefined) {
+      sessionBus = sessionsOptions.bus;
+    } else if (crossPod !== undefined) {
+      // #271 — one LISTEN connection per pod: the bus does not subscribe
+      // itself; the listener set built below dispatches its channel.
+      const pgBus = createPostgresSessionBus({
+        pool: crossPod.pool,
+        reader: {
+          getEvent: (sessionId: string, seq: number) =>
+            getSessionEvent(crossPod.pool, sessionId, seq),
+        },
+        log: app.log,
+        ownListener: false,
+      });
+      sessionBus = pgBus;
+      crossPodSessionBus = pgBus;
+      crossPodBusClose = () => pgBus.close();
+    } else {
+      sessionBus = createSessionBus();
+    }
+    if (crossPod?.wire !== undefined) crossPod.wire.bus = sessionBus;
+  }
+  const registryInner: ChannelRegistry | undefined =
     sessionsOptions === undefined
       ? undefined
       : (sessionsOptions.registry ?? createChannelRegistry());
+  // #271 — a frame for a channel that is not on this pod goes to the relay;
+  // the LISTEN handlers below call `registryInner`, never the wrapper, so a
+  // notice cannot re-notify itself.
+  let crossPodRelay: FrameRelay | undefined;
+  let channelRegistry: ChannelRegistry | undefined = registryInner;
+  if (registryInner !== undefined && crossPod !== undefined && crossPodNotifier !== undefined) {
+    const frames = {
+      enqueue: (agentId: string, frame: SessionFrame) =>
+        enqueueChannelFrame(crossPod.pool, { agentId, frame }),
+      list: (agentId: string, limit?: number) => listChannelFrames(crossPod.pool, agentId, limit),
+      remove: (ids: readonly string[]) => deleteChannelFrames(crossPod.pool, ids),
+      agents: () => listChannelFrameAgents(crossPod.pool),
+      purge: (olderThanMs: number) => purgeChannelFrames(crossPod.pool, olderThanMs),
+    };
+    crossPodRelay = createFrameRelay({
+      registry: registryInner,
+      store: frames,
+      notify: crossPodNotifier,
+      log: app.log,
+    });
+    channelRegistry = createClusterRegistry(registryInner, crossPodRelay, crossPodNotifier);
+    if (crossPod.wire !== undefined) crossPod.wire.registry = channelRegistry;
+  }
   // #379 — the one process-wide file broker (single replica, ADR-016 D7): the
   // channel marks an agent file-capable at hello, the three routes start
   // transfers, and inbound file frames land back here.
@@ -561,6 +684,11 @@ export async function registerRoutes(
         createMemoryBroker({
           send: (agentId, frame) => channelRegistry.send(agentId, frame),
           log: (fields, message) => app.log.warn(fields, message),
+          // #271 — request/reply needs the channel on this pod (the result
+          // frame lands on the channel pod's broker).
+          ...(registryInner === undefined
+            ? {}
+            : { localChannel: (agentId: string) => registryInner.has(agentId) }),
         }));
   // #381 — one binding of the remote row store and the push credential relay:
   // the routes and the channel (hello config + push-time value) read the same
@@ -593,10 +721,89 @@ export async function registerRoutes(
             maxPerUser: SESSION_MAX_STREAMS_PER_USER_DEFAULT,
           },
           heartbeatMs: sessionsOptions?.streamHeartbeatMs,
+          // #271 — the cross-pod repair check on the heartbeat: a stream that
+          // missed the last event's notice reads the gap on the next tick.
+          ...(sessionsOptions?.streamMaxSeq !== undefined
+            ? { maxSeq: sessionsOptions.streamMaxSeq }
+            : options?.db === undefined
+              ? {}
+              : {
+                  maxSeq: (sessionId: string) => maxSessionEventSeq(options.db as Pool, sessionId),
+                }),
           log: app.log,
         })
       : undefined;
 
+  if (crossPodBusClose !== undefined) {
+    const closeBus = crossPodBusClose;
+    app.addHook('onClose', async () => {
+      await closeBus();
+    });
+  }
+  // #271 — the pod's LISTEN connection for the channel and access channels
+  // (the session-event channel lives inside the Postgres bus). A noticed
+  // drain/frame runs on the pod that holds the channel; a noticed access
+  // change re-decides this pod's sockets and streams.
+  let crossPodListeners: PgListeners | undefined;
+  if (
+    crossPod !== undefined &&
+    crossPodNotifier !== undefined &&
+    registryInner !== undefined &&
+    crossPodRelay !== undefined
+  ) {
+    const handlers: Parameters<typeof createPgListeners>[0]['handlers'] = {};
+    if (crossPodSessionBus !== undefined) {
+      handlers[NOTIFY_CHANNELS.sessionEvents] = (payload) =>
+        crossPodSessionBus?.handleNotice(payload);
+    }
+    handlers[NOTIFY_CHANNELS.channel] = (payload) => {
+      const notice = parseChannelNotice(payload);
+      if (notice === undefined) return;
+      if (notice.kind === 'drain') registryInner.requestDrain(notice.agentId);
+      else void crossPodRelay?.drain(notice.agentId);
+    };
+    if (revocationInner !== undefined) {
+      handlers[NOTIFY_CHANNELS.access] = (payload) => {
+        const agentId = parseAccessNotice(payload);
+        if (agentId !== undefined) void revocationInner.redecide(agentId);
+      };
+    }
+    crossPodListeners = createPgListeners({ pool: crossPod.pool, handlers, log: app.log });
+    if (crossPod.wire !== undefined) crossPod.wire.listenersReady = crossPodListeners.ready;
+    crossPodRelay.start();
+    // #271 — the revocation safety net: a lost `access:<agentId>` notice (a
+    // listener reconnect, a failed notify) must not leave a revoked socket
+    // open on this pod. Re-deciding only locally attached agents is a small
+    // read per agent per interval.
+    const revocationPoll =
+      revocationInner === undefined
+        ? undefined
+        : setInterval(() => {
+            for (const agentId of revocationInner.attached()) {
+              void revocationInner.redecide(agentId);
+            }
+          }, 30_000);
+    revocationPoll?.unref();
+    // #271 — a lost `drain:<agentId>` notice cannot strand a queued prompt:
+    // every 30 s each pod looks for undelivered outbox rows and nudges the
+    // channel (the holding pod's walk delivers; elsewhere it is a no-op).
+    const outboxPoll = setInterval(() => {
+      void listOutboxAgents(crossPod.pool)
+        .then((agents) => {
+          for (const agentId of agents) registryInner.requestDrain(agentId);
+        })
+        .catch(() => {
+          app.log.warn({}, 'outbox drain poll failed');
+        });
+    }, 30_000);
+    outboxPoll.unref();
+    app.addHook('onClose', async () => {
+      if (revocationPoll !== undefined) clearInterval(revocationPoll);
+      clearInterval(outboxPoll);
+      crossPodRelay?.stop();
+      await crossPodListeners?.close();
+    });
+  }
   if (options?.term) {
     registerTermRoutes(app, {
       ...options.term,
@@ -638,8 +845,14 @@ export async function registerRoutes(
                 if (registry === undefined) {
                   return undefined;
                 }
+                // #454 — logical binding name first, then the provider-name
+                // fallback only for a registration with no explicit bindings.
+                const bound = await registry.getSharedProvidersByBindingRefs([bindingRef]);
+                if (bound[0] !== undefined) {
+                  return bound[0].providerName;
+                }
                 const rows = await registry.getSharedProvidersByNames([bindingRef]);
-                return rows[0]?.providerName;
+                return rows.find((row) => row.bindingRefs.length === 0)?.providerName;
               },
               attachedProviderNames: async (agentId) => {
                 const registry = agentsBlock.sharedRegistry;
@@ -649,13 +862,15 @@ export async function registerRoutes(
                       (row) => row.providerName,
                     );
               },
-              credentialNames: async (agentId) => {
+              credentials: async (agentId) => {
                 const credentialStore = agentsBlock.credentials?.store;
-                return credentialStore === undefined
-                  ? []
-                  : (await deriveCredentialEnvVars(credentialStore)(agentId)).map(
-                      (row) => row.name,
-                    );
+                if (credentialStore === undefined) {
+                  return [];
+                }
+                return (await credentialStore.list(agentId)).map((row) => ({
+                  name: row.name,
+                  ...(row.connectionId !== undefined ? { connectionId: row.connectionId } : {}),
+                }));
               },
               ...(agentsBlock.skillInstalls === undefined
                 ? {}
@@ -722,6 +937,18 @@ export async function registerRoutes(
     // agent routes. #111: the counts instance is shared by both
     // registrations — the list reads what the decisions invalidate.
     const loadAgentForUser = createAgentAccess({ store, adminGroup });
+    // #390 — the Telegram channel routes: the five owner/cookie routes share
+    // this one `loadAgentForUser` (requireOwner: true at every route) and the
+    // three service routes register beside them; both register after the
+    // rate-limit plugin, so the per-route limiter keys on the gate's
+    // principal.
+    if (options.channels?.telegram !== undefined) {
+      registerTelegramChannelRoutes(app, {
+        ...options.channels.telegram,
+        loadAgentForUser,
+      });
+      registerTelegramServiceRoutes(app, options.channels.telegram);
+    }
     const networkGlobalAllow = options.agents.networkGlobalAllow ?? ['*'];
     // #91 — the live ceiling source shared by the effective-policy report,
     // the PUT live apply and the pending-review projection (the runtime gets
@@ -811,6 +1038,8 @@ export async function registerRoutes(
       // #177 — the credential hosts' producer (the report's source
       // 'credential'); absent when the credential block is not wired.
       listCredentialHosts,
+      // #514 — the save-point remote's push host (source 'memory-remote').
+      ...(memoryRemoteStore === undefined ? {} : { memoryRemote: memoryRemoteStore }),
       // #342 — the attachment guard's credential and platform sources
       // (names only). `DEFAULT_PROVIDERS` is the stock config.providers
       // default (#334's credential block uses the same fallback).
@@ -967,6 +1196,9 @@ export async function registerRoutes(
         files: fileTransfers,
         ...(memoryBroker === undefined ? {} : { memory: memoryBroker }),
         ...(memoryRemoteStore === undefined ? {} : { memoryRemote: memoryRemoteStore }),
+        ...(options.sessions.applyMemoryRemotePolicy === undefined
+          ? {}
+          : { applyMemoryRemotePolicy: options.sessions.applyMemoryRemotePolicy }),
         ...(credentialValue === undefined ? {} : { credentialValue }),
         ...(options.sessions.firstTasks === undefined
           ? {}
@@ -978,6 +1210,13 @@ export async function registerRoutes(
         },
       });
     }
+  }
+
+  // #388 — usage metering: the two read routes and the internal MaaS-proxy
+  // ingest. Independent of the agents block (the ingest must register on a
+  // console that serves no agent routes too); `usage` absent = no routes.
+  if (options?.usage !== undefined) {
+    registerUsageRoutes(app, options.usage);
   }
 
   // #87 — one `loadAgentForUser` instance, not a second (ADR-012 § Design 9):
@@ -1041,8 +1280,16 @@ export async function registerRoutes(
                 if (sharedRegistryStore === undefined) {
                   return undefined;
                 }
+                // #454 — logical binding name first, then the provider-name
+                // fallback only for a registration with no explicit bindings.
+                const bound = await sharedRegistryStore.getSharedProvidersByBindingRefs([
+                  bindingRef,
+                ]);
+                if (bound[0] !== undefined) {
+                  return bound[0].providerName;
+                }
                 const providers = await sharedRegistryStore.getSharedProvidersByNames([bindingRef]);
-                return providers[0]?.providerName;
+                return providers.find((row) => row.bindingRefs.length === 0)?.providerName;
               },
               attachedProviderNames:
                 sharedRegistryStore === undefined
@@ -1050,7 +1297,10 @@ export async function registerRoutes(
                   : (await sharedRegistryStore.listAttachedSharedProviders(agentId)).map(
                       (provider) => provider.providerName,
                     ),
-              credentialNames: (await credentials.store.list(agentId)).map((entry) => entry.name),
+              credentials: (await credentials.store.list(agentId)).map((entry) => ({
+                name: entry.name,
+                ...(entry.connectionId !== undefined ? { connectionId: entry.connectionId } : {}),
+              })),
             });
             if (!setup.ready) {
               return;
@@ -1187,6 +1437,8 @@ export async function registerRoutes(
           (options.auth === undefined
             ? undefined
             : { publicOrigin: options.auth.config.publicOrigin }),
+        // #514 — the stored remote's push rule in the report (parity).
+        ...(memoryRemoteStore === undefined ? {} : { memoryRemote: memoryRemoteStore }),
       });
     }
     // #92 — the shared provider/volume registry routes (the same decorator,

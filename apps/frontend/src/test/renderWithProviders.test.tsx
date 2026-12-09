@@ -1,7 +1,7 @@
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useConnection } from '../contexts/ConnectionContext';
-import { stubApi } from './api';
 import { renderWithProviders } from './renderWithProviders';
 
 function ConnectionProbe() {

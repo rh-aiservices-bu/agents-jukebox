@@ -1,15 +1,15 @@
+import {
+  USER_LOOKUP_RATE_LIMITED_MESSAGE,
+  USER_LOOKUP_UNAVAILABLE_MESSAGE,
+  USER_NOT_FOUND_MESSAGE,
+} from '@agents-jukebox/client-logic/agentApi';
+import { GROUP_PATH_INVALID } from '@agents-jukebox/client-logic/agentValidation';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type { AgentDetail } from '@agents-jukebox/shared';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '../contexts/NotificationContext';
-import {
-  USER_LOOKUP_RATE_LIMITED_MESSAGE,
-  USER_LOOKUP_UNAVAILABLE_MESSAGE,
-  USER_NOT_FOUND_MESSAGE,
-} from '../lib/agentApi';
-import { GROUP_PATH_INVALID } from '../lib/agentValidation';
-import { stubApi } from '../test/api';
 import { AGENT_OWNED, ME_USER } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { AgentSharingTab } from './AgentSharingTab';

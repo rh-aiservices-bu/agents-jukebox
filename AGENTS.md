@@ -19,7 +19,7 @@ task needs, don't guess.
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
 | [`docs/architecture/provisioning-guide.md`](docs/architecture/provisioning-guide.md) | Building a client for `POST /api/agents/from-offering`: the request in both forms, the idempotency key, the setup status, the delegated identity, the reference client |
 | [`docs/architecture/harness-image-contract.md`](docs/architecture/harness-image-contract.md) | What a harness image must guarantee the console and terminal bridge; read before changing `images/` or a harness pin |
-| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail, ADR-016 the M23 session layer, ADR-017 the M25 offerings and delegated identity, ADR-018 the M26 declarative lifecycle; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
+| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail, ADR-016 the M23 session layer, ADR-017 the M25 offerings and delegated identity, ADR-018 the M26 declarative lifecycle, ADR-020 the M29 GitHub App token service; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
 | [`infra/dev-install/README.md`](infra/dev-install/README.md) | Installing or rebuilding a dev environment; the only path for platform profiles, templates and the realm (ADR-014) |
 | [`docs/project/spikes/`](docs/project/spikes/) | Unverified assumptions; do not build gated surfaces before the spike lands |
 | [`docs/README.md`](docs/README.md) | Documentation rules: lean context, admission-gated ADRs, recorded spikes |
@@ -46,8 +46,9 @@ task needs, don't guess.
    into one image. Two keys may share an image; the registry is an
    administrator's choice. All six shipped defaults are built in this
    repository (`images/<key>`, published to
-   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox and hmbox
-   also carry the session host (#357, #378). A catalog image change is
+   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox, hmbox,
+   cxbox, ccbox, qcbox and ompbox also carry the session host (#357, #378,
+   #384, #385, #386, #387). A catalog image change is
    security-sensitive: it is audited (#194) and never shipped unpinned.
 6. Secrets never go through `--env` or volume mounts in a sandbox create
    spec; the Kubernetes driver does not support caller-selected
