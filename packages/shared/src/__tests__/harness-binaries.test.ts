@@ -43,4 +43,8 @@ describe('HARNESS_BINARIES', () => {
     expect(HARNESS_BINARIES.hmbox).toContain('/usr/local/bin/hermes');
     expect(HARNESS_BINARIES.hmbox).toContain('/usr/local/lib/hermes/venv/bin/python3.12');
   });
+
+  it('cxbox lists the ACP adapter tree — its Rust binary opens the TLS connection (#384)', () => {
+    expect(HARNESS_BINARIES.cxbox).toContain('/usr/local/lib/node_modules/@zed-industries/**');
+  });
 });

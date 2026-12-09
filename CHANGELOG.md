@@ -10,6 +10,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(cxbox): the cxbox image carries the pinned Codex ACP adapter (#384,
+  M28 28.1a) — `@zed-industries/codex-acp@0.16.0` and its
+  `codex-acp-linux-x64@0.16.0` platform package are installed globally at
+  `/usr/local/lib/node_modules/@zed-industries` (the npm registry SRI is the
+  provenance; the exact pins and the image digest are the control), and the
+  image now also carries the shared digest-pinned session host and the
+  entry-16 main wrapper like ocbox and hmbox. The cxbox egress binaries list
+  gains `/usr/local/lib/node_modules/@zed-industries/**` — the adapter's
+  Rust binary is the process that opens the TLS connection (the node shim
+  only execs it, so node stays out) — in `HARNESS_BINARIES` and
+  `profiles/cxbox-codex.yaml` together. The catalog chat declaration is
+  unchanged: it follows the live ACP wire record, which still stops at the
+  permission option ids.
+
 - feat(chart): an opt-in pre-pull of the harness catalog pins (#509, M37) —
   `prepull.enabled=true` with `prepull.images` renders one DaemonSet
   `<release>-prepull` that caches every listed digest-pinned ref on every node
