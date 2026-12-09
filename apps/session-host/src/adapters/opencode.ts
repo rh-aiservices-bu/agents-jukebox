@@ -383,8 +383,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
   private toolEvent(sessionId: string, update: Record<string, unknown>): SessionEventDraft {
     const status = typeof update.status === 'string' ? update.status : '';
     const rawOutput = update.rawOutput;
-    const hasToolError =
-      typeof rawOutput === 'object' && rawOutput !== null && 'error' in rawOutput;
+    // #386 — qwen's `rawOutput` always carries `error`, `null` on success; only
+    // a non-null error is a failure (a present key alone is not).
+    const rawError =
+      typeof rawOutput === 'object' && rawOutput !== null
+        ? (rawOutput as { error?: unknown }).error
+        : undefined;
+    const hasToolError = rawError !== undefined && rawError !== null;
     const state = TOOL_STATES[status] ?? 'updated';
     const outcome =
       hasToolError || status === 'failed' ? 'failed' : status === 'completed' ? 'ok' : undefined;

@@ -79,6 +79,12 @@ export interface HarnessAdapter {
    *  every non-throwing response is a load (the OpenCode behaviour). A false
    *  answer falls through to a fresh session carrying `continuesFrom`. */
   isLoadResultValid?(result: unknown): boolean;
+  /** #386 — an ACP mode the host must select once per harness session (new,
+   *  warm or loaded) before prompts: `session/set_mode {sessionId, modeId}`.
+   *  Absent = no call (every pre-#386 adapter is wire-identical). Qwen Code
+   *  starts in `auto` (classifier-approved) and needs `default` to ask the
+   *  console for shell approvals. */
+  initialModeId?(): string | undefined;
   /** Mark the session's turn open so harness chunks are accepted again. The
    *  host calls this before it sends `session/prompt` (#438). */
   beginTurn(sessionId: string): void;

@@ -25,6 +25,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   one same-host `/next` Route) and
   `.github/workflows/console-next-image.yml` builds and verifies the static
   image. No backend or session-host change.
+- fix(session-host): a present-but-null `rawOutput.error` is not a tool
+  failure, and a harness may declare an initial ACP mode (#386) — qwen
+  always carries `error` (`null` on success), which made successful shell
+  tools render "Failed"; `QwenAdapter` now asks for `default` (Ask
+  Permissions) via `session/set_mode` on new/warm/loaded sessions so the
+  console receives approval requests instead of qwen's classifier
+  auto-approving. Other harnesses are wire-identical.
+- feat(qcbox): qcbox is chat-declared (#386, M28 28.1c) — Qwen Code 0.29.6
+  is its own ACP server (`sessionCommand: ['qwen','--acp']`,
+  `sessionResume: true`), the image carries session host `0.1.0-31`, and the
+  catalog row pins `qcbox:0.29.6-46`. Wire record `logs/m28/386-wire/`;
+  live rows on the deployed image.
 - feat(ccbox): the ccbox image carries the pinned Claude Code ACP adapter
   (#385, M28 28.1b) — `@zed-industries/claude-code-acp@0.16.2` is installed
   globally at `/usr/local/lib/node_modules/@zed-industries` (the npm registry
