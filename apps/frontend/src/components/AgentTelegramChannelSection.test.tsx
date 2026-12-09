@@ -207,6 +207,64 @@ describe('AgentTelegramChannelSection (#390)', () => {
     await vi.waitFor(() => expect(screen.queryByText('55555')).not.toBeInTheDocument());
   });
 
+  it('keeps Link Telegram available to mint again after the shown code expired', async () => {
+    const s = stub({
+      mintReply: {
+        status: 201,
+        body: { code: 'ABCDEFGH1K', expiresAt: '2020-01-01T00:00:00.000Z', botUsername: null },
+      },
+    });
+    await render();
+    fireEvent.click(await screen.findByRole('button', { name: 'Link Telegram' }));
+    expect(await screen.findByDisplayValue('ABCDEFGH1K')).toBeInTheDocument();
+    expect(screen.getByText(/It expires at/)).toBeInTheDocument();
+
+    // The expired code is still displayed; a reload is not needed to mint.
+    const mint = screen.getByRole('button', { name: 'Link Telegram' });
+    expect(mint).toBeEnabled();
+    fireEvent.click(mint);
+    await vi.waitFor(() =>
+      expect(
+        s.calls.filter((call) => call.method === 'POST' && call.url.endsWith('/link-codes')),
+      ).toHaveLength(2),
+    );
+  });
+
+  it('keeps Link Telegram available to mint again after a pending claim is denied', async () => {
+    const s = stub({
+      initial: channelState({
+        pendingClaims: [
+          {
+            id: '66666666-6666-4666-8666-666666666666',
+            telegramUserId: '77777',
+            telegramUsername: null,
+            createdAt: '2026-12-08T12:00:00.000Z',
+            expiresAt: '2026-12-08T12:15:00.000Z',
+          },
+        ],
+      }),
+    });
+    await render();
+    expect(await screen.findByText('77777')).toBeInTheDocument();
+    // The code that produced the claim is not tracked in this state; the
+    // owner mints one, the pending claim is denied, and minting stays open.
+    fireEvent.click(screen.getByRole('button', { name: 'Link Telegram' }));
+    expect(await screen.findByDisplayValue('ABCDEFGH1K')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Deny' }));
+    await vi.waitFor(() => expect(screen.queryByText('77777')).not.toBeInTheDocument());
+    const mint = screen.getByRole('button', { name: 'Link Telegram' });
+    expect(mint).toBeEnabled();
+    const before = s.calls.filter(
+      (call) => call.method === 'POST' && call.url.endsWith('/link-codes'),
+    ).length;
+    fireEvent.click(mint);
+    await vi.waitFor(() =>
+      expect(
+        s.calls.filter((call) => call.method === 'POST' && call.url.endsWith('/link-codes')),
+      ).toHaveLength(before + 1),
+    );
+  });
+
   it('lists two linked accounts; one Unlink modal deletes just that row; a 404 link_not_found refreshes', async () => {
     const s = stub({
       initial: channelState({

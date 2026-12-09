@@ -305,7 +305,7 @@ export function AgentTelegramChannelSection({ agentId }: AgentTelegramChannelSec
           )}
           <StackItem>
             <Flex spaceItems={{ default: 'spaceItemsSm' }}>
-              {state.links.length === 0 && state.pendingClaims.length === 0 && code === null && (
+              {state.links.length === 0 && (
                 <FlexItem>
                   <Button variant="primary" isDisabled={busy} onClick={() => void mint()}>
                     Link Telegram
