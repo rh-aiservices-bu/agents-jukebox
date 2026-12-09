@@ -57,17 +57,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `sessionResume: true`), the image carries session host `0.1.0-31`, and the
   catalog row pins `qcbox:0.29.6-46`. Wire record `logs/m28/386-wire/`;
   live rows on the deployed image.
-- feat(ccbox): the ccbox image carries the pinned Claude Code ACP adapter
-  (#385, M28 28.1b) — `@zed-industries/claude-code-acp@0.16.2` is installed
-  globally at `/usr/local/lib/node_modules/@zed-industries` (the npm registry
-  SRI is the provenance; the exact pin and the image digest are the control),
-  the image also carries the shared digest-pinned session host and the
-  entry-16 main wrapper, and the session host selects a new `ClaudeCodeAdapter`
-  for `ccbox` (no ACP `authenticate`: the adapter offers only `claude-login`).
-  Chat is **not** declared: the adapter's Agent SDK turn yields `system init`
-  and then no turn under the MaaS proxy while the image's own CLI answers, so
-  the catalog row stays terminal-only until that clears. The egress binaries
-  are unchanged (`HARNESS_BINARIES.ccbox` keeps the CLI-only list).
+- feat(ccbox): ccbox is chat-declared (#385, M28 28.1b) — the image carries
+  the pinned Claude Code ACP adapter (`@zed-industries/claude-code-acp@0.16.2`
+  at `/usr/local/lib/node_modules/@zed-industries`, npm registry SRI as
+  provenance), the shared digest-pinned session host and the entry-16 main
+  wrapper, and the session host selects a new `ClaudeCodeAdapter` for
+  `ccbox` (no ACP `authenticate`: the adapter offers only `claude-login`).
+  `CLAUDE_CODE_EXECUTABLE=/usr/local/bin/claude` pins the adapter's Agent SDK
+  child to the image CLI: the SDK's bundled `cli.js` yields `system init` and
+  then no turn under the MaaS proxy, while the CLI answers in seconds. The
+  catalog row declares `['/usr/local/bin/claude-code-acp']` with
+  `sessionResume: true`; the wire record is `logs/m28/385-wire2/`. The egress
+  binaries are unchanged: the TLS client is the CLI, already listed.
 - feat(qcbox): the qcbox image carries Qwen Code 0.29.6 (ACP-capable) and
   the shared digest-pinned session host plus the entry-16 main wrapper
   (#386, M28 28.1c). qwen is the ACP server itself (`qwen --acp`, checked at

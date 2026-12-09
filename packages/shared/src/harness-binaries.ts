@@ -16,12 +16,10 @@
 import type { Harness } from './index.js';
 
 export const HARNESS_BINARIES: Record<Harness, readonly string[]> = {
-  // #385 — ccbox's image carries the pinned Claude Code ACP adapter, but the
-  // catalog row does not declare chat (its Agent SDK turn hangs under the
-  // MaaS proxy), so the egress list stays the CLI only: when a row declares
-  // chat, this list gains node (`/usr/bin/node-24`, `/usr/local/bin/node`)
-  // and the `/usr/local/lib/node_modules/@zed-industries/**` tree, because
-  // the Agent SDK spawns node with its bundled cli.js as the TLS client.
+  // #385 — ccbox's chat process is the pinned Claude Code ACP adapter
+  // (node) but the TLS connection is opened by the image CLI it spawns
+  // (CLAUDE_CODE_EXECUTABLE = /usr/local/bin/claude, set in the image), so
+  // the CLI is the binary the profile must list; no node path is needed.
   ccbox: ['/usr/bin/curl', '/usr/local/bin/curl', '/usr/local/bin/claude'],
   ocbox: [
     '/usr/bin/curl',

@@ -1406,7 +1406,13 @@ describe('#354 harness session declaration', () => {
   });
 
   it('PUT chat over a stored empty command -> 400; clearing the command under stored chat -> 400; a terminal row may clear', async () => {
-    // ccbox is terminal with an empty command: declaring chat alone fails.
+    // Start from a terminal row with an empty command (ccbox is chat-declared
+    // by default, so reset it first): declaring chat alone fails.
+    const reset = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ method: 'PUT', url: '/api/admin/harnesses/ccbox', payload: { interfaces: ['terminal'], sessionCommand: [] } });
+    expect(reset.statusCode).toBe(200);
     const chatOnly = await withSession(
       ctx.app,
       TEST_ADMIN,

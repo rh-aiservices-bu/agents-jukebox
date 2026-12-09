@@ -2,12 +2,14 @@
 // 4d3e71b8: the adapter (`@zed-industries/claude-code-acp` 0.16.2) reports
 // authMethods `[{id:'claude-login'}]` only — no env-var method — so there is
 // NO ACP `authenticate` step; `session/new` answers `{sessionId, models,
-// modes}` with no configOptions; and its permission requests offer the
-// standard `allow_always`/`allow_once`/`reject_once` kinds, which the
-// OpenCode kind mapping and synthesized deny already cover. The sandbox
-// environment carries ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL, so the
-// adapter needs no config file and nothing here overrides the inherited
-// dialect. Adding a second mapper here would create a second convention.
+// modes}` with no configOptions; and its permission requests offer
+// `allow_always`/`allow` (allow_once)/`reject` (reject_once), which the
+// OpenCode kind mapping and synthesized deny already cover. Bash tools run
+// through the client's `terminal/*` methods. The image sets
+// CLAUDE_CODE_EXECUTABLE to the shipped CLI (the Agent SDK's bundled cli.js
+// stalls under the MaaS proxy); the sandbox environment carries
+// ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL, so nothing here overrides the
+// inherited dialect. Wire record: logs/m28/385-wire2.
 import { OpenCodeAdapter } from './opencode.js';
 
 export class ClaudeCodeAdapter extends OpenCodeAdapter {
