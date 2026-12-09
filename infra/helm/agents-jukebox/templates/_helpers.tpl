@@ -12,6 +12,12 @@
 {{- printf "%s-maas-proxy" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- /* #389 — the token service's object name, same 53-char release-name
+       overflow guard as the maas-proxy helper above. */}}
+{{- define "agents-jukebox.tokenService.fullname" -}}
+{{- printf "%s-token-service" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- /* #390 — the bot's object name (the maasProxy truncation rule: a
        63-char release name + suffix must stay a DNS label). */}}
 {{- define "agents-jukebox.telegramBot.fullname" -}}
