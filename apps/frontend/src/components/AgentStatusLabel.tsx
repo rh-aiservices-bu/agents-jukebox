@@ -14,10 +14,11 @@
  * `AGENT_STATUS_PRESENTATION` table stays exactly five keys (the test pins
  * the `AgentStatus` mirror); the sleeping variant is a render branch.
  */
+
+import { SESSION_CHANNEL_UNAVAILABLE_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
 import type { AgentStatus } from '@agents-jukebox/shared';
 import { SESSION_CHANNEL_UNAVAILABLE_CODE } from '@agents-jukebox/shared';
 import { Label } from '@patternfly/react-core';
-import { SESSION_CHANNEL_UNAVAILABLE_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
 
 export const AGENT_STATUS_PRESENTATION: Record<
   AgentStatus,

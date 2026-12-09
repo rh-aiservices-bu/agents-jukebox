@@ -1,15 +1,16 @@
 // #193 — tests for the Configuration tab's approved network rules section
 // (show + revoke). `stubApi` + `renderWithProviders` + `ToastProbe` — the
 // AgentCredentialsSection.test.tsx shape.
-import type { AgentApprovedRule, EffectiveNetworkHost } from '@agents-jukebox/shared';
-import { fireEvent, screen, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useNotifications } from '../contexts/NotificationContext';
+
 import {
   APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE,
   APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE,
 } from '@agents-jukebox/client-logic/agentApi';
 import { stubApi } from '@agents-jukebox/client-logic/testing';
+import type { AgentApprovedRule, EffectiveNetworkHost } from '@agents-jukebox/shared';
+import { fireEvent, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { useNotifications } from '../contexts/NotificationContext';
 import { renderWithProviders } from '../test/renderWithProviders';
 import {
   AgentApprovedRulesSection,

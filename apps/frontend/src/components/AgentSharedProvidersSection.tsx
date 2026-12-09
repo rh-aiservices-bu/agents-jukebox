@@ -7,6 +7,15 @@
  * the tab's restart banner re-renders (D7). A chip's remove and an attach
  * both PUT the full new set.
  */
+
+import {
+  getAgentSharedProviders,
+  putAgentSharedProviders,
+  SHARED_PROVIDER_GONE_MESSAGE,
+  SHARED_PROVIDER_MISMATCH_MESSAGE,
+  UNEXPECTED_ERROR_MESSAGE,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { SharedProviderSummary } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -28,14 +37,6 @@ import {
   Spinner,
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
-import {
-  getAgentSharedProviders,
-  putAgentSharedProviders,
-  SHARED_PROVIDER_GONE_MESSAGE,
-  SHARED_PROVIDER_MISMATCH_MESSAGE,
-  UNEXPECTED_ERROR_MESSAGE,
-} from '@agents-jukebox/client-logic/agentApi';
-import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export interface AgentSharedProvidersSectionProps {
   agentId: string;

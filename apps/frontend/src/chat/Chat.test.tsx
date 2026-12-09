@@ -1,8 +1,3 @@
-import type { NetworkRequestsResponse, SessionEvent, SessionSummary } from '@agents-jukebox/shared';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { type ReactElement, StrictMode } from 'react';
-import { MemoryRouter, useLocation } from 'react-router';
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ADMIN_METADATA_ONLY_MESSAGE,
   OWNER_REQUIRED_MESSAGE,
@@ -10,15 +5,21 @@ import {
   WAKE_FAILED_MESSAGE,
   WAKE_TIMEOUT_MESSAGE,
 } from '@agents-jukebox/client-logic/sessionApi';
-import { type StubReply, stubApi } from '@agents-jukebox/client-logic/testing';
 import {
   type FakeStreams,
   fakeStreams,
   messageEvent,
   permissionEvent,
+  type StubReply,
   statusEvent,
+  stubApi,
   toolEvent,
 } from '@agents-jukebox/client-logic/testing';
+import type { NetworkRequestsResponse, SessionEvent, SessionSummary } from '@agents-jukebox/shared';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { type ReactElement, StrictMode } from 'react';
+import { MemoryRouter, useLocation } from 'react-router';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Chat } from './Chat';
 
 const AGENT_ID = 'a';

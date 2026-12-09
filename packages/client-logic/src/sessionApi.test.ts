@@ -5,7 +5,6 @@ import type {
   SessionSummary,
 } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { stubApi } from './testing';
 import { AGENT_GONE_MESSAGE, UNEXPECTED_ERROR_MESSAGE } from './agentApi';
 import { ApiError } from './api';
 import {
@@ -42,6 +41,7 @@ import {
   TOO_MANY_FILES_MESSAGE,
   uploadFile,
 } from './sessionApi';
+import { stubApi } from './testing';
 
 function summary(over: Partial<SessionSummary> = {}): SessionSummary {
   return {

@@ -3,6 +3,15 @@
  * sharing. Exemplar for the row list: sardeenz `ModelTable.tsx`
  * (`DataList`); `src/App.tsx` (`ToggleGroup`).
  */
+
+import {
+  lookupUser,
+  mapAgentFormError,
+  mapUserLookupError,
+  replaceShares,
+  type UserLookupFailure,
+} from '@agents-jukebox/client-logic/agentApi';
+import { validatePrincipal } from '@agents-jukebox/client-logic/agentValidation';
 import {
   AGENT_SHARES_MAX,
   type AgentDetail,
@@ -37,14 +46,6 @@ import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-i
 import TimesIcon from '@patternfly/react-icons/dist/esm/icons/times-icon';
 import { useEffect, useRef, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import {
-  lookupUser,
-  mapAgentFormError,
-  mapUserLookupError,
-  replaceShares,
-  type UserLookupFailure,
-} from '@agents-jukebox/client-logic/agentApi';
-import { validatePrincipal } from '@agents-jukebox/client-logic/agentValidation';
 
 export interface AgentSharingTabProps {
   agent: AgentDetail;

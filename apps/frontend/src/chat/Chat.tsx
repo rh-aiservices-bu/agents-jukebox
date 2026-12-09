@@ -11,6 +11,24 @@
  * No message text enters storage, the URL, or a log; agent output is
  * untrusted and rendered as sanitised Markdown (`Message`).
  */
+
+import {
+  mapLifecycleError,
+  startAgent,
+  UNEXPECTED_ERROR_MESSAGE,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
+import {
+  cancelTurn,
+  createSession,
+  deleteSession as deleteSessionApi,
+  listEvents,
+  listSessions,
+  mapSessionError,
+  sendMessage,
+  WAKE_FAILED_MESSAGE,
+  WAKE_TIMEOUT_MESSAGE,
+} from '@agents-jukebox/client-logic/sessionApi';
 import type {
   AgentChannelState,
   AgentStatus,
@@ -45,32 +63,19 @@ import FolderIcon from '@patternfly/react-icons/dist/esm/icons/folder-icon';
 import InfoCircleIcon from '@patternfly/react-icons/dist/esm/icons/info-circle-icon';
 import { type ReactElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import { mapLifecycleError, startAgent, UNEXPECTED_ERROR_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
-import { ApiError } from '@agents-jukebox/client-logic/api';
-import {
-  cancelTurn,
-  createSession,
-  deleteSession as deleteSessionApi,
-  listEvents,
-  listSessions,
-  mapSessionError,
-  sendMessage,
-  WAKE_FAILED_MESSAGE,
-  WAKE_TIMEOUT_MESSAGE,
-} from '@agents-jukebox/client-logic/sessionApi';
 import './chat.css';
-import { Composer } from './Composer';
-import { type ChatPhase, chatPhaseOf } from './chatPhase';
-import { FilesPanel } from './FilesPanel';
-import { MessageList } from './MessageList';
-import { SessionList } from './SessionList';
-import { useIsNarrow } from './useIsNarrow';
 import {
   type SessionStreamFactory,
   type SessionStreamState,
   useSessionStream,
 } from '@agents-jukebox/client-logic/useSessionStream';
 import { foldSessionEvents, hasAgentEventAfter } from '@agents-jukebox/client-logic/viewModel';
+import { Composer } from './Composer';
+import { type ChatPhase, chatPhaseOf } from './chatPhase';
+import { FilesPanel } from './FilesPanel';
+import { MessageList } from './MessageList';
+import { SessionList } from './SessionList';
+import { useIsNarrow } from './useIsNarrow';
 
 type AgentState = SessionStatusEvent['payload']['state'];
 

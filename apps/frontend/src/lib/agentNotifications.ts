@@ -9,15 +9,16 @@
  * done) are rate-limited per agent per state (module-level map, 60 s) so a
  * flapping harness cannot spam the queue (review L5).
  */
-import { useEffect } from 'react';
-import type { NewNotification } from '../contexts/NotificationContext';
-import { useNotifications } from '../contexts/NotificationContext';
+
 import {
   type AgentPresenceTransition,
   type AgentStatusTransition,
   subscribePresenceTransitions,
   subscribeTransitions,
 } from '@agents-jukebox/client-logic/agentStore';
+import { useEffect } from 'react';
+import type { NewNotification } from '../contexts/NotificationContext';
+import { useNotifications } from '../contexts/NotificationContext';
 
 // Only settled states get a toast; `starting`/`stopping` are transient and
 // usually user-initiated, so a toast there would be noise.

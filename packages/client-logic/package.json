@@ -4,15 +4,42 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./api": { "types": "./dist/api.d.ts", "import": "./dist/api.js" },
-    "./agentApi": { "types": "./dist/agentApi.d.ts", "import": "./dist/agentApi.js" },
-    "./agentStore": { "types": "./dist/agentStore.d.ts", "import": "./dist/agentStore.js" },
-    "./agentValidation": { "types": "./dist/agentValidation.d.ts", "import": "./dist/agentValidation.js" },
-    "./sessionApi": { "types": "./dist/sessionApi.d.ts", "import": "./dist/sessionApi.js" },
-    "./useNetworkRequests": { "types": "./dist/useNetworkRequests.d.ts", "import": "./dist/useNetworkRequests.js" },
-    "./useSessionStream": { "types": "./dist/useSessionStream.d.ts", "import": "./dist/useSessionStream.js" },
-    "./viewModel": { "types": "./dist/viewModel.d.ts", "import": "./dist/viewModel.js" },
-    "./testing": { "types": "./dist/testing/index.d.ts", "import": "./dist/testing/index.js" }
+    "./api": {
+      "types": "./dist/api.d.ts",
+      "import": "./dist/api.js"
+    },
+    "./agentApi": {
+      "types": "./dist/agentApi.d.ts",
+      "import": "./dist/agentApi.js"
+    },
+    "./agentStore": {
+      "types": "./dist/agentStore.d.ts",
+      "import": "./dist/agentStore.js"
+    },
+    "./agentValidation": {
+      "types": "./dist/agentValidation.d.ts",
+      "import": "./dist/agentValidation.js"
+    },
+    "./sessionApi": {
+      "types": "./dist/sessionApi.d.ts",
+      "import": "./dist/sessionApi.js"
+    },
+    "./useNetworkRequests": {
+      "types": "./dist/useNetworkRequests.d.ts",
+      "import": "./dist/useNetworkRequests.js"
+    },
+    "./useSessionStream": {
+      "types": "./dist/useSessionStream.d.ts",
+      "import": "./dist/useSessionStream.js"
+    },
+    "./viewModel": {
+      "types": "./dist/viewModel.d.ts",
+      "import": "./dist/viewModel.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    }
   },
   "scripts": {
     "build": "tsc --build",

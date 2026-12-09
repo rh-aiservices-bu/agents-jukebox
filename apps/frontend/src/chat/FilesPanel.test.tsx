@@ -2,9 +2,10 @@
 // lists uploads/outputs on expand, uploads sequentially through the app's XHR
 // with per-file progress, refuses an over-limit selection before any request,
 // stops the queue on a failure, and refetches when a new `file` event arrives.
+
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { FilesPanel } from './FilesPanel';
 
 class FakeXhr {

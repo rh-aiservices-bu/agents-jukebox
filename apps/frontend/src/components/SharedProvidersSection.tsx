@@ -6,6 +6,8 @@
  * rows that grow, per-row actions) inside a PF Card (ADR-013: no
  * `@patternfly/react-table`).
  */
+
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { SharedProvider } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -35,7 +37,6 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { deleteSharedProvider, listSharedProviders } from '../lib/adminApi';
-import { ApiError } from '@agents-jukebox/client-logic/api';
 import { SharedProviderModal } from './SharedProviderModal';
 
 type ModalState =

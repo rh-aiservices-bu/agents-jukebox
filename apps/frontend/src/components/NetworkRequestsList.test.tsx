@@ -1,11 +1,4 @@
 import { strict as assert } from 'node:assert';
-import type {
-  NetworkRequest,
-  NetworkRequestDecided,
-  NetworkRequestsResponse,
-} from '@agents-jukebox/shared';
-import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   mapNetworkRequestError,
   NETWORK_REQUEST_BLOCKED_MESSAGE,
@@ -14,6 +7,13 @@ import {
 } from '@agents-jukebox/client-logic/agentApi';
 import { ApiError } from '@agents-jukebox/client-logic/api';
 import { stubApi } from '@agents-jukebox/client-logic/testing';
+import type {
+  NetworkRequest,
+  NetworkRequestDecided,
+  NetworkRequestsResponse,
+} from '@agents-jukebox/shared';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeNetworkRequest } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { NetworkRequestsList } from './NetworkRequestsList';

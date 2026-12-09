@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import { stubApi } from '@agents-jukebox/client-logic/testing';
+import { describe, expect, it } from 'vitest';
 import {
   createHarness,
   deleteHarness,
@@ -11,7 +12,6 @@ import {
   mapHarnessFormError,
   updateHarness,
 } from './adminApi';
-import { ApiError } from '@agents-jukebox/client-logic/api';
 
 const ENTRY = {
   key: 'ccbox',

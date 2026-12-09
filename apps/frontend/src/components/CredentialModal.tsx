@@ -5,6 +5,22 @@
  * only in the `value` state and the POST body (invariant 3): never
  * rendered, never pre-filled, cleared on success and on close.
  */
+
+import {
+  type CredentialErrors,
+  createAgentCredential,
+  deleteAgentCredential,
+  mapCredentialError,
+} from '@agents-jukebox/client-logic/agentApi';
+import {
+  validateConfigHost,
+  validateConnectionCredentialName,
+  validateCredentialEnvVar,
+  validateCredentialHosts,
+  validateCredentialName,
+  validateCredentialValue,
+} from '@agents-jukebox/client-logic/agentValidation';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { AgentCredential, CreateCredentialRequest } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -23,21 +39,6 @@ import {
 } from '@patternfly/react-core';
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
 import { useState } from 'react';
-import {
-  type CredentialErrors,
-  createAgentCredential,
-  deleteAgentCredential,
-  mapCredentialError,
-} from '@agents-jukebox/client-logic/agentApi';
-import {
-  validateConfigHost,
-  validateConnectionCredentialName,
-  validateCredentialEnvVar,
-  validateCredentialHosts,
-  validateCredentialName,
-  validateCredentialValue,
-} from '@agents-jukebox/client-logic/agentValidation';
-import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export type CredentialModalMode =
   | {

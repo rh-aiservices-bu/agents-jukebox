@@ -1,9 +1,12 @@
+import {
+  detectPresenceTransitions,
+  detectStatusTransitions,
+} from '@agents-jukebox/client-logic/agentStore';
 import type { AgentSummary } from '@agents-jukebox/shared';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeAgent, makePresence, toSummary } from '../test/fixtures';
-import { detectPresenceTransitions, detectStatusTransitions } from '@agents-jukebox/client-logic/agentStore';
 
 // Reuses `test/fixtures.ts`'s `makeAgent`/`toSummary` (added in this PR) —
 // quality review L9.

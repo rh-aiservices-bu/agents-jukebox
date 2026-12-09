@@ -2,6 +2,13 @@
  * Delete-agent confirmation modal (#82). Exemplar: sardeenz
  * `ModelTable.tsx`.
  */
+
+import {
+  deleteAgent,
+  mapAgentFormError,
+  UNEXPECTED_ERROR_MESSAGE,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { AgentSummary } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -17,8 +24,6 @@ import {
   Switch,
 } from '@patternfly/react-core';
 import { useState } from 'react';
-import { deleteAgent, mapAgentFormError, UNEXPECTED_ERROR_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
-import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export interface DeleteAgentModalProps {
   agent: Pick<AgentSummary, 'id' | 'name'>;

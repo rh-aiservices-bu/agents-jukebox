@@ -14,6 +14,13 @@
  * `AuthContext.isAdmin`, presentation only — the backend re-decides on
  * every call, invariant 8).
  */
+
+import {
+  getAgentPolicy,
+  mapPolicyAdminError,
+  putAgentPolicyOverride,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { AgentPolicyReport } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -34,8 +41,6 @@ import {
   TextArea,
 } from '@patternfly/react-core';
 import { useCallback, useEffect, useState } from 'react';
-import { getAgentPolicy, mapPolicyAdminError, putAgentPolicyOverride } from '@agents-jukebox/client-logic/agentApi';
-import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export interface AgentPolicyPanelProps {
   agentId: string;

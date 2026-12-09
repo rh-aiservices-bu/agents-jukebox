@@ -1,7 +1,7 @@
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { fireEvent, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useNotifications } from '../contexts/NotificationContext';
-import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { AGENT_OWNED, AGENT_SHARED, authenticatedApi, toSummary } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { AgentCardMenu } from './AgentCardMenu';

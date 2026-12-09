@@ -10,6 +10,13 @@
  * listed. PatternFly 6 only (ADR-013); the backend authorization is the
  * gate, this panel is the surface.
  */
+
+import {
+  deleteKeptVolume,
+  getAdminKeptVolumes,
+  getKeptVolumes,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { KeptVolume } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -36,8 +43,6 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { deleteKeptVolume, getAdminKeptVolumes, getKeptVolumes } from '@agents-jukebox/client-logic/agentApi';
-import { ApiError } from '@agents-jukebox/client-logic/api';
 
 const EMPTY_COPY =
   'No kept volumes. A kept volume appears here when an agent is deleted with its data kept. Volumes kept before this version are not listed; one whose PVC was deleted out of band stays listed until its row is purged.';

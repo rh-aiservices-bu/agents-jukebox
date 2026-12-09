@@ -1,12 +1,12 @@
+import { stubApi } from '@agents-jukebox/client-logic/testing';
+import type { ChatItem } from '@agents-jukebox/client-logic/viewModel';
 import type { NetworkRequest, NetworkRequestsResponse } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ADVISOR_APPROVED_NOTE } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
-import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { ME_USER, makeAuthValue, makeNetworkRequest } from '../test/fixtures';
 import { MessageList, RESTART_NOTICE } from './MessageList';
-import type { ChatItem } from '@agents-jukebox/client-logic/viewModel';
 
 const AGENT_ID = '11111111-1111-4111-8111-111111111111';
 const SESSION_ID = '22222222-2222-4222-8222-222222222222';

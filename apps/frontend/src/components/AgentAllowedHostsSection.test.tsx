@@ -1,7 +1,7 @@
+import { HOST_DUPLICATE, HOST_INVALID } from '@agents-jukebox/client-logic/agentValidation';
 import type { EffectiveNetworkHost } from '@agents-jukebox/shared';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { HOST_DUPLICATE, HOST_INVALID } from '@agents-jukebox/client-logic/agentValidation';
 import { AgentAllowedHostsSection } from './AgentAllowedHostsSection';
 
 const BASELINE: EffectiveNetworkHost = {

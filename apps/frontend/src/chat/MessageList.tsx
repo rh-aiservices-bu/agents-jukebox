@@ -12,6 +12,8 @@
  * The scroll container is full width so the scrollbar stays at the pane edge;
  * the transcript inside is capped at a readable measure.
  */
+
+import type { ChatItem, ChatPermissionItem } from '@agents-jukebox/client-logic/viewModel';
 import {
   Content,
   ContentVariants,
@@ -27,7 +29,6 @@ import { ApprovalPrompt, NetworkApprovals } from './ApprovalPrompt';
 import { Message } from './Message';
 import { Thinking } from './Thinking';
 import { ToolActivity } from './ToolActivity';
-import type { ChatItem, ChatPermissionItem } from '@agents-jukebox/client-logic/viewModel';
 
 /** #376 — fixed copy for the restart boundary; exported for the tests and
  *  never composed from a submitted value (invariant 9). */

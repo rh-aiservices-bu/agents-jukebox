@@ -8,6 +8,8 @@
  * (`pf-v6-` classes, `--pf-t--` tokens — ADR-013); the backend's
  * `requireAdmin` is the gate, this panel is the surface.
  */
+
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
   defaultUsageRange,
   USAGE_GROUP_BYS,
@@ -39,7 +41,6 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { getAdminUsage } from '../lib/adminApi';
-import { ApiError } from '@agents-jukebox/client-logic/api';
 import './UsageSection.css';
 
 const GROUP_LABELS: Record<UsageGroupBy, string> = {

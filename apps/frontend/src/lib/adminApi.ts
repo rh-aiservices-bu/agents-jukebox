@@ -4,6 +4,8 @@
  * every call goes through `apiJson`/`apiFetch`, so a mid-session 401 still
  * ends the SPA session (`lib/api.ts`).
  */
+
+import { ApiError, apiFetch, apiJson, jsonRequest } from '@agents-jukebox/client-logic/api';
 import {
   type AvailableProviderProfile,
   adminHarnessesPath,
@@ -30,7 +32,6 @@ import {
   type UsageGroupBy,
   type UsageResponse,
 } from '@agents-jukebox/shared';
-import { ApiError, apiFetch, apiJson, jsonRequest } from '@agents-jukebox/client-logic/api';
 
 /** The enabled catalog — the create modal's harness list (any session). */
 export function listEnabledHarnesses(): Promise<HarnessCatalogEntry[]> {

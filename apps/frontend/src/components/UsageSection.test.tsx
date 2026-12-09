@@ -3,12 +3,11 @@
 // date controls re-fetch, an error shows the backend sentence (no stale
 // rows), and the CSV export is client-side.
 
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { adminUsagePath, defaultUsageRange, type UsageRow } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-
 import { NotificationProvider } from '../contexts/NotificationContext';
-import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { authenticatedApi, ME_ADMIN, makeUsageResponse, makeUsageRow } from '../test/fixtures';
 import { UsageSection, usageCsv } from './UsageSection';
 

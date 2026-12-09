@@ -6,6 +6,8 @@
  * PVC live (D3): it must carry the attachable + workspace labels, allow
  * ReadWriteMany and not be agent-owned; binding is the admin's promise.
  */
+
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { SharedVolumeWithUsage } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -35,7 +37,6 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { deleteSharedVolume, listSharedVolumesAdmin } from '../lib/adminApi';
-import { ApiError } from '@agents-jukebox/client-logic/api';
 import { SharedVolumeModal } from './SharedVolumeModal';
 
 type ModalState =

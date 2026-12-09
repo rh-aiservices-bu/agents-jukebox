@@ -1,6 +1,6 @@
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { makeHarnessEntry } from '../test/fixtures';
 import { HarnessEditModal, type HarnessEditModalTarget } from './HarnessEditModal';
 

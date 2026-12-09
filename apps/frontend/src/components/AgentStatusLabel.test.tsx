@@ -1,7 +1,7 @@
+import { SESSION_CHANNEL_UNAVAILABLE_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
 import { AGENT_STATUSES, SESSION_CHANNEL_UNAVAILABLE_CODE } from '@agents-jukebox/shared';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { SESSION_CHANNEL_UNAVAILABLE_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
 import { AGENT_STATUS_PRESENTATION, AgentStatusLabel, SLEEPING_COPY } from './AgentStatusLabel';
 
 describe('AgentStatusLabel', () => {

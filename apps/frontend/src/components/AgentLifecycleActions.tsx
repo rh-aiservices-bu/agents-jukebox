@@ -9,6 +9,9 @@
  * tooltip (the PF6 pattern for a disabled control with a tooltip).
  * Exemplar: sardeenz `ModelTable.tsx`.
  */
+
+import { mapLifecycleError, startAgent, stopAgent } from '@agents-jukebox/client-logic/agentApi';
+import { refresh } from '@agents-jukebox/client-logic/agentStore';
 import type { AgentStatus, AgentSummary } from '@agents-jukebox/shared';
 import { Button, Tooltip } from '@patternfly/react-core';
 import PlayIcon from '@patternfly/react-icons/dist/esm/icons/play-icon';
@@ -17,8 +20,6 @@ import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
 import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useNotifications } from '../contexts/NotificationContext';
-import { mapLifecycleError, startAgent, stopAgent } from '@agents-jukebox/client-logic/agentApi';
-import { refresh } from '@agents-jukebox/client-logic/agentStore';
 
 export const ALREADY_RUNNING_TOOLTIP = 'Already running.';
 export const NOT_RUNNING_TOOLTIP = 'Not running.';

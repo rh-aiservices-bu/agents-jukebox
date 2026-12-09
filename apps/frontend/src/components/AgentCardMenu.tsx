@@ -7,14 +7,15 @@
  * (invariant 8). Keyboard behavior (Enter opens, ArrowDown moves, Escape
  * closes and returns focus) is PF's, never custom div handlers.
  */
+
+import { mapLifecycleError, startAgent, stopAgent } from '@agents-jukebox/client-logic/agentApi';
+import { refresh } from '@agents-jukebox/client-logic/agentStore';
 import type { AgentSummary } from '@agents-jukebox/shared';
 import { Dropdown, DropdownItem, DropdownList, MenuToggle } from '@patternfly/react-core';
 import EllipsisVIcon from '@patternfly/react-icons/dist/esm/icons/ellipsis-v-icon';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useNotifications } from '../contexts/NotificationContext';
-import { mapLifecycleError, startAgent, stopAgent } from '@agents-jukebox/client-logic/agentApi';
-import { refresh } from '@agents-jukebox/client-logic/agentStore';
 import { agentTabPath } from '../lib/agentTabs';
 import { START_ENABLED_STATUSES, STOP_ENABLED_STATUSES } from './AgentLifecycleActions';
 
