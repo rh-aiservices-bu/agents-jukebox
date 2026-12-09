@@ -76,6 +76,11 @@ length oracle and no credential value in a chart value, a database row or a
 log line. A wrong or absent token answers 401 `unauthenticated`; a valid
 token on any other route — a 404, an encoded path the router still matches,
 or even the channel's own cookie routes — answers 403 `route_not_delegable`.
+The rule holds in the other direction too: a session cookie (owner,
+stranger or administrator alike) on a `CHANNEL_SERVICE_ROUTES` route answers
+403 `route_not_delegable`, so only the service principal reaches the three
+handlers — the matched-route check runs after the session is verified, so an
+anonymous request still answers 401.
 The principal is `service:telegram-channel` with `via: 'telegram-channel'`,
 never an administrator (`isAdmin` answers false for any `via`), never a
 console session and never upserted into `users`; a channel request carries
@@ -3150,15 +3155,18 @@ A per-agent notifications channel (M28 28.5; ADR-019). A link binds
 `(telegram_user_id, user_sub, agent_id)`: one agent may be followed by
 several Telegram accounts and one account may follow several agents of the
 same owner. Every cookie route below resolves the agent first with
-`requireOwner: true` and answers that decision's 404/403 body unchanged.
+`requireOwner: true`, answers that decision's 404/403 body unchanged, and
+then refuses an administrator who is not the owner with `403
+admin_metadata_only`: link actions are identity management, the owner's
+only (the session family's one owner-only route precedent).
 
 | Method + path | Success | Errors | Rate |
 |---|---|---|---|
-| `POST /api/agents/:id/channels/telegram/link-codes` | 201 `TelegramLinkCode` `{code, expiresAt, botUsername}` | 403 `agent_owner_required`, 404 `agent_not_found` | 5 / 10 min |
+| `POST /api/agents/:id/channels/telegram/link-codes` | 201 `TelegramLinkCode` `{code, expiresAt, botUsername}` | 403 `agent_owner_required` / `admin_metadata_only`, 404 `agent_not_found` | 5 / 10 min |
 | `GET /api/agents/:id/channels/telegram` | 200 `TelegramChannelState` | 403 / 404 as above | 30 / min |
-| `POST /api/agents/:id/channels/telegram/claims/:claimId/confirm` | 200 `{link: TelegramChannelLink}` | 404 `claim_not_found`, 409 `telegram_link_exists` | 30 / min |
-| `POST /api/agents/:id/channels/telegram/claims/:claimId/deny` | 204 | 404 `claim_not_found` | 30 / min |
-| `DELETE /api/agents/:id/channels/telegram/links/:linkId` | 204 | 404 `link_not_found` | 30 / min |
+| `POST /api/agents/:id/channels/telegram/claims/:claimId/confirm` | 200 `{link: TelegramChannelLink}` | 403 as above, 404 `agent_not_found` / `claim_not_found`, 409 `telegram_link_exists` | 30 / min |
+| `POST /api/agents/:id/channels/telegram/claims/:claimId/deny` | 204 | 403 as above, 404 `agent_not_found` / `claim_not_found` | 30 / min |
+| `DELETE /api/agents/:id/channels/telegram/links/:linkId` | 204 | 403 as above, 404 `agent_not_found` / `link_not_found` | 30 / min |
 
 The three service routes (the `Jukebox-Channel` credential above):
 

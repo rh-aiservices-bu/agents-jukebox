@@ -1,5 +1,5 @@
 import net from 'node:net';
-import Fastify, { type FastifyServerOptions } from 'fastify';
+import Fastify, { type FastifyServerOptions, type InjectOptions } from 'fastify';
 import { describe, expect, it } from 'vitest';
 import type { AgentLookup } from '../agents/access.js';
 import type { AgentRuntime } from '../agents/runtime.js';
@@ -13,6 +13,7 @@ import {
   createMemoryAgentStore,
   NO_AGENT_LIMIT,
   OWNER,
+  STRANGER,
   seedAgentFixture,
 } from './helpers/agents.js';
 import {
@@ -795,6 +796,50 @@ describe('telegram channel service authentication (#390)', () => {
     });
     return { app, agentA, agentB, channelStore };
   }
+
+  it('a session cookie never reaches a service route, whatever the role', async () => {
+    const auth = await channelAuth();
+    const { app } = await channelApp(auth);
+    try {
+      const principals = [
+        ['owner', OWNER],
+        ['stranger', STRANGER],
+        ['admin', TEST_ADMIN],
+      ] as const;
+      const cases: InjectOptions[] = [
+        { method: 'GET', url: '/api/channels/telegram/service/feed' },
+        {
+          method: 'GET',
+          url: '/api/channels/telegram/service/link-status?telegramUserId=12345',
+        },
+        {
+          method: 'POST',
+          url: '/api/channels/telegram/service/link-claims',
+          payload: { telegramUserId: '12345', code: 'ABCDEFGH1K' },
+        },
+      ];
+      for (const [label, principal] of principals) {
+        const session = withSession(app, principal);
+        for (const opts of cases) {
+          const res = await session(opts);
+          expect(res.statusCode, `${label} ${opts.method} ${opts.url}`).toBe(403);
+          expect(res.json().error.code, `${label} ${opts.method} ${opts.url}`).toBe(
+            'route_not_delegable',
+          );
+        }
+      }
+
+      // The service credential alone still reaches the same handlers.
+      const feed = await app.inject({
+        method: 'GET',
+        url: '/api/channels/telegram/service/feed',
+        headers: channelHeaders,
+      });
+      expect(feed.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
 
   it('reaches every allow-listed handler with the service credential', async () => {
     const auth = await channelAuth();

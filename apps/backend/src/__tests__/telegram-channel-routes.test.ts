@@ -183,8 +183,9 @@ describe('telegram channel owner routes (#390)', () => {
     });
     expect(anonymous.statusCode).toBe(401);
 
-    // ADR-011: an administrator who is not the owner passes requireOwner (the
-    // same table every agent route uses); the SPA still hides the section.
+    // ADR-011 + #390: the generic helper lets an administrator who is not
+    // the owner through; this family is owner-only (link actions are
+    // identity management), so the routes refuse `admin_metadata_only`.
     const admin = await withSession(
       app,
       TEST_ADMIN,
@@ -192,7 +193,86 @@ describe('telegram channel owner routes (#390)', () => {
       method: 'GET',
       url: `/api/agents/${agentA.id}/channels/telegram`,
     });
-    expect(admin.statusCode).toBe(200);
+    expect(admin.statusCode).toBe(403);
+    expect(admin.json().error.code).toBe('admin_metadata_only');
+  });
+
+  it('a non-owner administrator is refused admin_metadata_only on all five owner routes and changes nothing', async () => {
+    const { app, agentA } = await channelApp();
+    try {
+      const owner = withSession(app, OWNER);
+      const admin = withSession(app, TEST_ADMIN);
+
+      // The owner's code stays claimable after the admin's refused mint: a
+      // refused mint must not invalidate the owner's pending code.
+      const minted = await mint(owner, agentA.id);
+      expect(minted.statusCode).toBe(201);
+      const refusedMint = await mint(admin, agentA.id);
+      expect(refusedMint.statusCode).toBe(403);
+      expect(refusedMint.json().error.code).toBe('admin_metadata_only');
+      const claim = await appClaim(app, minted.json().code, '11111');
+      expect(claim.statusCode).toBe(200);
+      const claimId = claim.json().claimId as string;
+
+      // The remaining four refusals: state, confirm, deny and unlink (a
+      // canonical but unknown link id proves the guard precedes validation).
+      const refusedState = await admin({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}/channels/telegram`,
+      });
+      expect(refusedState.statusCode).toBe(403);
+      expect(refusedState.json().error.code).toBe('admin_metadata_only');
+
+      const refusedConfirm = await admin({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/channels/telegram/claims/${claimId}/confirm`,
+      });
+      expect(refusedConfirm.statusCode).toBe(403);
+      expect(refusedConfirm.json().error.code).toBe('admin_metadata_only');
+
+      const refusedDeny = await admin({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/channels/telegram/claims/${claimId}/deny`,
+      });
+      expect(refusedDeny.statusCode).toBe(403);
+      expect(refusedDeny.json().error.code).toBe('admin_metadata_only');
+
+      const refusedUnlink = await admin({
+        method: 'DELETE',
+        url: `/api/agents/${agentA.id}/channels/telegram/links/00000000-0000-4000-8000-000000000000`,
+      });
+      expect(refusedUnlink.statusCode).toBe(403);
+      expect(refusedUnlink.json().error.code).toBe('admin_metadata_only');
+
+      // Nothing was denied, confirmed or unlinked behind the owner's back.
+      const pending = await owner({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}/channels/telegram`,
+      });
+      expect(pending.json().pendingClaims.map((c: { id: string }) => c.id)).toEqual([claimId]);
+
+      const confirmed = await owner({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/channels/telegram/claims/${claimId}/confirm`,
+      });
+      expect(confirmed.statusCode).toBe(200);
+      const linkId = confirmed.json().link.id as string;
+
+      const refusedLink = await admin({
+        method: 'DELETE',
+        url: `/api/agents/${agentA.id}/channels/telegram/links/${linkId}`,
+      });
+      expect(refusedLink.statusCode).toBe(403);
+      expect(refusedLink.json().error.code).toBe('admin_metadata_only');
+
+      const state = await owner({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}/channels/telegram`,
+      });
+      expect(state.json().links.map((l: { id: string }) => l.id)).toEqual([linkId]);
+    } finally {
+      await app.close();
+    }
   });
 
   it('mints a 10-char Crockford code with a 600 s expiry and passes botUsername through; no response or state ever carries a hash', async () => {

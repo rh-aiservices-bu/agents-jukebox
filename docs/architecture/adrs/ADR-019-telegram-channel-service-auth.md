@@ -46,15 +46,24 @@ ADR-015 (the event vocabulary).
    configured; a wrong/absent token is 401. A new exact-match
    `CHANNEL_SERVICE_ROUTES` table beside `BEARER_API_ROUTES`; a request on
    any other route (or an encoded/unmatched path) is 403
-   `route_not_delegable`. The branch runs before the cookie path and the
-   Origin rule; it never upserts a user and never marks a request
-   `delegatedUnsafe`.
+   `route_not_delegable`. The table is also a positive requirement: a
+   session-cookie request (owner, stranger or administrator) on a
+   `CHANNEL_SERVICE_ROUTES` route answers 403 `route_not_delegable` after
+   the session is verified (an anonymous request stays 401), so only the
+   service principal reaches the three handlers. The channel branch runs
+   before the cookie path and the Origin rule; it never upserts a user and
+   never marks a request `delegatedUnsafe`.
 2. **Principal.** `{sub: 'service:telegram-channel', username:
    'telegram-channel', groups: [], via: 'telegram-channel'}`; `isAdmin`
    answers false for any `via` principal (`auth/session.ts:37-41`); the
    child logger binds the actor and `via`.
 3. **Authorization.** The cookie routes use
-   `loadAgentForUser(…, {requireOwner: true })`. The service claim peeks the
+   `loadAgentForUser(…, {requireOwner: true })`; a shared user gets 403
+   `agent_owner_required`, a stranger 404 `agent_not_found`, and an
+   administrator who is not the owner is then refused 403
+   `admin_metadata_only` — link actions are identity management, the
+   owner's only (the same split as the session family's owner-only DELETE).
+   The service claim peeks the
    code's agent, resolves the linked `user_sub` (and groups), and calls the
    same `decideAgentAccess(…, {requireOwner: true })` with `admin: false`
    BEFORE consuming the code; the feed's join re-asserts

@@ -430,6 +430,29 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       if (reply.sent) {
         return;
       }
+      // #390 acceptance gate-1 — the channel service routes are NEVER
+      // reachable with an ambient (cookie/bearer) principal: the handlers
+      // take `userSub` from the service principal and treat the asserted
+      // Telegram id as theirs, so a signed-in user must not read the feed,
+      // poll another user's link status or spend a code. Placed after
+      // `authenticate` so an anonymous request keeps its 401; the same
+      // exact-match triple as the channel branch below the public check, so
+      // an encoded or absolute-form target never matches a service route
+      // here. `route_not_delegable` is this gate's one refusal body for
+      // both directions of the credential/allow-list mismatch.
+      const serviceOnly =
+        routeUrl !== undefined &&
+        rawPath === decodedPath &&
+        CHANNEL_SERVICE_ROUTES[`${request.method} ${routeUrl}`] === true;
+      if (serviceOnly) {
+        reply.code(403).send({
+          error: {
+            code: 'route_not_delegable',
+            message: 'this route requires the channel service credential',
+          },
+        });
+        return;
+      }
       // #194 — one child logger per session-bearing request: every line a
       // handler writes (`req.log`) and Fastify's own completion/error lines
       // (`reply.log`, captured at Reply construction — fastify lib/route.js:523-524,

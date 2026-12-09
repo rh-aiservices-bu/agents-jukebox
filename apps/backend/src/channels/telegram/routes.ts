@@ -15,6 +15,7 @@ import {
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import {
+  ADMIN_METADATA_ONLY,
   type AgentLookup,
   agentError,
   INVALID_BODY,
@@ -85,6 +86,9 @@ export function registerTelegramChannelRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
+      if (lookup.role === 'admin') {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
+      }
       const code = mintTelegramLinkCode();
       const minted = await deps.store.mintLinkCode({
         agentId: lookup.agent.id,
@@ -114,6 +118,9 @@ export function registerTelegramChannelRoutes(
       const lookup = await deps.loadAgentForUser(req, req.params.id, { requireOwner: true });
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
+      }
+      if (lookup.role === 'admin') {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const state = await deps.store.getState(lookup.agent.id);
       const body: TelegramChannelState = {
@@ -149,6 +156,9 @@ export function registerTelegramChannelRoutes(
       const lookup = await deps.loadAgentForUser(req, req.params.id, { requireOwner: true });
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
+      }
+      if (lookup.role === 'admin') {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       if (!isCanonicalUuid(req.params.claimId)) {
         return reply.code(404).send(CLAIM_NOT_FOUND);
@@ -191,6 +201,9 @@ export function registerTelegramChannelRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
+      if (lookup.role === 'admin') {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
+      }
       if (!isCanonicalUuid(req.params.claimId)) {
         return reply.code(404).send(CLAIM_NOT_FOUND);
       }
@@ -221,6 +234,9 @@ export function registerTelegramChannelRoutes(
       const lookup = await deps.loadAgentForUser(req, req.params.id, { requireOwner: true });
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
+      }
+      if (lookup.role === 'admin') {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       if (!isCanonicalUuid(req.params.linkId)) {
         return reply.code(404).send(LINK_NOT_FOUND);
