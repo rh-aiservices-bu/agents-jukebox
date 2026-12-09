@@ -314,6 +314,9 @@ interface ConversationViewProps {
   onOpenSessions?: () => void;
   /** #375 — the page's live projected status (the starting alert). */
   agentStatus: AgentStatus;
+  /** #587 — the open conversation's composer was touched: a stopped agent
+   *  wakes (once per Chat mount, only when off/error). */
+  onWakeIntent: () => void;
   /** #375 — the page's one wake attempt; rendered here while a conversation
    *  is open (Chat renders the same banner when no session is selected). */
   wake: WakeState | null;
@@ -342,6 +345,7 @@ function ConversationView({
   sessionTitle,
   onOpenSessions,
   agentStatus,
+  onWakeIntent,
   wake,
   retrying,
   onRetry,
@@ -566,6 +570,7 @@ function ConversationView({
                   onChange={setDraft}
                   onSend={send}
                   onCancel={() => void cancel()}
+                  onIntent={onWakeIntent}
                   disabled={composerDisabled}
                   sending={sending}
                   turnRunning={view.turnRunning}
@@ -778,7 +783,7 @@ export function Chat({
   // the target is observed again — its backlog decides first.
   const [observedSession, setObservedSession] = useState<string | undefined>(undefined);
 
-  // #375 — wake on open uses the existing start route: the same committed
+  // #375/#587 — wake uses the existing start route: the same committed
   // intent, cap check and audit as any other start. Its failure and a
   // message's cap refusal are the same state, so a Retry (whichever surface
   // it came from) starts the agent, never re-sends a message. The attempt is
@@ -813,6 +818,19 @@ export function Chat({
     } finally {
       if (agentIdRef.current === forAgent) setRetrying(false);
     }
+  };
+
+  // #587 — the ONE wake a Chat mount may issue, and only from a user
+  // gesture: the composer's focus/first keystroke, selecting or creating a
+  // session, or the empty state's "Start session". The status is read at the
+  // gesture (never watched), so a later transition cannot undo an idle stop
+  // (#374), and the once-per-agent guard keeps StrictMode/rerenders silent.
+  const wakeOnGesture = (): void => {
+    if (!wakeOnOpen) return;
+    if (wakeAttemptedRef.current === agentId) return;
+    if (agentStatus !== 'off' && agentStatus !== 'error') return;
+    wakeAttemptedRef.current = agentId;
+    void wakeOnMount();
   };
 
   // #375 — whether the attempt's target is the conversation the page is
@@ -1057,17 +1075,9 @@ export function Chat({
     probedRestoredIdsRef.current.clear();
   }, [agentId]);
 
-  // #375 — wake on open (D9). A mount-time decision: the status AT OPEN
-  // decides, and a later transition must never wake (that would undo #374's
-  // idle stop with the chat open).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: mount-time decision — the status AT OPEN decides; agentStatus is read once per mount.
-  useEffect(() => {
-    if (!wakeOnOpen) return;
-    if (wakeAttemptedRef.current === agentId) return;
-    if (agentStatus !== 'off' && agentStatus !== 'error') return;
-    wakeAttemptedRef.current = agentId;
-    void wakeOnMount();
-  }, [agentId]);
+  // #587 — no wake on mount: opening the page (or switching to the Chat tab)
+  // must not start a sandbox. The gesture handler below is the only wake the
+  // chat itself issues; a message wake (#375) is the backend's.
 
   // The session list, newest first (the route's order). The URL's id is the
   // initial selection (a reload keeps that conversation); a page without one
@@ -1223,6 +1233,8 @@ export function Chat({
   const activeEnded = activeSummary?.state === 'ended';
 
   const select = (id: string): void => {
+    // #587 — choosing a conversation is intent: a stopped agent wakes.
+    wakeOnGesture();
     // The user's intent changes now, before the router's transition commits
     // the URL: a parked probe must not fall back over this choice.
     choiceTokenRef.current += 1;
@@ -1234,6 +1246,8 @@ export function Chat({
   };
 
   const create = async (): Promise<void> => {
+    // #587 — creating a conversation is intent: a stopped agent wakes.
+    wakeOnGesture();
     const forAgent = agentId;
     // The confirmed create is a choice too: a probe parked from the restored
     // URL must not fall back over the session about to be minted.
@@ -1379,7 +1393,15 @@ export function Chat({
               <EmptyStateBody>Create a session to talk to this agent.</EmptyStateBody>
               <EmptyStateFooter>
                 <EmptyStateActions>
-                  <Button variant="primary" isDisabled={creating} onClick={() => void create()}>
+                  <Button
+                    variant="primary"
+                    isDisabled={creating}
+                    onClick={() => {
+                      // #587 — starting a conversation is intent.
+                      wakeOnGesture();
+                      void create();
+                    }}
+                  >
                     Start session
                   </Button>
                 </EmptyStateActions>
@@ -1402,6 +1424,7 @@ export function Chat({
           sessionTitle={activeSummary?.title}
           onOpenSessions={narrow ? () => setSessionsOpen(true) : undefined}
           agentStatus={agentStatus}
+          onWakeIntent={wakeOnGesture}
           wake={wake}
           retrying={retrying}
           onRetry={() => void retryWake()}

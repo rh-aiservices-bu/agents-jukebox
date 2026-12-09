@@ -175,6 +175,8 @@ export function ChatView(props: ChatViewProps): ReactElement {
   const [starting, setStarting] = useState(false);
   const lastSeqRef = useRef(0);
   lastSeqRef.current = stream.events.at(-1)?.seq ?? lastSeqRef.current;
+  // #587 — one wake per agent per ChatView mount, only from a gesture.
+  const wakeAttemptedRef = useRef<string | undefined>(undefined);
 
   const sessions = sortedSessions(byAgent[agentId]);
   const sessionEnded = view.sessionEnded || session?.state === 'ended' || endedLocally;
@@ -284,7 +286,20 @@ export function ChatView(props: ChatViewProps): ReactElement {
     }
   };
 
+  // #587 — no start on mount: the status is read at the gesture, never
+  // watched (a later transition must not undo an idle stop, #374). The
+  // existing retryStart is the start action; the visible "Starting the
+  // agent…" comes from the projected status.
+  const wakeOnGesture = (): void => {
+    if (wakeAttemptedRef.current === agentId) return;
+    if (agent.status !== 'off' && agent.status !== 'error') return;
+    wakeAttemptedRef.current = agentId;
+    void retryStart();
+  };
+
   const newSession = async (): Promise<void> => {
+    // #587 — creating a conversation is intent: a stopped agent wakes.
+    wakeOnGesture();
     setActionError(null);
     try {
       const created = await createSession(agentId);
@@ -297,6 +312,8 @@ export function ChatView(props: ChatViewProps): ReactElement {
 
   const pickSession = (nextId: string): void => {
     if (nextId === '') return;
+    // #587 — choosing a conversation is intent.
+    wakeOnGesture();
     navigate(`/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(nextId)}`);
   };
 
@@ -341,7 +358,7 @@ export function ChatView(props: ChatViewProps): ReactElement {
           {actionError}
         </div>
       ) : null}
-      {wake?.phase === 'waking' ? (
+      {wake?.phase === 'waking' || agent.status === 'starting' ? (
         <p className="warn-line" role="status">
           Starting the agent…
         </p>
@@ -400,6 +417,7 @@ export function ChatView(props: ChatViewProps): ReactElement {
         onChange={setDraft}
         onSend={send}
         onCancel={() => void cancel()}
+        onIntent={wakeOnGesture}
         disabled={!live || sessionEnded}
         sending={sending}
         turnRunning={turnRunning}

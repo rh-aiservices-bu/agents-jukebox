@@ -179,7 +179,7 @@ describe('AgentPage', () => {
     ).toBeInTheDocument();
   });
 
-  it('a chat-declared agent opens on Chat and wakes the stopped agent once (#375)', async () => {
+  it('a chat-declared agent opens on Chat and calls no start (#587)', async () => {
     const mock = stubApi(
       authenticatedApi(undefined, {
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
@@ -211,17 +211,14 @@ describe('AgentPage', () => {
       'aria-selected',
       'false',
     );
-    // #375 — the streamed view mounts for every status: opening a stopped
-    // agent's chat writes the running intent (the existing start route).
+    // #587 — opening the page (and mounting Chat) starts nothing; the wake
+    // waits for a composer gesture or a session choice.
     expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
     expect(screen.queryByText('Start the agent to chat with it.')).not.toBeInTheDocument();
-    await vi.waitFor(() =>
-      expect(
-        mock.mock.calls.filter(
-          ([input]) => String(input) === `/api/agents/${AGENT_OWNED.id}/start`,
-        ),
-      ).toHaveLength(1),
-    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      mock.mock.calls.filter(([input]) => String(input) === `/api/agents/${AGENT_OWNED.id}/start`),
+    ).toHaveLength(0);
     // The decided switch note is on the tab the user switches at.
     expect(
       screen.getByText(

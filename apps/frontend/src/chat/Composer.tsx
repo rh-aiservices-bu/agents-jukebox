@@ -15,6 +15,10 @@ export interface ComposerProps {
   onChange: (value: string) => void;
   onSend: () => Promise<void>;
   onCancel: () => void;
+  /** #587 — the composer was touched (focus or first keystroke): the parent
+   *  wakes a stopped agent once. Optional so mount-only call sites stay
+   *  inert. */
+  onIntent?: () => void;
   /** Stream not live / session ended. */
   disabled: boolean;
   sending: boolean;
@@ -25,7 +29,17 @@ export interface ComposerProps {
 const HINT_ID = 'aj-chat-composer-hint';
 
 export function Composer(props: ComposerProps): ReactElement {
-  const { value, onChange, onSend, onCancel, disabled, sending, turnRunning, cancelling } = props;
+  const {
+    value,
+    onChange,
+    onSend,
+    onCancel,
+    onIntent,
+    disabled,
+    sending,
+    turnRunning,
+    cancelling,
+  } = props;
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const wasSendingRef = useRef(false);
 
@@ -69,7 +83,11 @@ export function Composer(props: ComposerProps): ReactElement {
         autoResize
         resizeOrientation="none"
         value={value}
-        onChange={(_event, next) => onChange(next)}
+        onChange={(_event, next) => {
+          onIntent?.();
+          onChange(next);
+        }}
+        onFocus={onIntent}
         onKeyDown={handleKeyDown}
         isDisabled={disabled || sending}
       />

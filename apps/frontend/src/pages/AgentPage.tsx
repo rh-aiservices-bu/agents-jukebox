@@ -116,8 +116,9 @@ const TERMINAL_EMPTY_STATE: Record<
  *  (Terminal, Chat, or a web app with no tab of its own), else the catalog
  *  declaration (Chat when declared, Terminal otherwise). The catalog-only
  *  Chat default is withheld until the list has settled (`primaryKnown`):
- *  mounting Chat wakes a stopped agent, so a recorded Terminal primary must
- *  arrive before Chat can be selected. */
+ *  Chat mounts only after the recorded primary is known, so a Terminal
+ *  primary never flashes a second harness process (#587: mounting Chat no
+ *  longer starts the agent, but the tab choice still follows the primary). */
 function defaultAgentTab(
   primary: AgentPrimaryInterface | undefined,
   chatDeclared: boolean,
@@ -777,9 +778,10 @@ export function AgentPage() {
               {chatVisible && !contentDenied && (
                 <Tab eventKey="chat" title={<TabTitleText>Chat</TabTitleText>}>
                   {/*
-                  #375 — the Chat tab opens for every status: a stopped
-                  agent's chat is woken by opening it (one start intent) and
-                  a message. It stays mounted once opened (the Tabs block
+                  #375/#587 — the Chat tab opens for every status: a stopped
+                  agent's chat is woken by USING it (composer focus/keystroke,
+                  a session choice) or by a message, never by mounting the tab
+                  or the page. It stays mounted once opened (the Tabs block
                   keeps entered panels): unmounting on a tab switch tore
                   down the EventSource and the remount paid a fresh open plus
                   the whole backlog read while the UI sat in "Connecting" —
