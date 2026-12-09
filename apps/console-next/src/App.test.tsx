@@ -36,6 +36,9 @@ const AGENT: AgentSummary = {
 
 const TERMINAL_AGENT: AgentSummary = { ...AGENT, primaryInterface: 'terminal' };
 
+// #581 — a non-owner administrator: may operate, must not read content.
+const ADMIN_AGENT: AgentSummary = { ...AGENT, role: 'admin' };
+
 const SESSION: SessionSummary = {
   id: 's1',
   agentId: 'a1',
@@ -187,6 +190,34 @@ describe('App routes', () => {
     renderWithUi(<App />, { entries: ['/next/agents/a1/sessions/s1'] });
     expect(await screen.findByRole('heading', { name: 'Q4 report' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Chat' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('gives a non-owner admin the note instead of the Chat/Terminal switch, keeping Settings and lifecycle', async () => {
+    installFetch({ me: 'signed-in', agents: [ADMIN_AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/agents/a1'] });
+    expect(
+      await screen.findByText(
+        'Administrators can see and operate this agent, but not read its conversation.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Chat' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Terminal' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+  });
+
+  it('lists no session or terminal entry in the sidebar for an admin-viewed agent', async () => {
+    installFetch({ me: 'signed-in', agents: [ADMIN_AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/'] });
+    expect(await screen.findByText('Mine')).toBeInTheDocument();
+    // The agent row itself stays.
+    expect(
+      screen
+        .getAllByRole('link', { name: /Data analysis/ })
+        .some((link) => link.getAttribute('href') === '/next/agents/a1'),
+    ).toBe(true);
+    expect(screen.queryByRole('link', { name: /Q4 report/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: /Terminal/ })).toBeNull();
   });
 
   it('renders NotFound for an unknown route', async () => {
