@@ -14,6 +14,7 @@ import {
 import type { AgentStatus } from '@agents-jukebox/shared';
 import { type ReactElement, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
+import { ChatView } from '../chat/ChatView';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StatusDot } from '../components/StatusDot';
 import { useAgentsContext } from '../data/agents';
@@ -277,28 +278,7 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
               </div>
             )
           ) : views.includes('chat') ? (
-            <div className="chat">
-              <div className="messages">
-                {status === 'running' ? (
-                  <p className="muted">The conversation loads here.</p>
-                ) : (
-                  <div className="stopped">
-                    <h4>Agent is stopped</h4>
-                    <p>Send a message to wake it, or press Start. Nothing starts on render.</p>
-                    {canAct ? (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-small"
-                        disabled={busy}
-                        onClick={() => void start()}
-                      >
-                        Start
-                      </button>
-                    ) : null}
-                  </div>
-                )}
-              </div>
-            </div>
+            <ChatView agent={agent} agentId={agentId} sessionId={sessionId} session={session} />
           ) : (
             <div className="chat">
               <div className="messages">
