@@ -1,10 +1,11 @@
 // #374 — the idle periods and the keep-running cap in the admin Quotas form:
 // server values render, an invalid value blocks Save, and a save sends only
 // the changed key (the partial-patch contract), re-seeding from the reply.
+
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider, useNotifications } from '../contexts/NotificationContext';
-import { stubApi } from '../test/api';
 import { authenticatedApi, makeQuotasUsage } from '../test/fixtures';
 import { QuotasSection } from './QuotasSection';
 

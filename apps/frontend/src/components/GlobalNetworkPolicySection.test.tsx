@@ -1,8 +1,8 @@
+import { type StubReply, stubApi } from '@agents-jukebox/client-logic/testing';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useNotifications } from '../contexts/NotificationContext';
-import { type StubReply, stubApi } from '../test/api';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { AlertToastGroup } from './AlertToastGroup';
 import { GlobalNetworkPolicySection } from './GlobalNetworkPolicySection';

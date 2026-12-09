@@ -1,4 +1,12 @@
 import { strict as assert } from 'node:assert';
+import {
+  mapNetworkRequestError,
+  NETWORK_REQUEST_BLOCKED_MESSAGE,
+  NETWORK_REQUEST_STALE_MESSAGE,
+  NETWORK_REQUEST_UNAPPROVED_MESSAGE,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type {
   NetworkRequest,
   NetworkRequestDecided,
@@ -6,14 +14,6 @@ import type {
 } from '@agents-jukebox/shared';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  mapNetworkRequestError,
-  NETWORK_REQUEST_BLOCKED_MESSAGE,
-  NETWORK_REQUEST_STALE_MESSAGE,
-  NETWORK_REQUEST_UNAPPROVED_MESSAGE,
-} from '../lib/agentApi';
-import { ApiError } from '../lib/api';
-import { stubApi } from '../test/api';
 import { makeNetworkRequest } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { NetworkRequestsList } from './NetworkRequestsList';

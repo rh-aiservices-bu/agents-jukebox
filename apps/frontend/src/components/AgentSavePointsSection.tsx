@@ -9,6 +9,18 @@
  * PF6 components/tokens only — both themes come from PatternFly, no custom
  * colour anywhere.
  */
+
+import {
+  downloadArchive,
+  getMemoryRemote,
+  listSavePoints,
+  pushMemoryRemote,
+  putMemoryRemote,
+  revertSavePoint,
+  tagSavePoint,
+  uploadArchive,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
   type AgentRole,
   type MemoryRemote,
@@ -43,17 +55,6 @@ import {
 } from '@patternfly/react-core';
 import { type ChangeEvent, type ReactNode, useEffect, useRef, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import {
-  downloadArchive,
-  getMemoryRemote,
-  listSavePoints,
-  pushMemoryRemote,
-  putMemoryRemote,
-  revertSavePoint,
-  tagSavePoint,
-  uploadArchive,
-} from '../lib/agentApi';
-import { ApiError } from '../lib/api';
 
 /** hmbox's catalog memory directory: the default for both archive actions.
  *  The owner may name any home-relative directory the server rules accept

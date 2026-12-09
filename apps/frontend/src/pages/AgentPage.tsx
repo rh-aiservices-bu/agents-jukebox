@@ -9,6 +9,10 @@
  * the terminal too (no role gate). Sharing tab is owner/admin only
  * (ADR-011 — role gating comes from the API, never computed client-side).
  */
+
+import { getAgent, getAgentSetup } from '@agents-jukebox/client-logic/agentApi';
+import { refresh, useAgents } from '@agents-jukebox/client-logic/agentStore';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
   AGENT_ID_PATTERN,
   type AgentDetail,
@@ -64,14 +68,11 @@ import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
 import { listEnabledHarnesses } from '../lib/adminApi';
-import { getAgent, getAgentSetup } from '../lib/agentApi';
 import {
   useAgentPresenceNotifications,
   useAgentStatusNotifications,
 } from '../lib/agentNotifications';
-import { refresh, useAgents } from '../lib/agentStore';
 import { AGENT_TAB_QUERY_PARAM, type AgentTab, parseAgentTab } from '../lib/agentTabs';
-import { ApiError } from '../lib/api';
 import { markSeen } from '../lib/presenceSeen';
 import { Terminal } from '../term/Terminal';
 import './AgentPage.css';

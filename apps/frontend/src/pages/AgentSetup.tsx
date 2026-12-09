@@ -9,6 +9,14 @@
  * The page never holds, renders or echoes a credential value: the value lives
  * only inside `CredentialModal` while it is open (invariant 3).
  */
+
+import {
+  getAgent,
+  getAgentSetup,
+  mapLifecycleError,
+  startAgent,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
   AGENT_ID_PATTERN,
   type AgentDetail,
@@ -39,9 +47,7 @@ import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/excl
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { CredentialModal } from '../components/CredentialModal';
-import { getAgent, getAgentSetup, mapLifecycleError, startAgent } from '../lib/agentApi';
 import { agentTabPath } from '../lib/agentTabs';
-import { ApiError } from '../lib/api';
 
 /** #369 r2 — a bounded refresh while the page reports a pending skill
  *  installation: the channel's confirmation lands asynchronously, so the

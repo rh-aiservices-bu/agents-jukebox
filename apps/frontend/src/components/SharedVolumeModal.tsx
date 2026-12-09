@@ -7,6 +7,7 @@
  * credential value is involved (invariant 3).
  */
 
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import { AGENT_DESCRIPTION_MAX_LENGTH } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -26,7 +27,6 @@ import {
 import { useState } from 'react';
 import { createSharedVolume } from '../lib/adminApi';
 import { validateSharedDisplayName, validateSharedVolumeName } from '../lib/adminValidation';
-import { ApiError } from '../lib/api';
 
 export interface SharedVolumeModalProps {
   onClose: () => void;

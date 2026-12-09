@@ -36,6 +36,19 @@ One namespace `$NS` holds:
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
 
+The optional console-next demo (#522, M36/S25) adds, only when
+`consoleNext.enabled=true`, one static Deployment
+`<release>-console-next` (nginx, port 8080, `/next/healthz` probes,
+read-only root, no ServiceAccount token), one ClusterIP Service and one
+Route on the **console Route's host** at path `/next`. The console Route
+stays hostless and pathless; OpenShift serves the most specific path, so
+`/next` and `/next/*` reach the static image and everything else stays on
+the console. The app therefore shares the console's origin: the session
+cookie, the Origin checks, `/api` and `/term` work unchanged, and the
+static container never sees an API request (its fallback is a 404). The
+image is built from `apps/console-next/Containerfile`; the live runbook
+is [`../development/console-next-demo.md`](../development/console-next-demo.md).
+
 Harness images: the six catalog rows start from `DEFAULT_HARNESS_CATALOG`
 (`apps/backend/src/config.ts`). All six harnesses are built and
 published by `.github/workflows/harness-images.yml` from `images/<key>/`
@@ -243,6 +256,16 @@ Two layers, each owning what only it can set:
 |---|---|---|
 | Router (edge TLS) | `Strict-Transport-Security: max-age=31536000` | Route annotation `haproxy.router.openshift.io/hsts_header`, `templates/route.yaml` |
 | Console backend | `Content-Security-Policy`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` | one app-wide Fastify `onSend` hook (`apps/backend/src/security-headers.ts`) on every reply: `/api/*`, the SPA document, `/assets/*` and the unified 404 |
+| console-next image | the same four headers, with `frame-src 'self'` instead of `'none'` (it embeds the sandbox shell) | `apps/console-next/security-headers.conf`, included by every `/next/*` location; hashed assets immutable, documents/themes/examples `no-cache` |
+| console-next sandbox page | `sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; frame-ancestors 'self'` | `location = /next/sandbox.html` in `apps/console-next/nginx.conf` |
+
+The console-next sandbox policy is the preview boundary (#522): the app
+embeds `/next/sandbox.html` with `sandbox="allow-scripts"` (no
+`allow-same-origin`, so the document runs in an opaque origin), and the
+served page's own CSP allows inline report scripts and data/blob images
+only — every external origin is blocked. The app posts documents only to its
+own frame's `contentWindow`; the shell accepts messages only from its
+parent and never forwards a blocked URL (invariant 9).
 
 HSTS belongs to the router because the Route terminates TLS and the console
 serves plain HTTP behind it — a browser ignores HSTS received over HTTP.
@@ -1312,6 +1335,27 @@ constants (a slow consumer is disconnected and resumes from
 `Last-Event-ID`). Revocation and shutdown end a stream with the final
 `event: revoked` frame and FIN, so a draining pod never waits on a
 keep-alive SSE connection.
+
+### console-next (consoleNext.*) (#522)
+
+`consoleNext.enabled` (default `false`) renders exactly three extra objects:
+the static Deployment, its Service and the same-host `/next` Route. With the
+switch off the chart renders the pre-#522 object set byte for byte (the
+`chart-console-next.test.sh` leg asserts it); uninstall the demo by setting
+it back to `false` and upgrading (or by deleting the workspace, the workflow
+and the three templates).
+
+| Key | Meaning |
+|---|---|
+| `consoleNext.image.repository` | `quay.io/rh-aiservices-bu/agents-jukebox-console-next` (the image workflow's image). |
+| `consoleNext.image.tag`, `.digest` | Both required when enabled; the image ref is always `repo:tag@sha256:…`. The schema's digest pattern rejects a non-digest value even while the demo is off. |
+| `consoleNext.host` | Required when enabled: the console Route's host **verbatim** (`oc get route agents-jukebox -o jsonpath='{.spec.host}'`). A different host is cross-origin and breaks the session cookie and the Origin checks; the render fails on a URL, a path or a port. |
+| `consoleNext.extraThemes` | Optional existing ConfigMap in the release namespace, mounted read-only at `/usr/share/nginx/html/next/themes/extra` — the directory nginx serves as `/next/themes/extra/` (`optional: true`, so deleting it leaves the pod running). Its keys are theme files; `index.json` adds themes to the picker without a rebuild. |
+| `consoleNext.resources` | Container resources; default `{}`. |
+
+The render fails loud when the demo is enabled without `route.enabled`
+(there is no origin to share), without the host, without the tag or without
+the digest.
 
 ### Telegram notifications channel (channels.telegram.*) (#390)
 

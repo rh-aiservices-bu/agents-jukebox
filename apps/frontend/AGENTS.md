@@ -37,6 +37,17 @@
   — run `pnpm -C packages/shared build` (or the root build) before
   relying on fresh shared-type changes in the frontend; a stale `dist/`
   silently serves old types.
+- `@agents-jukebox/client-logic` (#522) is the shared, PatternFly-free
+  client logic: `lib/api`, `lib/agentApi`, `lib/agentStore`,
+  `lib/agentValidation`, `lib/sessionApi`, `lib/useNetworkRequests`,
+  `chat/useSessionStream` and `chat/viewModel` live there now. Import
+  `@agents-jukebox/client-logic/<module>`; never copy one of those modules
+  back into the app (one change serves both frontends). Consumed through its
+  built `dist/` too — run `pnpm -C packages/client-logic build` after
+  changing it. The chat and terminal UI are **frozen at parity** with
+  console-next (S25 verdict condition): new chat/terminal UX lands in
+  `apps/console-next/` only; the classic console keeps administration,
+  sharing, credentials, configuration, save points and deletion.
 - Test helpers live in `src/test/`: `api.ts` (`stubApi`), `fixtures.ts`
   (`ME_USER`, `ME_ADMIN`, `AUTH_INFO`, `authenticatedApi()`,
   `anonymousApi()`, `makeAgent()`, `AGENT_OWNED`, `AGENT_SHARED`,

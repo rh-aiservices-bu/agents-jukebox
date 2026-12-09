@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# console-next (#522): a static image only — no API, no proxy, no secret.
+#
+# Build context = repo root:
+#   podman build -f apps/console-next/Containerfile -t <ref> .
+#
+# The builder reuses the root Dockerfile's node pin; the runtime is the
+# digest-pinned unprivileged nginx (both pins verified 2026-12-09, see the
+# blueprint §1). Removing the demo needs no image cleanup beyond the
+# workflow and the chart templates.
+FROM docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS builder
+RUN npm install -g --ignore-scripts pnpm@9.15.9
+ENV TURBO_TELEMETRY_DISABLED=1
+WORKDIR /workspace
+COPY . .
+RUN pnpm install --frozen-lockfile
+RUN pnpm -C packages/shared build \
+    && pnpm -C packages/client-logic build \
+    && pnpm -C apps/console-next build
+
+FROM docker.io/nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e AS runtime
+COPY apps/console-next/nginx.conf /etc/nginx/conf.d/default.conf
+COPY apps/console-next/security-headers.conf /etc/nginx/snippets/security-headers.conf
+COPY --from=builder /workspace/apps/console-next/dist /usr/share/nginx/html/next
+USER 0
+RUN nginx -t \
+    && chgrp -R 0 /usr/share/nginx/html /etc/nginx/conf.d /etc/nginx/snippets \
+    && chmod -R g=u /usr/share/nginx/html /etc/nginx/conf.d /etc/nginx/snippets
+USER 101
+EXPOSE 8080

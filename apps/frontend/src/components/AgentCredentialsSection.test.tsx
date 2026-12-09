@@ -1,8 +1,8 @@
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type { AgentCredential } from '@agents-jukebox/shared';
 import { fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useNotifications } from '../contexts/NotificationContext';
-import { stubApi } from '../test/api';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { AgentCredentialsSection, PROFILE_OUT_OF_DATE_LABEL } from './AgentCredentialsSection';
 import { AlertToastGroup } from './AlertToastGroup';

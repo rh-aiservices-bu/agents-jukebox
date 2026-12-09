@@ -87,6 +87,14 @@ async function toApiError(res: Response): Promise<ApiError> {
   return errorFromJson(res.status, body);
 }
 
+/**
+ * The session cookie is host-scoped (`SameSite=Lax`), not path-scoped: the
+ * console and `/next` share the host, so every API call is same-origin and
+ * carries `credentials: 'same-origin'`. A future cross-origin backend mode
+ * (e.g. a `VITE_BACKEND_URL`) would silently stop sending the cookie — it
+ * needs its own credentialed fetch plus CORS/`SameSite` decisions, never a
+ * path-prefix change here.
+ */
 export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
   let res: Response;
   try {

@@ -4,6 +4,13 @@
  * config document. No value control anywhere: `AgentCredential` carries
  * no value; the add/replace value lives only in `CredentialModal` (invariant 3).
  */
+
+import {
+  deleteAgentCredential,
+  listAgentCredentials,
+  mapCredentialError,
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { AgentCredential } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -31,8 +38,6 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useRef, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { deleteAgentCredential, listAgentCredentials, mapCredentialError } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
 import { CredentialModal, type CredentialModalMode } from './CredentialModal';
 
 export interface AgentCredentialsSectionProps {

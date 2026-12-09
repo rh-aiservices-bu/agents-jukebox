@@ -1,11 +1,11 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
 import {
   ENV_NAME_DUPLICATE,
   ENV_NAME_INVALID,
   ENV_NAME_REQUIRED,
   ENV_NAME_RESERVED,
-} from '../lib/agentValidation';
+} from '@agents-jukebox/client-logic/agentValidation';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import { type AgentEnvRow, AgentEnvSection } from './AgentEnvSection';
 
 function renderSection(envRows: AgentEnvRow[], canManage = true) {

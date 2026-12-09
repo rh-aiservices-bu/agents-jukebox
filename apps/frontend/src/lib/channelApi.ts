@@ -7,6 +7,8 @@
  * the routes are not registered — to `{kind: 'unavailable'}`; the section
  * renders nothing then.
  */
+
+import { ApiError, apiFetch, apiJson, jsonRequest } from '@agents-jukebox/client-logic/api';
 import {
   type TelegramChannelLink,
   type TelegramChannelState,
@@ -17,7 +19,6 @@ import {
   telegramLinkCodesPath,
   telegramUnlinkPath,
 } from '@agents-jukebox/shared';
-import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
 export type TelegramChannelView =
   | { kind: 'unavailable' } // 404: the channel is off

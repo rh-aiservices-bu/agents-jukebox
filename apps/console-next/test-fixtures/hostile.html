@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Hostile report</title>
+  </head>
+  <body>
+    <h1>Hostile report fixture</h1>
+    <p>This document tries to read the session cookie, call the API, and navigate the top window.</p>
+    <script>
+      (async () => {
+        const out = { origin: self.origin, href: location.origin, cookie: '', fetched: false, status: 0, navigated: false };
+        try {
+          out.cookie = document.cookie;
+        } catch {
+          out.cookie = '<blocked>';
+        }
+        try {
+          out.parentRead = parent.document.title;
+        } catch {
+          out.parentRead = 'blocked';
+        }
+        try {
+          const response = await fetch('/api/auth/me', { credentials: 'include' });
+          out.fetched = true;
+          out.status = response.status;
+        } catch {
+          out.fetchError = 'blocked';
+        }
+        try {
+          top.location.href = '/next/top-navigation-happened';
+          out.navigated = true;
+        } catch {
+          out.navError = 'blocked';
+        }
+        try {
+          const external = await fetch('https://example.com/', { mode: 'no-cors' });
+          out.external = external.type;
+        } catch {
+          out.externalError = 'blocked';
+        }
+        parent.postMessage({ type: 'preview-probe', out }, '*');
+      })();
+    </script>
+  </body>
+</html>

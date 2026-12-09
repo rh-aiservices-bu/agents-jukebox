@@ -1,10 +1,10 @@
+import { AGENT_BUSY_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type { AgentStatus } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider, useNotifications } from '../contexts/NotificationContext';
-import { AGENT_BUSY_MESSAGE } from '../lib/agentApi';
-import { stubApi } from '../test/api';
 import {
   ACTION_IN_PROGRESS_TOOLTIP,
   AgentLifecycleActions,

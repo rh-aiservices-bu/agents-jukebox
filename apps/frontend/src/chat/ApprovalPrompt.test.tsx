@@ -1,12 +1,15 @@
 import { strict as assert } from 'node:assert';
+import {
+  PERMISSION_DECIDED_MESSAGE,
+  PERMISSION_GONE_MESSAGE,
+} from '@agents-jukebox/client-logic/sessionApi';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
+import type { ChatPermissionItem } from '@agents-jukebox/client-logic/viewModel';
 import type { NetworkRequest } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PERMISSION_DECIDED_MESSAGE, PERMISSION_GONE_MESSAGE } from '../lib/sessionApi';
-import { stubApi } from '../test/api';
 import { makeNetworkRequest } from '../test/fixtures';
 import { ApprovalPrompt } from './ApprovalPrompt';
-import type { ChatPermissionItem } from './viewModel';
 
 const AGENT_ID = 'agent-1';
 const SESSION_ID = 'session-1';

@@ -7,6 +7,8 @@
  * mid-session `auth:unauthorized` event (any `lib/api.ts` 401, #82, #106
  * item 1) ends the session the same way the expiry timer below does.
  */
+
+import { AUTH_UNAUTHORIZED_EVENT } from '@agents-jukebox/client-logic/api';
 import {
   AUTH_ERROR_CODES,
   AUTH_ERROR_QUERY_PARAM,
@@ -27,7 +29,6 @@ import {
   useState,
 } from 'react';
 import { useLocation, useNavigate } from 'react-router';
-import { AUTH_UNAUTHORIZED_EVENT } from '../lib/api';
 import { isHttpUrl } from '../lib/externalUrl';
 import { useConnection } from './ConnectionContext';
 import { useNotifications } from './NotificationContext';

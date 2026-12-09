@@ -18,6 +18,8 @@
  * Reset restores the row, and the first save over the deployment default is
  * confirmed because it freezes the Helm value out for good.
  */
+
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type {
   GlobalNetworkMode,
   GlobalNetworkPolicy,
@@ -62,7 +64,6 @@ import {
   saveGlobalNetworkPolicy,
 } from '../lib/adminApi';
 import { validateCeilingHost } from '../lib/adminValidation';
-import { ApiError } from '../lib/api';
 
 const APPLY_HINT =
   'A save pushes the new ceiling to every running agent within a few seconds. Agents that are not running pick it up at their next create, recreate or configuration save; the pending-review list follows within about 15 seconds.';

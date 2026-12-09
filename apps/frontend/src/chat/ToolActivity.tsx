@@ -7,9 +7,10 @@
  *
  * The summary is untrusted text: plain text only, never Markdown, never HTML.
  */
+
+import type { ChatToolItem } from '@agents-jukebox/client-logic/viewModel';
 import { ExpandableSection, Label } from '@patternfly/react-core';
 import { type ReactElement, useState } from 'react';
-import type { ChatToolItem } from './viewModel';
 
 const STATE_TEXT: Record<ChatToolItem['state'], string> = {
   started: 'Starting',

@@ -6,9 +6,8 @@ import type {
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ADMIN_METADATA_ONLY_MESSAGE } from '../lib/sessionApi';
-import { stubApi } from '../test/api';
-import { fakeStreams, messageEvent } from '../test/stream';
+import { ADMIN_METADATA_ONLY_MESSAGE } from './sessionApi';
+import { fakeStreams, messageEvent, stubApi } from './testing';
 import {
   SESSION_REVOKED_MESSAGE,
   type SessionStreamFactory,

@@ -27,7 +27,7 @@ import {
   mapSessionError,
   SESSION_BACKLOG_PAGE_SIZE,
   sessionStreamUrl,
-} from '../lib/sessionApi';
+} from './sessionApi';
 
 export type SessionStreamState = 'connecting' | 'live' | 'reconnecting' | 'closed' | 'error';
 

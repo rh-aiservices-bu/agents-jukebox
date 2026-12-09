@@ -13,7 +13,7 @@ import type {
   SessionStatusEvent,
   SessionToolEvent,
 } from '@agents-jukebox/shared';
-import type { SessionStreamFactory, SessionStreamSource } from '../chat/useSessionStream';
+import type { SessionStreamFactory, SessionStreamSource } from '../useSessionStream';
 
 const SESSION_ID = 'session-1';
 const AT = '2026-12-05T00:00:00.000Z';

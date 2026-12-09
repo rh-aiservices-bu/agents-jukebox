@@ -14,7 +14,7 @@
         "accessMode": {
           "type": "string",
           "enum": ["ReadWriteOnce", "ReadWriteMany"],
-          "description": "AGENT_VOLUME_ACCESS_MODE (#401): the claim's access mode. ReadWriteOnce (the default) is ordinary single-attach storage — one pod mounts an agent's home; ReadWriteMany only on a shared class. The backend loader rejects any other value at boot."
+          "description": "AGENT_VOLUME_ACCESS_MODE (#401): the claim's access mode. ReadWriteOnce (the default) is ordinary single-attach storage \u2014 one pod mounts an agent's home; ReadWriteMany only on a shared class. The backend loader rejects any other value at boot."
         },
         "bindingMode": {
           "type": "string",
@@ -257,7 +257,7 @@
             "type": "string",
             "pattern": "^\\S+@sha256:[a-fA-F0-9]{64}$"
           },
-          "description": "Full digest-pinned image refs (`<registry>/<repo>:<tag>@sha256:<64 hex>`) to cache on every node — normally the harness catalog pins from apps/backend/src/config.ts (DEFAULT_HARNESS_CATALOG), which docs/architecture/deployment.md § Pre-pulling the catalog pins names. An unpinned ref is rejected: the digest is the supply-chain guarantee (invariant 5)."
+          "description": "Full digest-pinned image refs (`<registry>/<repo>:<tag>@sha256:<64 hex>`) to cache on every node \u2014 normally the harness catalog pins from apps/backend/src/config.ts (DEFAULT_HARNESS_CATALOG), which docs/architecture/deployment.md \u00a7 Pre-pulling the catalog pins names. An unpinned ref is rejected: the digest is the supply-chain guarantee (invariant 5)."
         }
       }
     },
@@ -525,6 +525,49 @@
         "recordStoreUrl": {
           "type": "string",
           "description": "RECORD_STORE_URL (#380): the public Record Store address the Agents page links \"New agent\" to. Non-secret; empty = no link. Absolute https (http only on loopback), no credentials/query/fragment; the backend validates it at startup (the schema accepts any string so an invalid value is a backend error, not a chart-type error)."
+        }
+      }
+    },
+    "consoleNext": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "console-next (#522): a separate static image served on the console Route's host at path /next. Off by default; the three gated templates render nothing when disabled.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable the demo: adds exactly one Deployment, one Service and one same-host /next Route. The console Route stays unchanged."
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "description": "The console-next image repository."
+            },
+            "tag": {
+              "type": "string",
+              "not": { "enum": ["latest"] },
+              "description": "Required when enabled; set by the image workflow, which refuses `latest`. The image is always read by digest, so a mutable tag name is never acceptable."
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^(|sha256:[0-9a-f]{64})$",
+              "description": "Required when enabled: the image is always digest-pinned (repo:tag@sha256:...). Empty passes only while the demo is off."
+            }
+          }
+        },
+        "host": {
+          "type": "string",
+          "description": "Required when enabled: the console Route's host, verbatim (oc get route agents-jukebox -o jsonpath='{.spec.host}'). Must be a bare DNS name: no scheme, path or port."
+        },
+        "extraThemes": {
+          "type": "string",
+          "description": "Optional existing ConfigMap in the release namespace, mounted read-only at /usr/share/nginx/html/next/themes/extra (nginx serves it as /next/themes/extra/). Keys become theme files; index.json is merged into the picker without a rebuild."
+        },
+        "resources": {
+          "type": "object",
+          "description": "Container resources; the chart default is {}."
         }
       }
     }
