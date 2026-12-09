@@ -494,6 +494,7 @@ matters for anything that *does* have Unix write permission under it
 | `usage/` | #388 — usage metering: the route-facing store seam, the date/body validation and the two read routes plus the internal ingest route; SQL in `db/stores/usage-store.ts`. Counts only (invariant 9). |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
 | `maas-proxy/` | The translating proxy's own entrypoint (#230, #125): `maas-proxy.ts` boots a second Fastify instance (no DB, gateway, auth plugin or SPA) that serves `GET /health`, `POST /maas/v1/messages` and `POST /maas/v1/responses` only. `transform.ts` hoists inline `role:"system"` entries into the top-level `system` field (original bytes when nothing is hoisted); `responses-request.ts` translates a Responses request into one chat request; `responses-stream.ts` translates chat SSE into Responses SSE with exactly one terminal event; `server.ts` owns both routes' gates, the shared in-flight counter and the responses path's 60 s stream-idle bound, and #388's counts-only usage sniffing (messages JSON/SSE, the translator's captured usage) with a bounded in-memory day/model aggregate flushed every 15 s to the console's internal route. Bearer pass-through, no credential persisted; see § Inference wiring and deployment.md § MaaS translating proxy |
+| `token-service/` | #389 — the GitHub App token service (ADR-019): a second entrypoint of the console image (`token-service.ts`) that mints installation tokens from an App key mounted in one Kubernetes Secret and delivers them into one provider instance (`createProvider`/`updateProvider` + `credentialExpirationTimes`), renewing before expiry; no DB, no console API; the sandbox only ever holds the provider placeholder. |
 
 Implemented today (M7 + M6 onward; the current phase lives in
 `docs/project/status.md`): `gateway/`, `db/`
@@ -716,6 +717,43 @@ files and directories only (links, devices and PAX/GNU extension headers are
 refused), a size cap in both directions and a temp-directory + rename import
 through the verified target descriptor. There are no storage snapshots, no
 `VolumeSnapshotClass` and no ReadWriteMany volume in this path.
+
+## Short-lived GitHub tokens (#389)
+
+An agent that works around the clock cannot use a static token whose owner
+must rotate it: a GitHub App installation token expires within an hour by
+GitHub's own rule. The token service (`token-service/`, ADR-019) is the
+**only** holder of the Apps' private keys: a second Deployment of the console
+image, one replica, no database, no Kubernetes API access, no Service, no
+Route, whose one existing Secret is mounted at `tokenService.keyDir` and read
+into memory at boot. The keys and every minted token are registered with the
+credential log scrubber; neither ever reaches a chart value, an env value, the
+database, a sandbox spec or a log line.
+
+The loop is per **connection** (one GitHub App installation): mint an RS256
+App JWT, exchange it at `POST /app/installations/{id}/access_tokens`, deliver
+the ≤1 h token into one OpenShell provider instance under the configured
+credential-key names with `credentialExpirationTimes` = GitHub's `expires_at`
+(`createProvider` the first time, `updateProvider` in place afterwards), then
+re-mint when at most `tokenService.renewBeforeMs` remain. Each connection is
+isolated: one failure is logged with its fixed code and retried on the next
+poll without touching the others.
+
+Ownership is split by design (ADR-012): the token service owns the credential
+value, the console owns the **binding** — an admin registers the instance
+(`POST /api/admin/shared-providers`) and an owner attaches it
+(`PUT /api/agents/:id/shared-providers`), unchanged. The sandbox only ever
+holds the provider placeholder (`openshell:resolve:env:<NAME>`).
+`tokenService.profile` selects the OpenShell profile id (default
+`github-https`) and each connection's `credentialKeys` (default
+`["GIT_TOKEN"]`) can deliver the same token under up to four env-var names, so
+`git` and the API can use different names without a second credential.
+
+Revocation is expiry: removing a connection from the boot-fixed chart config
+and rolling the Deployment stops renewals, and the last token dies at GitHub's
+`expires_at` (≤60 min). Deleting the provider instance is the immediate cut;
+the supervisor snapshot's live-cut behaviour is unverified. Live verification
+is owner-gated and OWED (deployment.md § GitHub App token service).
 
 ## Audit logging
 

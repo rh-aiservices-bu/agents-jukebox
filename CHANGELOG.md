@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(credentials): short-lived GitHub App installation tokens (#389, M29 28.4)
+  — a singleton token service in the platform namespace mints ≤1 h
+  installation tokens from an App key mounted in one Kubernetes Secret,
+  delivers them into one OpenShell provider (`createProvider`/`updateProvider`
+  with per-credential expiry) and renews before expiry; no key or token in a
+  sandbox, a log or the database; the sandbox holds only the provider
+  placeholder; removing the connection ends access at the token's own expiry
+  (≤1 h). Owner-gated live rows OWED.
 - feat(usage): admin usage metering (#388, M28 28.3; migration 045) — one
   `agent_usage_daily` rollup is fed by two counts-only feeds: a stored
   `usage` session event upserts it inside the event's own transaction

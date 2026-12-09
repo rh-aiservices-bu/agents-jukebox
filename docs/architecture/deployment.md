@@ -486,6 +486,112 @@ Requirements and consequences:
   plus a console image carrying the translator, a proxy-enabled deployment
   and a cxbox agent with a relayed credential.
 
+## GitHub App token service (#389, M29 28.4)
+
+Agents that work for hours need GitHub access that expires within the hour: a
+GitHub App **installation token** lives ≤60 min and is minted from the App's
+private key. The token service is a second Deployment of the **same console
+image** (`node apps/backend/dist/token-service.js`) that owns the minting
+loop, so the console never sees the key and no sandbox ever holds the token
+(ADR-019, ADR-012).
+
+It is opt-in and off by default (`tokenService.enabled=false` renders
+nothing new). When enabled it runs **one replica** (`strategy: Recreate`) in
+the release namespace with no database, no Kubernetes API access, no
+ServiceAccount token, no Service and no Route; its only surface is the
+kubelet's `GET /health`. It reads each App key **once at boot** from one
+existing Kubernetes Secret mounted at `tokenService.keyDir` (the env carries
+the directory PATH only — invariant 6), registers the keys and every minted
+token with the log scrubber, mints an RS256 App JWT, exchanges it at
+`POST {apiBaseUrl}/app/installations/{id}/access_tokens`, and delivers the
+token into one OpenShell **provider instance** per connection
+(`createProvider` the first time, `updateProvider` in place afterwards) with
+`credentialExpirationTimes` = GitHub's `expires_at`. It re-mints when at most
+`tokenService.renewBeforeMs` remain, polling every `tokenService.pollMs`.
+
+Values (`tokenService.*`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Opt-in switch: false renders nothing new. |
+| `port` | `8090` | `PORT`: the container port the `/health` probes use. |
+| `profile` | `github-https` | `TOKEN_SERVICE_PROVIDER_PROFILE`: the OpenShell profile id of every instance the service creates. Must be imported platform-scoped (below). |
+| `apiBaseUrl` | `https://api.github.com` | `GITHUB_API_BASE_URL`: https only, no query/fragment. A GHES path (`https://ghe.example/api/v3`) is preserved; the service refuses to boot otherwise. |
+| `pollMs` | `60000` | `TOKEN_SERVICE_POLL_MS` (1000–600000): the renewal poll. |
+| `renewBeforeMs` | `1200000` | `TOKEN_SERVICE_RENEW_BEFORE_MS` (60000–3540000, strictly below one hour): re-mint when this much remains. |
+| `mintTimeoutMs` | `10000` | `TOKEN_SERVICE_MINT_TIMEOUT_MS` (1000–60000): the GitHub mint request timeout. |
+| `githubAppSecretName` | `""` | REQUIRED when enabled: the existing Secret holding the Apps' private keys, one key per connection `keyFile`. Mounted by name only, read-only, `defaultMode: 0400`; the value never enters the chart or env. |
+| `keyDir` | `/etc/agents-jukebox-github-apps` | `GITHUB_APP_KEY_DIR`: the mount path of that Secret (the env carries this path only). |
+| `connections` | `[]` | `GITHUB_APP_CONNECTIONS`: one entry per GitHub App installation (1–16 when enabled). `name` (`^[a-z][a-z0-9-]{0,30}$`, unique), `appId` and `installationId` (non-secret decimal **strings**), `provider` (unique OpenShell instance name), optional `keyFile` (default `<name>.pem`) and optional `credentialKeys` (1–4 unique env-var names, default `["GIT_TOKEN"]`). |
+| `resources` | `{}` | The container's resources; the service mints on a timer and writes one provider per connection. |
+
+The Deployment's other env is shared with the console — `OPENSHELL_GATEWAY`,
+`OPENSHELL_WORKSPACE`, the `OPENSHELL_CLIENT_CERT`/`KEY`/`CA_CERT` **paths**,
+the `OIDC_*` non-secret values plus `OIDC_CLIENT_SECRET_PATH` (only when
+`console.openshell.oidc.secretName` is set), and `GATEWAY_RPC_TIMEOUT_MS` /
+`GATEWAY_RPC_CREATE_TIMEOUT_MS` from `agentGateway` — and its volumes are the
+chart's `openshell-client` Secret, the console's `openshell-oidc` Secret when
+configured, and the `github-apps` Secret projected to exactly the configured
+`keyFile`s.
+
+Create the key Secret from **files only** (never `--from-literal`, never a
+value on a command line):
+
+```bash
+oc -n "$NS" create secret generic agents-jukebox-github-apps \
+  --from-file=pilot.pem=/secure/pilot.pem \
+  --from-file=implementers.pem=/secure/implementers.pem
+```
+
+Prerequisites (operator):
+
+- the chosen profile (`github-https` by default) is imported
+  **platform-scoped** (`./install.sh profiles`, § 11 of
+  [`infra/dev-install/providers.md`](../../infra/dev-install/providers.md));
+- the gateway admits the App's credentialed host — for github.com that is
+  the [#212 amendment](#credentialed-hosts-and-l4-only-rules-212): without
+  it every start that attaches the provider answers
+  `502 credential_rule_l4_only`, and the live rows are BLOCKED on the
+  prerequisite, not a code defect.
+
+Binding an agent is the **existing** shared-provider flow (the token service
+owns credentials, the console owns bindings):
+
+1. wait for the first
+   `token-service: installation token delivered` line (connection, provider,
+   expiry, target count);
+2. as admin, register the instance:
+   `POST /api/admin/shared-providers` with the `provider` name;
+3. as the agent owner, attach it:
+   `PUT /api/agents/:id/shared-providers`;
+4. start (or recreate) the agent — the attach lands on the next create.
+
+The sandbox only ever holds the **placeholder**: the profile substitutes the
+token at the endpoint, and the sandbox env carries
+`openshell:resolve:env:<NAME>` (never the value). A git client must present
+the placeholder in the authorized header — e.g. a credential helper that
+echoes it, with `username=x-access-token`:
+
+```bash
+git config --global credential.helper \
+  '!f() { echo username=x-access-token; echo "password=$GIT_TOKEN"; }; f'
+```
+
+Removal and revocation: drop the connection from `tokenService.connections`
+and roll the Deployment (the config is boot-fixed). Renewals stop; the last
+token dies at GitHub's own `expires_at`, within one renewal period (≤60 min),
+enforced by GitHub rather than the gateway. Removing a connection does **not**
+delete the provider instance (documented cleanup:
+`openshell provider delete <name>`, or the admin's provider delete). The
+immediate cut is deleting the provider, but the supervisor snapshot's live-cut
+behaviour is unverified — do not overclaim it; record what the sandbox sees.
+
+Live status: **not live-verified** — code + unit evidence only. Every live
+row (first delivery, an agent working >2 h across ≥3 renewals,
+removal-within-one-period, the no-value-surfaces check and a mid-window pod
+restart) is owner-gated and OWED; each starts with the § Sandbox egress
+preflight below, and a failed preflight invalidates the row.
+
 ## Exposed app services (#113)
 
 A harness whose catalog row carries both `exposedPort` and `serviceName` —
