@@ -244,7 +244,7 @@ describeWithDatabase('telegram channel store (#390)', () => {
       await mint(pool, agentId, fourth);
       expect((await claim(pool, fourth, '66666')).outcome).toBe('claim_limit');
 
-      // The same account's second pending claim hits the partial unique.
+      // The same account's second pending claim is refused before the cap.
       const fifth = hash('5'.repeat(64));
       await mint(pool, agentId, fifth);
       expect((await claim(pool, fifth, '33333')).outcome).toBe('already_linked');
@@ -376,7 +376,13 @@ describeWithDatabase('telegram channel store (#390)', () => {
       let notifications = await pool.query('SELECT kind FROM channel_notifications ORDER BY kind');
       expect(notifications.rows).toEqual([{ kind: 'turn_finished' }]);
 
-      // A session delete removes its notifications.
+      // A session delete removes its notifications. The permission request
+      // row must exist first (the FK; the real writer inserts after it).
+      await pool.query(
+        `INSERT INTO session_permission_requests (session_id, request_id, agent_id, options, expires_at)
+         VALUES ($1, 'req-1', $2, ARRAY['allow_once'], now() + interval '300 seconds')`,
+        [sessionId, agentId],
+      );
       await insertChannelNotification(pool, {
         sessionId,
         kind: 'permission_requested',

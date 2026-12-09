@@ -165,8 +165,10 @@ function isUniqueViolation(err: unknown): boolean {
 
 /** Purge expired/terminal claims (plain statement), then one transaction:
  *  learn the agent from the code, take the agent lock, consume the code with
- *  one DELETE … RETURNING, refuse an already-linked account, enforce the
- *  per-agent pending cap and insert the pending claim.
+ *  one DELETE … RETURNING, refuse an account that already follows the agent
+ *  or holds a pending claim, enforce the per-agent pending cap and insert the
+ *  pending claim. The account's own state is decided before the cap, so it
+ *  never reads `claim_limit`.
  *  `not_found` is uniform for unknown / expired / already-consumed codes. */
 export async function claimTelegramLinkCode(
   db: TransactionalDb,
@@ -211,13 +213,23 @@ export async function claimTelegramLinkCode(
         await client.query('ROLLBACK');
         return { outcome: 'not_found' };
       }
-      const linked = await client.query(
-        'SELECT 1 FROM channel_links WHERE agent_id = $1 AND telegram_user_id = $2',
+      // This account's own state is decided before the agent-wide cap: an
+      // account that already follows the agent or already holds an unexpired
+      // pending claim always reads `already_linked`, whatever other accounts'
+      // claims do to the cap.
+      const existing = await client.query<{ already: boolean }>(
+        `SELECT (EXISTS (
+                   SELECT 1 FROM channel_links
+                    WHERE agent_id = $1 AND telegram_user_id = $2
+                 ) OR EXISTS (
+                   SELECT 1 FROM channel_link_claims
+                    WHERE agent_id = $1 AND telegram_user_id = $2
+                      AND state = 'pending' AND expires_at > now()
+                 )) AS already`,
         [agentId, input.telegramUserId],
       );
-      if (linked.rows[0] !== undefined) {
-        // This account already follows the agent. The rollback restores the
-        // code: a DIFFERENT account may still claim it.
+      if (existing.rows[0]?.already === true) {
+        // The rollback restores the code: a DIFFERENT account may still claim it.
         await client.query('ROLLBACK');
         return { outcome: 'already_linked' };
       }
@@ -248,8 +260,8 @@ export async function claimTelegramLinkCode(
         );
       } catch (err) {
         if (isUniqueViolation(err)) {
-          // The partial unique index: this account already has a pending
-          // claim for this agent.
+          // The partial unique index: the account's pending claim appeared
+          // after the account check above (a lost race), so answer the same.
           await client.query('ROLLBACK');
           return { outcome: 'already_linked' };
         }
