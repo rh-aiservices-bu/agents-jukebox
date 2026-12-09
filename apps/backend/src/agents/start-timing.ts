@@ -5,11 +5,11 @@
  * ms only (invariant 9: no message text, no gateway text, no error string).
  *
  * The stamps live in `agent_runtime` (migration 047) so the phases survive a
- * pod hop: the intent writer, the reconciler's accepted step and the pod
- * that terminates the channel hello may be different replicas. `running_since`
- * (migration 031) is the observed -> running stamp.
+ * pod hop: the intent writer and the reconciler's accepted step may be
+ * different replicas. `running_since` (migration 031) is the observed ->
+ * running stamp; the channel line takes its hello stamp from the registry
+ * (single-replica today, ADR-016 D7).
  */
-import type { Pool } from 'pg';
 
 /** Closed vocabulary (migration 047's CHECK). */
 export type StartTimingTrigger = 'manual' | 'wake' | 'reconcile';
@@ -103,48 +103,4 @@ export function acceptedForIntent(
     return undefined;
   }
   return acceptedAt.getTime() >= intentAt.getTime() ? acceptedAt : undefined;
-}
-
-interface TimingRow {
-  harness: string;
-  start_intent_at: Date | null;
-  start_intent_trigger: string | null;
-  start_accepted_at: Date | null;
-  running_since: Date | null;
-}
-
-/** The channel-open line's source: one row read on the pod that terminated
- *  the hello. Returns undefined when no start intent is stamped (a
- *  reconciler-only channel or a console restart) — the caller logs nothing.
- *  A reconnect after a start emits another line with the same `intentAt`;
- *  the aggregator keeps the FIRST channel line per start. */
-export async function readStartTiming(
-  pool: Pick<Pool, 'query'>,
-  agentId: string,
-): Promise<Record<string, unknown> | undefined> {
-  const result = await pool.query<TimingRow>(
-    `SELECT a.harness,
-            ar.start_intent_at,
-            ar.start_intent_trigger,
-            ar.start_accepted_at,
-            ar.running_since
-       FROM agent_runtime ar
-       JOIN agents a ON a.id = ar.agent_id
-      WHERE ar.agent_id = $1`,
-    [agentId],
-  );
-  const row = result.rows[0];
-  if (row === undefined || row.start_intent_at === null) {
-    return undefined;
-  }
-  return startTimingFields({
-    agentId,
-    harness: row.harness,
-    trigger: wireStartTrigger(row.start_intent_trigger),
-    outcome: 'channel',
-    intentAt: row.start_intent_at,
-    acceptedAt: row.start_accepted_at,
-    runningAt: row.running_since,
-    channelAt: new Date(),
-  });
 }

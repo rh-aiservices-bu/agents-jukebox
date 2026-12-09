@@ -129,8 +129,6 @@ async function createFixture(opts?: {
   setupReady?: boolean;
   /** #379 — the file broker the channel dispatches file frames to. */
   files?: FileTransfers;
-  /** #585 — the channel hello's start-timing hook (absent = no timing). */
-  startTiming?: (agentId: string) => void;
   /** #381 — the memory remote the hello resync hands the host (absent = no row). */
   memoryRemoteConfig?: (
     agentId: string,
@@ -387,7 +385,6 @@ async function createFixture(opts?: {
           },
         }),
     ...(opts?.startError === undefined ? {} : { setOfferingStartError: opts.startError }),
-    ...(opts?.startTiming === undefined ? {} : { startTiming: opts.startTiming }),
     registry,
     sessionResumeSupported: async () => opts?.resumeSupported ?? false,
     drainGuard: async (_agentId, run) => {
@@ -546,17 +543,6 @@ afterEach(async () => {
 });
 
 describe('session channel endpoint', () => {
-  it('#585: a hello invokes startTiming once for that agent', async () => {
-    const called = deferred<string>();
-    fixture = await createFixture({ startTiming: (agentId) => called.resolve(agentId) });
-    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
-    socket.send(hello(fixture.agentA.agent.id));
-    // The hook runs synchronously after the "session channel open" log; the
-    // hello's own resume flush needs no session here.
-    await expect(called.promise).resolves.toBe(fixture.agentA.agent.id);
-    socket.close();
-  });
-
   it('accepts a valid credential, acks resume state, stores an event and acks it', async () => {
     fixture = await createFixture();
     const session = sessionRow(fixture.agentA.agent.id, 's0000000-0000-4000-8000-000000000001', 3);

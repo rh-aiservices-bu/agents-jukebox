@@ -91,6 +91,7 @@ import {
   acceptedForIntent,
   reconcileStartIntent,
   startTimingFields,
+  wireStartTrigger,
 } from '../agents/start-timing.js';
 import type { AgentStore } from '../agents/store.js';
 import type { TransactionalDb } from '../db/connection.js';
@@ -313,18 +314,29 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
   const snapshot = lease.snapshot ?? readPreExecState;
 
   /** #585 — one content-free start-timing line plus the intent clear, at a
-   *  terminal start state. A chat sandbox's completion line is the channel
-   *  hello's (`readStartTiming`), so this covers `running` (non-chat),
-   *  `failed` (the step attempt bound) and `unavailable` (the channel bound).
-   *  The closed fields are ids/enums/numbers only (invariant 9). */
+   *  terminal start state: the observed `running` transition (non-chat), the
+   *  connected supervision tick (chat, carrying the registry's hello stamp),
+   *  `failed` (the step attempt bound) or `unavailable` (the channel bound).
+   *  `intentIsLive` is the channel case: by then the current run's
+   *  `running_since` sits after the intent, so the stale-stamp heuristic the
+   *  running line uses would misclassify a live start; a non-NULL intent at
+   *  that point IS the start being completed (the first completion clears
+   *  it). The closed fields are ids/enums/numbers only (invariant 9). */
   function logStartTiming(
     row: ClaimedRuntime,
     harness: string,
     claimStartedAt: Date,
-    outcome: 'running' | 'failed' | 'unavailable',
+    outcome: 'channel' | 'running' | 'failed' | 'unavailable',
     runningAt?: Date,
+    channelAt?: Date,
+    intentIsLive = false,
   ): void {
-    const { trigger, intentAt } = reconcileStartIntent(row, claimStartedAt);
+    const { trigger, intentAt } = intentIsLive
+      ? {
+          trigger: wireStartTrigger(row.startIntentTrigger),
+          intentAt: row.startIntentAt ?? claimStartedAt,
+        }
+      : reconcileStartIntent(row, claimStartedAt);
     deps.log.info(
       'agent start timing',
       startTimingFields({
@@ -335,6 +347,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         intentAt,
         acceptedAt: acceptedForIntent(intentAt, row.startAcceptedAt),
         runningAt: runningAt ?? null,
+        channelAt: channelAt ?? null,
       }),
     );
     void deps.runtimeStore.clearStartIntent(row.agentId).catch((err: unknown) => {
@@ -738,7 +751,10 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     /** #585 — the claim's start time for a reconciler-only start's clock. */
     claimStartedAt: Date,
   ): Promise<void> {
-    const connected = deps.channels.connectedSince(agent.id) !== undefined;
+    // #585 — the hello stamp, not the tick: the channel line's phase is exact
+    // even though it is emitted at the tick that records `connected`.
+    const connectedAt = deps.channels.connectedSince(agent.id);
+    const connected = connectedAt !== undefined;
     // A NULL applied generation is the baseline (#372): record the current
     // one so the row stops looking like a pending recreate — same as the
     // plain converged path. NULL on every other row means "no marker from
@@ -751,7 +767,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       channelState: row.channelState,
     });
     if (hostAction === 'converged') {
-      await lease.finish(deps.db, agent.id, holder, intent, {
+      const finished = await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,
         attempts: 'reset',
@@ -759,6 +775,28 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         channelState: 'connected',
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
       });
+      // #585 — a chat start completes at the channel open; the line is
+      // emitted here, by the pod that observes the connection (the same
+      // projection the UI calls chat-ready), with the hello's exact stamp.
+      // Only a live start intent emits: once the line clears it, a later
+      // reconnect is not a new start.
+      if (
+        finished &&
+        row.chatComposed &&
+        connectedAt !== undefined &&
+        row.channelState !== 'connected' &&
+        row.startIntentAt !== null
+      ) {
+        logStartTiming(
+          row,
+          agent.harness,
+          claimStartedAt,
+          'channel',
+          row.runningSince ?? undefined,
+          new Date(connectedAt),
+          true,
+        );
+      }
       return;
     }
     if (hostAction === 'unsupervised') {

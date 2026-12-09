@@ -228,10 +228,6 @@ export interface SessionChannelDeps {
   skillInstallTimeoutMs?: number;
   /** #368 — the recorded start failure #367's setup status surfaces. */
   setOfferingStartError?: (agentId: string, error: string | null) => Promise<unknown>;
-  /** #585 — start-timing telemetry: called once per hello, fire-and-forget,
-   *  after the channel registers. The implementation reads the durable stamps
-   *  and logs one content-free line; absent = no timing (DB-free tests). */
-  startTiming?: (agentId: string) => void;
   /** #379 — the file transfer broker: the hello's `features` marks the agent
    *  file-capable and inbound file frames are dispatched to it. */
   files?: FileTransfers;
@@ -974,9 +970,6 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           .catch(() => undefined);
       }
       deps.log.info({ agentId }, 'session channel open');
-      // #585 — one content-free start-timing line at the real channel-open
-      // point; never awaited so the hello's resume/drain path is unchanged.
-      deps.startTiming?.(agentId);
       try {
         const sessions = await deps.sessionStore.listForAgent(agentId, RESUME_SESSION_LIMIT);
         flushResume(sessions);
