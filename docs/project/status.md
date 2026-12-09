@@ -71,6 +71,31 @@ console deploy is owner-run (command in `logs/release-deploy-0.10.0.md`).
   round-trips on ocbox and hmbox; a live idle sweep stopped a past-due
   agent. #509 merged but its live row is OWED.
 
+## Post-0.10.0 on `dev` — console start latency (perf-console, 2026-12-09)
+
+- **#585** emitted one content-free start-timing line per start/wake, with
+  `scripts/start-latency.mjs` and
+  [`start-latency.md`](../development/start-latency.md); **#586** added the
+  250 ms transition follow, **#587** wake-on-intent in both consoles,
+  **#588** enabled the chart pre-pull with the six live pins; **#589** is the
+  status-push design (beyond the one-day gate). PRs #591–#595.
+- **Live row, revision 48** (N=5 warm wakes): hmbox request→channel p50
+  **11.16 s** (start→running 9.40 s, running→channel 0.97 s); ocbox 12.24 s.
+  The cost is the sandbox bring-up (the parallel startup lane measured a
+  1.3–7.7 s volume publish per wake), ~2× the M37 gate, not console-side.
+  Prepull DaemonSet 1/1 Ready; the cold-image comparison stays OWED (one
+  warm node).
+- **Browser rows**: no start on open in the classic console or `/next/`,
+  gesture wake 48–461 ms to “Starting”, the typed draft survives, an admin
+  on another owner's Off agent gets no content tabs and no start; zero
+  console errors.
+- **PR #595** (`dev` `bda206e24`) moved the chat channel line to the
+  connected tick with the hello stamp, so ocbox's phase split is exact; its
+  live re-row is OWED until the console image
+  `dev-bda206e@sha256:22c0d4b7…` is deployed (owner-run:
+  `logs/perf-console/deploy-595.sh`). **#596**: reconciler-only chat starts
+  (console crash, no intent) still emit no channel line.
+
 ## Open after the phase
 
 - **M29** — owner-run completion rows (#400, #402, #405); the milestone
