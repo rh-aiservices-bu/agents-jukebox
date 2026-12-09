@@ -230,7 +230,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     // bundled cli.js stalls under the MaaS proxy while the CLI answers. Wire
     // record: logs/m28/385-wire2.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-45@sha256:b8bdb9d9e26f78addb5629b7eb88150e88640f3549a6c80c0f38de9d20f7f051',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-49@sha256:ad3edea6c3c61d617eb895aab583fd46ca3f0f6f6ebb2d0ce6fc224eec04046a',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
