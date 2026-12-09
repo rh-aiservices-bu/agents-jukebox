@@ -217,9 +217,9 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Three rows declare chat: ocbox and hmbox natively, cxbox through the
-// pinned Codex ACP adapter its image carries (#384); ccbox, qcbox and ompbox
-// are terminal-only. ccbox's image carries the pinned Claude Code ACP adapter
+// Four rows declare chat: ocbox and hmbox natively, cxbox through the pinned
+// Codex ACP adapter its image carries (#384) and qcbox through Qwen Code's
+// own `--acp` server (#386); ccbox and ompbox are terminal-only. ccbox's image carries the pinned Claude Code ACP adapter
 // (#385), but its Agent SDK turn hangs under the MaaS proxy (system init, no
 // turn), so the chat row stays undeclared until that clears.
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
@@ -250,13 +250,16 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     memoryDir: null,
   },
   qcbox: {
+    // #386 — chat: Qwen Code 0.29.6 is its own ACP server (`--acp`); the
+    // image also carries session host 0.1.0-31. Wire record:
+    // logs/m28/386-wire/README.md.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.29.6-46@sha256:bbf091cdbf9739fa3c9b7388506b359800375bc3bd190b78d37d3d76bd5c7b21',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['qwen', '--acp'],
+    sessionResume: true,
     memoryDir: null,
   },
   cxbox: {
