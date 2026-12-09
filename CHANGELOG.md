@@ -27,6 +27,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   metadata-only administrator; the typed draft survives the wake and
   "Starting the agent…" is shown (#587). The from-offering provision already
   starts a startable agent at the backend (pinned by tests).
+- docs(deployment): the pre-pull section now names the six LIVE catalog pins
+  (read from the `harnesses` table, not the compiled seed) with the DB
+  re-read command, and the owner-run overlay/verify/rollback sequence
+  (capture + `--reset-values` + `--force-conflicts`) (#588). The chart
+  default stays `prepull.enabled: false`; the live enable and its measurement
+  are OWED on the owner-run deploy.
 
 ## [0.10.0] — 2026-12-09
 

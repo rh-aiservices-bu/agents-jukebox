@@ -85,20 +85,26 @@ ServiceAccount token, and requests 10m CPU / 16Mi memory per node. A ref
 without `@sha256:<64 hex>` fails the render: the digest is the supply-chain
 guarantee (invariant 5).
 
-The six shipped pins at the time of writing (2026-12-08), from
-`DEFAULT_HARNESS_CATALOG`:
+The pins to pre-pull are the release's **live catalog** — the `harnesses`
+table, which an administrator updates (audited, #194). The compiled shipped
+defaults in `DEFAULT_HARNESS_CATALOG` are only the startup seed and may differ.
+The live pins on `aj-dev` (read 2026-12-09):
 
-- `ccbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b`
-- `ocbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-37@sha256:9340b33740e9f0799269045880376266c270329b7dade6bfbb05fa12cd09dba9`
-- `qcbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912`
-- `cxbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061`
-- `ompbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
-- `hmbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-38@sha256:de70c3c2606eee2d23b4128b4c282d80a9b51f0b770874d16991c10227c471c4`
+- `ccbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-49@sha256:ad3edea6c3c61d617eb895aab583fd46ca3f0f6f6ebb2d0ce6fc224eec04046a`
+- `cxbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-44@sha256:a6ee6fd0a7929b25005168b5448f975eba23983b2b257c1bad0d9505aa5fb63e`
+- `hmbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-53@sha256:57f53a4f046c04fb9e3ac429ac9445f734b0ecb9f8777dd70e52034ecbc5fe0e`
+- `ocbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-50@sha256:12ae8e3e4d2388426eb5d139b2fcde0ad56a93358a0632e09e5f01c610b9ed5d`
+- `ompbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-48@sha256:193f112a80191e76e4b37b23de101f4783b501707614704601f51b2fc7c8dad6`
+- `qcbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.29.6-47@sha256:5c81b1434e24fc57b3b3b97279a1c6b5888a1ddf3019507ccc4c0a1ed9bb45aa`
 
-A catalog change (audited, #194) moves these, so re-read the list before
-rendering:
+A catalog change moves these, so re-read the live list before rendering (the
+DB read needs an enabled row per key; the `config.ts` grep shows the shipped
+defaults, which are NOT the live catalog):
 
 ```bash
+kubectl -n aj-dev exec agents-jukebox-postgresql-0 -- \
+  psql -U agents_jukebox -d agents_jukebox -tAc \
+  "select key, image from harnesses where enabled order by key"
 grep -oE "quay\.io/rh-aiservices-bu/agents-jukebox-images/[^']+" apps/backend/src/config.ts
 ```
 
@@ -106,21 +112,36 @@ Owner-run steps (Helm is owner-run; `infra/dev-install` never writes these
 values):
 
 1. Put the pins in a values overlay of your own, e.g.
-   `prepull-values.yaml`:
+   `prepull-values.yaml` (the digest-pinned refs from the live list above):
 
    ```yaml
    prepull:
      enabled: true
      images:
-       - quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b
-       # ...the other five pins...
+       - quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-49@sha256:ad3edea6c3c61d617eb895aab583fd46ca3f0f6f6ebb2d0ce6fc224eec04046a
+       # ...the other five live pins...
    ```
 
-2. Install or upgrade the release with that overlay
-   (`helm upgrade --install agents-jukebox infra/helm/agents-jukebox -f prepull-values.yaml ...`).
-3. Verify: `oc -n <namespace> rollout status ds/<release>-prepull`, then
-   `oc -n <namespace> get pods -l app.kubernetes.io/component=prepull` shows
+2. Install or upgrade the release with that overlay. Capture the live values
+   first and pass BOTH files with `--reset-values` (never `--reuse-values`:
+   it resurrects a previous deploy's stale values); `--force-conflicts` covers
+   a console-next image field that was set with `kubectl set image`:
+
+   ```bash
+   helm -n "$NS" get values agents-jukebox -o yaml > values-before-prepull.yaml
+   helm -n "$NS" upgrade agents-jukebox infra/helm/agents-jukebox \
+     --reset-values -f values-before-prepull.yaml -f prepull-values.yaml \
+     --force-conflicts
+   ```
+
+3. Verify: `kubectl -n "$NS" rollout status ds/agents-jukebox-prepull`, then
+   `kubectl -n "$NS" get pods -l app.kubernetes.io/component=prepull` shows
    one Running pod per node.
+
+Rollback is `helm -n "$NS" rollback agents-jukebox <previous-revision>`. A
+later `install.sh console` (a `--reset-values` upgrade) drops this manual
+overlay; re-apply it with `--reuse-values -f prepull-values.yaml` or repeat
+step 2.
 
 A changed pin means re-rendering with the new list: the DaemonSet rolls and the
 kubelet pulls the new ref on every node. Dropping a pin, or setting
