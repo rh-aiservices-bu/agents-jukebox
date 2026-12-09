@@ -638,15 +638,23 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           );
           // #374 — the closed stop_reason vocabulary: 'idle' only from the
           // guarded system stop; every user intent clears it. The warning
-          // deadline is always cleared (the sweep republishes it).
+          // deadline is always cleared (the sweep republishes it). #585 — a
+          // stop ends the start's clock for EVERY stop writer (route, idle
+          // sweep): a later reconciler-only start classifies as 'reconcile'
+          // instead of inheriting a stale intent.
           const runtimeState = await client.query<{
             stop_reason: string | null;
             idle_stop_at: Date | null;
           }>(
-            `UPDATE agent_runtime SET stop_reason = $2, idle_stop_at = NULL
+            `UPDATE agent_runtime
+                SET stop_reason = $2,
+                    idle_stop_at = NULL,
+                    start_intent_at = CASE WHEN $3 = 'stopped' THEN NULL ELSE start_intent_at END,
+                    start_intent_trigger = CASE WHEN $3 = 'stopped' THEN NULL ELSE start_intent_trigger END,
+                    start_accepted_at = CASE WHEN $3 = 'stopped' THEN NULL ELSE start_accepted_at END
               WHERE agent_id = $1
               RETURNING stop_reason, idle_stop_at`,
-            [agentId, stopReason],
+            [agentId, stopReason, desired],
           );
           const runtime = upserted.rows[0];
           const row = updated.rows[0];
@@ -1114,7 +1122,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             SET start_intent_at = now(),
                 start_intent_trigger = $2,
                 start_accepted_at = NULL
-          WHERE agent_id = $1`,
+          WHERE agent_id = $1
+            -- A Start/wake on an ALREADY running agent is not a new start:
+            -- stamping it would let a later reconciler-only restart inherit
+            -- this intent and mis-attribute a long idle gap as start latency.
+            AND observed_state IS DISTINCT FROM 'running'`,
         [agentId, trigger],
       );
     },

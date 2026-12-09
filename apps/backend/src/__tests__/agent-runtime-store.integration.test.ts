@@ -4,6 +4,8 @@
 // are in flight. The cases pin the burst guard: one intent write and one
 // failure-budget reset per transition, never per message.
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
 import { readStartTiming } from '../agents/start-timing.js';
@@ -1172,6 +1174,23 @@ describeWithDatabase('agent runtime store — start timing (#585)', () => {
     }
   });
 
+  it('does not stamp a duplicate Start on an already running agent', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      await store.setDesiredState(agentId, 'running', ACTOR);
+      await pool.query("UPDATE agent_runtime SET observed_state = 'running' WHERE agent_id = $1", [
+        agentId,
+      ]);
+      await store.stampStartIntent(agentId, 'manual');
+      const row = await runtimeRow(pool, agentId);
+      expect(row?.start_intent_at).toBeNull();
+      expect(row?.start_intent_trigger).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('rejects a trigger outside the closed vocabulary', async () => {
     const { s, pool, agentId } = await setup();
     try {
@@ -1183,6 +1202,20 @@ describeWithDatabase('agent runtime store — start timing (#585)', () => {
           'click',
         ]),
       ).rejects.toThrow(/agent_runtime_start_intent_trigger_check/);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('migration 047 re-runs as a no-op (the CHECK duplicate is caught)', async () => {
+    const { s, pool } = await setup();
+    try {
+      const sql = readFileSync(join(MIGRATIONS_DIR, '047-agent-start-timing.sql'), 'utf8');
+      // The ledger never re-applies a migration; a ledgerless hand re-run
+      // must still be safe — the columns are IF NOT EXISTS and the named
+      // CHECK is caught by the DO block.
+      await pool.query(sql);
+      await pool.query(sql);
     } finally {
       await s.drop();
     }

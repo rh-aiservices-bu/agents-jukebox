@@ -1623,9 +1623,10 @@ export function createAgentRuntime(deps: {
           chatComposed: session !== undefined,
           hostStart,
           channelState: session !== undefined ? null : 'none',
-          // #585 — the accept captured beside the accepted id (never a
-          // wall-clock guess at record time).
-          acceptedAt: acceptedAt ?? new Date(),
+          // #585 — the accept captured beside the accepted id. Absent is
+          // recorded as absent (the store's fail-closed default), never a
+          // wall-clock guess.
+          ...(acceptedAt === undefined ? {} : { acceptedAt }),
         });
       } catch (err) {
         throw new AgentRuntimeError('agent_runtime_failed', err);
@@ -2078,11 +2079,6 @@ export function createAgentRuntime(deps: {
     if (state === undefined) {
       return undefined;
     }
-    // #585 — a stop ends the start's clock: a later reconciler-only start
-    // must classify as 'reconcile', not inherit this intent.
-    await runtimeStore.clearStartIntent(agent.id).catch((err: unknown) => {
-      warn(`agent start: intent clear failed for ${agent.id} (${errorCode(err) ?? 'unknown'})`);
-    });
     notify();
     return projectAgentStatus(state);
   }
@@ -2095,6 +2091,11 @@ export function createAgentRuntime(deps: {
     if (result === undefined) {
       return undefined;
     }
+    // #585 — a recreate starts a NEW sandbox; any failed start's stamps must
+    // not leak into it (the loop classifies it as a reconciler-timed start).
+    await runtimeStore.clearStartIntent(agent.id).catch((err: unknown) => {
+      warn(`agent start: intent clear failed for ${agent.id} (${errorCode(err) ?? 'unknown'})`);
+    });
     notify();
     return { agent: result.agent, status: projectAgentStatus(result.state) };
   }

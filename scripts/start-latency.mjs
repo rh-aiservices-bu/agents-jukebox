@@ -127,7 +127,12 @@ function main(argv) {
     console.error('usage: start-latency.mjs [--input <file>] [--phase auto|channel|running]');
     return 2;
   }
-  const raw = inputAt === -1 ? readFileSync(0, 'utf8') : readFileSync(argv[inputAt + 1], 'utf8');
+  const inputPath = inputAt === -1 ? undefined : argv[inputAt + 1];
+  if (inputAt !== -1 && (inputPath === undefined || inputPath.startsWith('--'))) {
+    console.error('usage: start-latency.mjs [--input <file>] [--phase auto|channel|running]');
+    return 2;
+  }
+  const raw = inputPath === undefined ? readFileSync(0, 'utf8') : readFileSync(inputPath, 'utf8');
   const entries = [];
   for (const line of raw.split('\n')) {
     if (line.trim() === '') continue;

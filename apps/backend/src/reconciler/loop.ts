@@ -680,7 +680,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         }
         return;
       }
-      await lease.finish(deps.db, row.agentId, holder, intent, {
+      const failedFinished = await lease.finish(deps.db, row.agentId, holder, intent, {
         observedState: observed,
         attempts: 'increment',
         lastError: code,
@@ -692,8 +692,10 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
               : (RECONCILE_STEP_BACKOFF_MS[attempts - 1] ?? RECONCILE_EXHAUSTED_RETRY_MS)),
         ),
       });
-      // #585 — the start's attempt bound is terminal: one failed line.
-      if (exhausted && (action === 'start' || action === 'recreate')) {
+      // #585 — the start's attempt bound is terminal: one failed line, only
+      // for a COMMITTED finish (a stale holder's line would clear a newer
+      // intent's stamps).
+      if (failedFinished && exhausted && (action === 'start' || action === 'recreate')) {
         logStartTiming(row, fresh.agent.harness, claimStartedAt, 'failed');
       }
       return;

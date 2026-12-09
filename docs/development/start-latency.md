@@ -65,8 +65,32 @@ forces one completion kind. Its unit tests are
 - **A reconciler-only start** (no route intent — e.g. after a console crash)
   has no intent time; the loop times it from its claim and says
   `trigger: reconcile`. That is the earliest moment the loop can know it.
+- **A same-state Start on an already running agent is not stamped**
+  (`stampStartIntent` skips `observed_state = 'running'`), so a later
+  reconciler-only restart cannot inherit an old intent. A reconnect whose
+  intent was never cleared (chat) may add a `channel` line whose phase
+  medians use the previous run's `running_since`; the aggregator's per-start
+  dedupe already keeps the first line, and `requestToChannelMs` (the p50/p90
+  sample) is unaffected.
 - **The channel line is exact across pods** because it reads the row, not
   memory; a read failure logs one warning and is repaired by the next
   start's line.
 - **TLS/network time is included** in each delta (the timestamps are the
   console's own clock).
+
+## Live row (N=5 wakes per harness)
+
+The row proves the line works on the deployed console and compares it with
+the M37 gate:
+
+1. Create one agent per harness (`ocbox`, `hmbox`), start it once so its
+   image is warm, then stop it.
+2. Wake each agent five times through the product's own path (the agent
+   page Start or `POST /api/agents/<id>/start`), letting it reach
+   `running`/channel-open and idle down between runs.
+3. Capture the console log for the window and aggregate:
+   `kubectl -n aj-dev logs deploy/agents-jukebox-console --since=2h | node scripts/start-latency.mjs`
+4. Quote the table beside `m37-gate.md`'s start→running **6.57 s** and
+   start→channel **5.93 s** (warm-node p50); state any regression honestly.
+   The cold-image comparison stays OWED unless a genuinely image-less node
+   exists — never fake it by deleting node images.
