@@ -64,6 +64,11 @@ export interface HarnessAdapter {
    *  start a new session carrying `continuesFrom`, so the console marks the
    *  restart boundary instead of promising memory. */
   readonly canResume: boolean;
+  /** #384 — ACP `authenticate` methodId the host must send once after
+   *  `initialize` and before any `session/new`; undefined/empty = no call
+   *  (every pre-#384 adapter). Codex needs `codex-api-key` even with its
+   *  env var set (live wire record, logs/m28/384-wire2). */
+  authenticateMethodId?(): string | undefined;
   toEvents(message: AdapterMessage): SessionEventDraft[];
   /** At most `allow_once`, `allow_session`, `deny`; `allow_always` is dropped. */
   toPermissionOptions(request: AcpPermissionRequest): PermissionOption[];

@@ -18,6 +18,44 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   sandbox, a log or the database; the sandbox holds only the provider
   placeholder; removing the connection ends access at the token's own expiry
   (≤1 h). Owner-gated live rows OWED.
+
+- feat(cxbox): the session host supports a per-harness ACP `authenticate`
+  step (#384, M28 28.1a) — after `initialize` and before any `session/new`
+  the host sends the method the adapter declares and fails the open like an
+  initialize failure when it is refused; the new cxbox adapter declares
+  `codex-api-key` when the sandbox carries a `CODEX_API_KEY`. The cxbox
+  image's `cxbox-session` wrapper writes the references-only
+  `$HOME/.codex/config.toml` on first start (the same `model_provider=maas`
+  wiring as the `codex()` term shim; `env_key = "CODEX_API_KEY"` names the
+  variable, never a value), never overwrites an existing config, and fails
+  loud (exit 78) when the model or base URL name is empty. The catalog chat
+  row is unchanged: it still follows the live wire record.
+
+- feat(cxbox): the cxbox image carries the pinned Codex ACP adapter (#384,
+  M28 28.1a) — `@zed-industries/codex-acp@0.16.0` and its
+  `codex-acp-linux-x64@0.16.0` platform package are installed globally at
+  `/usr/local/lib/node_modules/@zed-industries` (the npm registry SRI is the
+  provenance; the exact pins and the image digest are the control), and the
+  image now also carries the shared digest-pinned session host and the
+  entry-16 main wrapper like ocbox and hmbox. The cxbox egress binaries list
+  gains `/usr/local/lib/node_modules/@zed-industries/**` — the adapter's
+  Rust binary is the process that opens the TLS connection (the node shim
+  only execs it, so node stays out) — in `HARNESS_BINARIES` and
+  `profiles/cxbox-codex.yaml` together. The catalog chat declaration is
+  unchanged: it follows the live ACP wire record, which still stops at the
+  permission option ids.
+
+- feat(chart): an opt-in pre-pull of the harness catalog pins (#509, M37) —
+  `prepull.enabled=true` with `prepull.images` renders one DaemonSet
+  `<release>-prepull` that caches every listed digest-pinned ref on every node
+  (`imagePullPolicy: IfNotPresent`, one no-op initContainer per pin, and a
+  hold container on the first pin; no volumes, no host namespaces, no
+  privileges, no ServiceAccount token, all taints tolerated), so a pin change
+  or a fresh node no longer pays the pull inside a user's start. Off by
+  default, so the default render is unchanged; the six shipped pins and the
+  owner-run steps are in `docs/architecture/deployment.md` § Pre-pulling the
+  catalog pins, and the render fails on an empty list or an unpinned ref.
+
 - feat(usage): admin usage metering (#388, M28 28.3; migration 045) — one
   `agent_usage_daily` rollup is fed by two counts-only feeds: a stored
   `usage` session event upserts it inside the event's own transaction
@@ -32,6 +70,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   with a client-side CSV export. Counts only — no prompt, answer, tool or
   file content; proxy counts are unattributed (D1); budgets/limits are out
   of scope. The internal ingest is a named ADR-015 audit exemption.
+
 - feat(console): a connecting chat state between `running` and channel-ready
   (#508, M37) — the agent reads now carry the reconciler's resettable
   `channelState` (the five-word allow-list, `null` = an absence just began,
@@ -40,6 +79,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `status` plus `channelState` and shows a `role="status"` skeleton in place
   of its start control until the channel is connected, so the S23 cold-start
   grace (~20 s) is visible instead of an offer to start.
+
+- feat(channels): a Telegram notifications channel for an agent's owner
+  (#390, M28 28.5; migration 046, ADR-019) — the owner mints a one-time
+  code on the agent page and sends it to the bot in a direct message; the
+  bot claims it with a service credential, the console shows the exact
+  Telegram account and the owner confirms or denies, binding
+  (telegram_user_id, user_sub, agent_id). Only `permission_requested` and
+  `turn_finished` are posted — ids, the agent name and a console URL, never
+  conversation content: the console writes a content-free projection in the
+  same transaction as the event and the bot reads it from a reviewed
+  service route (`Authorization: Jukebox-Channel`, a route-level allow-list
+  flag matched by route identity — percent-encoded aliases included, HEAD
+  refused — never admin). Off by default
+  (`channels.telegram.enabled`, `mode: notifications` only); the bot is a
+  second entrypoint of the console image, a singleton with no Service, no
+  DB and no ServiceAccount token; both tokens live in one existing Secret.
 
 - feat(scale): the console runs with more than one replica (#271, M28 28.2;
   migrations 042 and 043) — the last per-pod facts are shared: session events

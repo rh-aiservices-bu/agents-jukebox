@@ -1072,6 +1072,14 @@ export class SessionHost {
         protocolVersion: ACP_PROTOCOL_VERSION,
         clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
       });
+      // #384 — a harness that needs an explicit ACP authenticate (codex-acp
+      // refuses `session/new` until `codex-api-key` is accepted) gets it on
+      // this one path, so the warm-up and the first console open both send
+      // it. A refusal fails the start exactly like a refused initialize.
+      const methodId = this.adapter.authenticateMethodId?.();
+      if (methodId !== undefined && methodId.length > 0) {
+        await client.request('authenticate', { methodId });
+      }
     } catch (error) {
       client.stop();
       if (this.acp === client) {

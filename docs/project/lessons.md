@@ -2623,3 +2623,39 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   (fetched 2026-12-08): "The API will not allow bulk notifications to
   more than ~30 users per second – if you go over that, you'll start
   getting 429 errors."
+
+## Console-next and terminal colour (S25, 2026-12-08)
+
+- **A second frontend must share the console's host.** The OIDC
+  `redirect_uri` and the post-login redirect come from one
+  `config.publicUrl` and `aj_session` is host-only
+  (`apps/backend/src/auth/routes.ts:68`, `:240-248`); every unsafe API
+  call and every `/term`/`/apps` upgrade checks `Origin`
+  (`auth/plugin.ts:364-367`, `upgrade.ts:183`). A same-host path Route
+  (`/next`) is the only no-backend-change delivery.
+- **The console's remembered login return is client-side.** It is a React
+  Router `<Navigate>` at `/` (`apps/frontend/src/App.tsx:70-73`,
+  `lib/loginReturn.ts:11-33`), a history change that cannot load
+  `/next/`; a second SPA needs a popup+poll or a one-branch console
+  `window.location.replace` (or a backend `return` parameter) to come
+  back after login.
+- **tmux 3.4 is not configured to pass true colour by default.** No image
+  sets a tmux config, and the default `terminal-features` has no `RGB`
+  (`tmux` 3.4 `options-table.c:405-412`); the host `xterm-256color`
+  terminfo has neither `RGB` nor `Tc` (`infocmp -x`). Check
+  `tmux info | grep -E "RGB|Tc"` in a running agent; if absent, add
+  `set -as terminal-features 'xterm*:RGB'` to a tmux config in
+  `images/base`.
+- **A theme contrast check needs text/fill roles.** The Red Hat theme's
+  accent fill is 2.82:1 and its accent mark 4.03:1 on the background,
+  while its 12 text pairs pass; a blanket all-pairs 4.5:1 check warns on
+  fills and trains people to ignore it. Check the declared text pairs,
+  and validate token values, not only presence (a deep merge only covers
+  missing keys).
+- **A served sandbox shell with its own CSP isolates agent HTML.** An
+  `<iframe sandbox="allow-scripts">` loading `/next/sandbox.html`
+  (served with `sandbox allow-scripts; default-src 'none'; ...`) and
+  written via `document.write` gives an opaque origin: in Chromium
+  `self.origin` is `null`, `parent.document`, `document.cookie`,
+  `fetch('/api/...', {credentials:'include'})` and `top.location` are all
+  blocked, while the report's inline scripts run (S25 prototype).

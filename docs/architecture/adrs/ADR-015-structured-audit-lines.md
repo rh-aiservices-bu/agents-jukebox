@@ -246,3 +246,16 @@ delivery write **no audit line**: they are channel traffic and session
 events, and ADR-017 § 6–§ 7 keeps their content out of every log and
 row outside the session tables (invariant 9). The coverage test's totals
 do not move.
+
+## Amendment 2026-12-08 (#390) — the Telegram channel's five events
+
+Five audited events join the vocabulary: `channel.link_code` `{agentId}`,
+`channel.link_claim` `{claimId, agentId, userSub, telegramUserId}`,
+`channel.link_confirm` `{agentId, claimId, telegramUserId}`,
+`channel.link_deny` `{agentId, claimId}` and `channel.unlink`
+`{agentId, linkId}` (only when the DELETE removed a row; a refused unlink
+emits nothing). The service claim's line carries the gate's service actor
+binding (`actor: 'service:telegram-channel'`, `admin: false`, `via:
+'telegram-channel'`). The code, the bot/service tokens, the Telegram
+username and every message never enter a line (invariants 3 and 9). The
+coverage test's totals move to 43 mapped + 6 exempt = 49 unsafe routes.

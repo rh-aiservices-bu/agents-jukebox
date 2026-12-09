@@ -242,6 +242,25 @@
         }
       }
     },
+    "prepull": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "The opt-in catalog-pin pre-pull DaemonSet (#509). `enabled=false` (the default) renders no DaemonSet; with it on, every `images` entry is cached on every node.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Render one DaemonSet `<release>-prepull` that pulls every `prepull.images` pin on every node. The render fails naming this key's list when it is empty."
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^\\S+@sha256:[a-fA-F0-9]{64}$"
+          },
+          "description": "Full digest-pinned image refs (`<registry>/<repo>:<tag>@sha256:<64 hex>`) to cache on every node — normally the harness catalog pins from apps/backend/src/config.ts (DEFAULT_HARNESS_CATALOG), which docs/architecture/deployment.md § Pre-pulling the catalog pins names. An unpinned ref is rejected: the digest is the supply-chain guarantee (invariant 5)."
+        }
+      }
+    },
     "maasProxy": {
       "type": "object",
       "additionalProperties": true,
@@ -295,6 +314,70 @@
         "resources": {
           "type": "object",
           "description": "The proxy container's resource requests/limits. Size it for `maxInflight x bodyLimitBytes` buffered bytes plus one upstream socket per slot."
+        }
+      }
+    },
+    "channels": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "description": "Opt-in messaging channels (#390). Telegram is OFF by default; `enabled=false` renders the byte-identical pre-#390 object set. Only `notifications` mode exists in this release.",
+      "properties": {
+        "telegram": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Render the singleton bot Deployment and the console's channel env/mount."
+            },
+            "mode": {
+              "type": "string",
+              "enum": ["notifications"],
+              "description": "TELEGRAM_CHANNEL_MODE: the only implemented mode. Full conversation is a separately reviewed follow-up; `full` fails the render."
+            },
+            "existingSecret": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The existing Secret holding both channel tokens (a NAME only; the chart never templates a value)."
+            },
+            "botTokenKey": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "description": "The bot token's key in existingSecret (the bot mounts it; the console never does)."
+            },
+            "serviceTokenKey": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "description": "The service credential's key in existingSecret (both pods mount it)."
+            },
+            "botUsername": {
+              "type": "string",
+              "pattern": "^$|^[A-Za-z][A-Za-z0-9_]{4,31}$",
+              "description": "TELEGRAM_BOT_USERNAME: the non-secret bot username shown in the console; empty = no t.me link."
+            },
+            "pollTimeoutSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "description": "TELEGRAM_POLL_TIMEOUT_SECONDS: the getUpdates long-poll timeout. The bot refuses to boot outside 1-50."
+            },
+            "feedIntervalSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60,
+              "description": "TELEGRAM_FEED_INTERVAL_SECONDS: how often the bot reads the notification feed. The bot refuses to boot outside 1-60."
+            },
+            "notificationsRetentionDays": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "description": "TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS: the feed read's purge bound. The console refuses to boot outside 1-365."
+            },
+            "resources": {
+              "type": "object",
+              "description": "The bot container's resource requests/limits."
+            }
+          }
         }
       }
     },

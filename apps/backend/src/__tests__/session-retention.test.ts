@@ -360,4 +360,61 @@ describe('createRetentionSweeper', () => {
     await vi.advanceTimersByTimeAsync(SESSION_RETENTION_INTERVAL_MS * 3);
     expect(listExpired).toHaveBeenCalledTimes(2);
   });
+
+  it('the channel notification purge runs with session retention off, before the session gate', async () => {
+    vi.useFakeTimers();
+    const listExpired = vi.fn(async () => [] as string[]);
+    const deleteContent = vi.fn(async () => true);
+    const tryLock = vi.fn(async (): Promise<RetentionLock | undefined> => fakeLock());
+    const purge = vi.fn(async () => 3);
+    const log = fakeLog();
+    const sweeper = createRetentionSweeper({
+      stores: { listExpired, deleteContent },
+      tryLock,
+      retentionDays: 0,
+      notifications: { retentionDays: 7, purge },
+      log,
+    });
+
+    // Scheduled even though session retention is "keep everything": the
+    // projection's own bound is the only one left when the bot is gone.
+    sweeper.start();
+    await vi.advanceTimersByTimeAsync(SESSION_RETENTION_FIRST_SWEEP_DELAY_MS);
+    expect(purge).toHaveBeenCalledWith(7);
+    expect(tryLock).not.toHaveBeenCalled();
+    expect(listExpired).not.toHaveBeenCalled();
+    expect(log.info).toHaveBeenCalledWith({ purged: 3 }, 'channel notification retention sweep');
+
+    await expect(sweeper.sweepOnce()).resolves.toBe(0);
+    expect(purge).toHaveBeenCalledTimes(2);
+    expect(tryLock).not.toHaveBeenCalled();
+    sweeper.stop();
+  });
+
+  it('a failed channel notification purge logs a code only and the session sweep still runs', async () => {
+    const listExpired = vi.fn(async () => ['id-alpha']);
+    const deleteContent = vi.fn(async () => true);
+    const purge = vi.fn(async () => {
+      throw Object.assign(new Error('relation "channel_notifications" does not exist'), {
+        code: '42P01',
+      });
+    });
+    const log = fakeLog();
+    const sweeper = createRetentionSweeper({
+      stores: { listExpired, deleteContent },
+      tryLock: async () => fakeLock(),
+      retentionDays: 30,
+      notifications: { retentionDays: 7, purge },
+      log,
+    });
+
+    await expect(sweeper.sweepOnce()).resolves.toBe(1);
+    expect(log.warn).toHaveBeenCalledWith(
+      { code: '42P01' },
+      'channel notification retention sweep failed',
+    );
+    expect(log.info).toHaveBeenCalledWith({ deleted: 1, failed: 0, batches: 1 }, MESSAGE);
+    expect(JSON.stringify(log.warn.mock.calls)).not.toContain('id-alpha');
+    expect(JSON.stringify(log.warn.mock.calls)).not.toContain('relation');
+  });
 });

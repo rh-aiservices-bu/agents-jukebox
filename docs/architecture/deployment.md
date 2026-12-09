@@ -9,6 +9,10 @@ Deployment topology](overview.md) section for the conceptual picture.
 
 ## Console topology
 
+The optional Telegram bot is one more dial-out Deployment, not part of the
+console Service (#390): nothing connects to it, it polls `api.telegram.org`
+and calls the console Service. See § Telegram notifications channel below.
+
 One namespace `$NS` holds:
 
 - the gateway release `openshell` (StatefulSet/Service `openshell`, gRPC
@@ -43,6 +47,68 @@ seed is `ON CONFLICT DO NOTHING`), so an existing install switches a row
 through `PUT /api/admin/harnesses/:key`. See
 [`harness-image-contract.md`](harness-image-contract.md) and
 [`../../images/README.md`](../../images/README.md).
+
+### Pre-pulling the catalog pins (#509)
+
+A pin change or a fresh node otherwise pays the image pull inside the user's
+first start; the warm path never touches it (spike S23). The chart carries an
+OPT-IN pre-pull — `prepull.enabled` (default `false`) and `prepull.images` (an
+operator list of full digest-pinned refs) — so the default render's object set
+stays unchanged. With `prepull.enabled=true` the chart renders one DaemonSet
+`<release>-prepull` on every node; the `operator: Exists` toleration covers a
+single-node cluster whose only node is the control plane. Each listed pin is an
+initContainer with `imagePullPolicy: IfNotPresent` and a no-op command (the
+kubelet pulls it before running it), and one hold container keeps the pod
+Running on the first pin, so no image beyond the pins is introduced. The pod
+mounts no volumes, uses no host namespaces, has no privileges and no
+ServiceAccount token, and requests 10m CPU / 16Mi memory per node. A ref
+without `@sha256:<64 hex>` fails the render: the digest is the supply-chain
+guarantee (invariant 5).
+
+The six shipped pins at the time of writing (2026-12-08), from
+`DEFAULT_HARNESS_CATALOG`:
+
+- `ccbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b`
+- `ocbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-37@sha256:9340b33740e9f0799269045880376266c270329b7dade6bfbb05fa12cd09dba9`
+- `qcbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912`
+- `cxbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061`
+- `ompbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
+- `hmbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-38@sha256:de70c3c2606eee2d23b4128b4c282d80a9b51f0b770874d16991c10227c471c4`
+
+A catalog change (audited, #194) moves these, so re-read the list before
+rendering:
+
+```bash
+grep -oE "quay\.io/rh-aiservices-bu/agents-jukebox-images/[^']+" apps/backend/src/config.ts
+```
+
+Owner-run steps (Helm is owner-run; `infra/dev-install` never writes these
+values):
+
+1. Put the pins in a values overlay of your own, e.g.
+   `prepull-values.yaml`:
+
+   ```yaml
+   prepull:
+     enabled: true
+     images:
+       - quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b
+       # ...the other five pins...
+   ```
+
+2. Install or upgrade the release with that overlay
+   (`helm upgrade --install agents-jukebox infra/helm/agents-jukebox -f prepull-values.yaml ...`).
+3. Verify: `oc -n <namespace> rollout status ds/<release>-prepull`, then
+   `oc -n <namespace> get pods -l app.kubernetes.io/component=prepull` shows
+   one Running pod per node.
+
+A changed pin means re-rendering with the new list: the DaemonSet rolls and the
+kubelet pulls the new ref on every node. Dropping a pin, or setting
+`prepull.enabled=false`, stops caching it — the chart never prunes an image
+that is already on a node. Node disk budget: the six shipped pins are 321–471
+MiB compressed each (~2.5 GiB resident on every node). The live S23 cold-node
+rows stay OWED until a fresh, image-less node exists; a rendered DaemonSet
+listing every catalog pin is #509's merge bar.
 
 Cluster-scoped, installed by the charts but not held in `$NS`:
 
@@ -1171,6 +1237,52 @@ constants (a slow consumer is disconnected and resumes from
 `Last-Event-ID`). Revocation and shutdown end a stream with the final
 `event: revoked` frame and FIN, so a draining pod never waits on a
 keep-alive SSE connection.
+
+### Telegram notifications channel (channels.telegram.*) (#390)
+
+The channel is OFF by default: with `channels.telegram.enabled=false` the
+render is byte-identical to the pre-#390 set (no object, no `TELEGRAM_`
+env, no new mount). Enabling it adds ONE dial-out Deployment of the console
+image (`<release>-telegram-bot`, entrypoint
+`apps/backend/dist/telegram-bot.js`) — no Service, no Route, no probes, no
+database, no gateway and no ServiceAccount token — plus the console's
+channel env and service-credential mount.
+
+| Value | Env | Default | Notes |
+| --- | --- | --- | --- |
+| `channels.telegram.enabled` | — | `false` | The switch; off renders nothing. |
+| `channels.telegram.mode` | `TELEGRAM_CHANNEL_MODE` | `notifications` | The only implemented mode; `full` fails the render and the backend/bot refuse to boot. |
+| `channels.telegram.existingSecret` | — | `agents-jukebox-telegram` | A Secret NAME; the chart never templates a value. |
+| `channels.telegram.botTokenKey` | `TELEGRAM_BOT_TOKEN_PATH` (bot) | `bot-token` | The bot token's key; the console never mounts it. |
+| `channels.telegram.serviceTokenKey` | `TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH` (console) / `TELEGRAM_SERVICE_TOKEN_PATH` (bot) | `service-token` | The shared service credential (>=43 chars); both pods mount it. |
+| `channels.telegram.botUsername` | `TELEGRAM_BOT_USERNAME` | `""` | Non-secret; shown in the console; empty = no t.me link. |
+| `channels.telegram.pollTimeoutSeconds` | `TELEGRAM_POLL_TIMEOUT_SECONDS` | `25` | getUpdates long poll, 1..50. |
+| `channels.telegram.feedIntervalSeconds` | `TELEGRAM_FEED_INTERVAL_SECONDS` | `3` | Feed read cadence, 1..60. |
+| `channels.telegram.notificationsRetentionDays` | `TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS` | `7` | The notification retention bound, 1..365: the console's hourly retention sweep purges `channel_notifications` past it (independent of the bot and of session retention), and every feed read purges too. With the channel off the sweep uses this default. |
+| `channels.telegram.resources` | — | `{}` | The bot container's requests/limits. |
+
+Create the Secret before the upgrade (never echoed to a log):
+
+```sh
+oc create secret generic agents-jukebox-telegram \
+  --from-literal=bot-token=<the BotFather token> \
+  --from-literal=service-token="$(openssl rand -base64 48)"
+```
+
+The console's volume projects exactly `serviceTokenKey`; the bot's volume
+projects both keys. Both files are read at boot; a rotation needs both pods
+restarted. The bot is a hard-coded singleton (`replicas: 1`,
+`strategy: Recreate`) because Telegram's `getUpdates` is exclusive — two
+pollers on one token must never race. egress: the bot needs
+`api.telegram.org:443` outbound plus the console Service in-cluster; the
+console itself needs no new egress (it never calls Telegram). Setting
+`enabled=false` and upgrading removes the bot Deployment and the console
+env/mount; the Secret and the database rows stay (an inert pair of tokens
+and four tables nothing reads). The console's hourly retention sweep still
+purges `channel_notifications` past the retention bound (the default 7 days
+while the channel is off), so a switch-off cannot grow the table while the
+links — now unremovable — remain. The `mode: full` conversation channel is a
+separately reviewed follow-up, not a value this chart accepts.
 
 ### `storageQuota.*` (#139)
 

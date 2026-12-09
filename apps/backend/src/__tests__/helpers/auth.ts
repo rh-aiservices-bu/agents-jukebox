@@ -13,6 +13,9 @@ export const TEST_ISSUER = 'https://idp.test/realms/agents-jukebox';
 export const TEST_CLIENT_ID = 'agents-jukebox-console';
 export const TEST_ADMIN_GROUP = '/agents-jukebox-admins';
 
+/** #390 — a 54-char value (>= the 43-char floor), never a production token. */
+export const TEST_CHANNEL_SERVICE_TOKEN = 'test-channel-service-token-at-least-43-characters-long';
+
 export const TEST_USER: SessionClaims = {
   sub: 'user-sub',
   username: 'alice',

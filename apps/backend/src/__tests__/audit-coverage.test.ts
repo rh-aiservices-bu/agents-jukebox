@@ -90,6 +90,13 @@ const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'POST /api/agents/:id/save-points/:commit/tag': AUDIT_EVENTS.savePointTag,
   'PUT /api/agents/:id/memory-remote': AUDIT_EVENTS.memoryRemoteSet,
   'POST /api/agents/:id/memory-remote/push': AUDIT_EVENTS.memoryRemotePush,
+  // #390 — the Telegram notifications channel (the three service GETs are
+  // reads; the service claim is unsafe and audited).
+  'POST /api/agents/:id/channels/telegram/link-codes': AUDIT_EVENTS.channelLinkCode,
+  'POST /api/agents/:id/channels/telegram/claims/:claimId/confirm': AUDIT_EVENTS.channelLinkConfirm,
+  'POST /api/agents/:id/channels/telegram/claims/:claimId/deny': AUDIT_EVENTS.channelLinkDeny,
+  'DELETE /api/agents/:id/channels/telegram/links/:linkId': AUDIT_EVENTS.channelUnlink,
+  'POST /api/channels/telegram/service/link-claims': AUDIT_EVENTS.channelLinkClaim,
 };
 
 /** Every unsafe route registered on the console app instance (#113 widened
@@ -158,22 +165,22 @@ describe('#194 audit coverage', () => {
     expect(new Set([...Object.values(ROUTE_EVENTS), ...READ_ROUTE_EVENTS])).toEqual(
       new Set(Object.values(AUDIT_EVENTS)),
     );
-    // No event mapped to two routes: 38 rows, 38 distinct events.
+    // No event mapped to two routes: 43 rows, 43 distinct events.
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('38 mapped + 7 exempt = 45 unsafe routes', async () => {
-    // 45 = 38 audited + 3 exemptions (logout, term ticket, #388 ingest)
+  it('43 mapped + 7 exempt = 50 unsafe routes', async () => {
+    // 50 = 43 audited + 3 exemptions (logout, term ticket, #388 ingest)
     //      + #113's four-row transport class
     // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
     // a route also disappeared. Each lane added its rows:
     // `POST /api/agents/from-offering` (#367, M25),
     // `PUT /api/agents/:id/keep-running` (#374, M26),
-    // `POST /api/agents/:id/files` (#379, M27) and #381's five save-point /
-    // archive writes.
+    // `POST /api/agents/:id/files` (#379, M27), #381's five save-point /
+    // archive writes and #390's five Telegram channel routes.
     const routes = await unsafeRoutes();
-    expect(routes).toHaveLength(45);
-    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(38);
+    expect(routes).toHaveLength(50);
+    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(43);
     expect(EXEMPT.size).toBe(7);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.
