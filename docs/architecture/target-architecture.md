@@ -110,8 +110,9 @@ private volume mounted at `/sandbox/home`.
 - **Session layer** (M23, ADR-016): the session host in the harness image
   (contract entries 15/16), the agent channel, the event store and the
   session API, with an internal event model and one ACP adapter per
-  harness. Chat is declared for `cxbox` and `qcbox`; `ccbox` and `ompbox`
-  carry their adapters and follow their own rows (#385/#387).
+  harness. All six catalog rows declare chat: `ocbox` and `hmbox` since
+  M23/M27, `cxbox`/`ccbox` through their pinned ACP adapters and
+  `qcbox`/`ompbox` through their own ACP servers.
 - **Chat interface** (M24): streamed turns, tool activity, inline
   approvals, history after reload, wake on message — beside the terminal,
   which stays unchanged.
@@ -153,7 +154,6 @@ private volume mounted at `/sandbox/home`.
 
 | Gap | Why it matters |
 |---|---|
-| Chat is not declared for every harness | Two coding harnesses (`ccbox`, `ompbox`) still meet the MaaS proxy through dialect/model gaps; their adapters ship inert (#385/#387) |
 | Artie and Record Store are outside this repository | Provision-from-offering is the contract they call; the concierge itself is a separate project |
 | No budgets or cost controls | Usage is metered per agent; spend limits are not enforced |
 | One session belongs to one user's browser | Per-user sessions inside a shared agent, and namespace-per-user tenancy, stay direction |
