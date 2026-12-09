@@ -266,6 +266,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(console-next): the terminal palette repaints and the preview says when
+  external content is blocked (#522) — the live rows showed two defects in
+  the second frontend. Switching **Terminal colours** updated the select and
+  the surrounding surface while the xterm canvas stayed dark: a palette
+  write repaints only new cells, so the engine now drops the WebGL texture
+  atlas and refreshes the viewport in place (the emulator, scrollback and
+  socket are still never recreated). The HTML preview never showed the
+  "external content is blocked" notice: the sandbox shell filled the frame
+  with `document.write`, which drops the window listeners registered before
+  it, so its CSP listener never fired. The notice is now decided from the
+  document source (an absolute `http(s)` reference cannot load under the
+  frame's `default-src 'none'`), and the dead shell listener is gone.
+- fix(session-host): a permission decided after its turn ended no longer
+  claims a running turn (#522 live finding) — a harness can end its turn
+  while a console permission request is still open (hermes does after its own
+  wait). The decision then answered nobody, but the host still emitted
+  `status working`, leaving both frontends showing a turn that would never
+  end. The `working` status (decision and auto-timeout backstop) is now
+  emitted only while the host holds an open turn.
 - fix(reconciler): the idle sweep stops a past-due agent again (#510) — the
   guarded stop compared the raw microsecond `agent_status.last_activity_at`
   and `agent_runtime.running_since` columns against the sweep's

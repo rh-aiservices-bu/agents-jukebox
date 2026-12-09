@@ -14,6 +14,7 @@ vi.mock('@xterm/xterm', () => {
     unicode = { activeVersion: '' };
     open = vi.fn();
     write = vi.fn();
+    refresh = vi.fn();
     dispose = vi.fn();
     loadAddon = vi.fn();
     getSelection = vi.fn(() => 'selected text');
@@ -63,10 +64,13 @@ vi.mock('@xterm/addon-fit', () => {
 
 vi.mock('@xterm/addon-webgl', () => {
   class WebglAddon {
+    static instances: WebglAddon[] = [];
     onContextLoss = vi.fn();
     dispose = vi.fn();
+    clearTextureAtlas = vi.fn();
     constructor() {
       if (webglState.fail) throw new Error('no webgl context');
+      WebglAddon.instances.push(this);
     }
   }
   return { WebglAddon };
@@ -82,6 +86,7 @@ vi.mock('@xterm/addon-search', () => {
 vi.mock('@xterm/addon-unicode11', () => ({ Unicode11Addon: class {} }));
 vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class {} }));
 
+import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import { AgentsContext } from '../data/agents';
 import { DEFAULT_SETTINGS } from '../settings/store';
@@ -99,6 +104,7 @@ const themeB = xtermTheme(TEST_THEME.terminal.light);
 interface TerminalMockLike {
   open: Mock;
   write: Mock;
+  refresh: Mock;
   dispose: Mock;
   loadAddon: Mock;
   getSelection: Mock;
@@ -172,6 +178,7 @@ function socketFor(
 beforeEach(() => {
   webglState.fail = false;
   terminals().length = 0;
+  (WebglAddon as unknown as { instances: unknown[] }).instances.length = 0;
   FakeSocket.instances = [];
 });
 
@@ -192,6 +199,12 @@ describe('engine', () => {
     engine.setTheme(themeB);
     expect(terminals()).toHaveLength(1);
     expect(terminal?.optionsWrites.at(-1)).toEqual({ theme: themeB });
+    // A palette write alone leaves the WebGL canvas dark (live finding): the
+    // atlas is dropped and the viewport repainted in place.
+    expect(terminal?.refresh).toHaveBeenCalledWith(0, 23);
+    const webgl = (WebglAddon as unknown as { instances: Array<{ clearTextureAtlas: Mock }> })
+      .instances[0];
+    expect(webgl?.clearTextureAtlas).toHaveBeenCalledTimes(1);
     const bytes = new Uint8Array([104, 105]);
     engine.write(bytes);
     expect(terminal?.write).toHaveBeenCalledWith(bytes);

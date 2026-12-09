@@ -26,11 +26,10 @@
         document.write(event.data.html);
         document.close();
       });
-      addEventListener('securitypolicyviolation', () => {
-        // Directive only — never the blocked URL (invariant 9). A report that
-        // needs a CDN is blocked by default-src 'none'.
-        parent.postMessage({ type: 'preview-blocked-external' }, '*');
-      });
+      // No CSP-violation listener here: `document.write` above replaces the
+      // document and drops every window listener registered before it, so a
+      // listener put here never fires. The app decides the "external content
+      // is blocked" notice from the document source (`usesExternalContent`).
       parent.postMessage({ type: 'preview-ready' }, '*');
     </script>
   </body>

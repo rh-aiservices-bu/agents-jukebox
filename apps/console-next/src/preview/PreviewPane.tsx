@@ -15,7 +15,7 @@ import remarkGfm from 'remark-gfm';
 import { themeAssetUrl } from '../app/paths';
 import { MARKDOWN_COMPONENTS, MARKDOWN_REHYPE_PLUGINS } from '../chat/sanitize';
 import { parseCsv } from '../lib/csv';
-import { isPreviewTooLarge, rendererFor } from '../lib/preview';
+import { isPreviewTooLarge, rendererFor, usesExternalContent } from '../lib/preview';
 
 export interface PreviewFile {
   dir: 'uploads' | 'outputs';
@@ -44,7 +44,8 @@ type PreviewState =
 
 const TOO_LARGE_MESSAGE = 'This file is too large to preview.';
 const BINARY_MESSAGE = 'This file type has no preview. Download it to open it.';
-const EXTERNAL_BLOCKED_MESSAGE = 'External content was blocked inside the preview.';
+const EXTERNAL_BLOCKED_MESSAGE =
+  'This page uses external content (a CDN or a remote file), which is blocked in the preview.';
 const REMARK_PLUGINS = [remarkGfm];
 
 export function PreviewPane(props: PreviewPaneProps): ReactElement {
@@ -138,8 +139,12 @@ export function PreviewPane(props: PreviewPaneProps): ReactElement {
       const text = new TextDecoder().decode(buffer);
       if (renderer === 'markdown') setState({ phase: 'markdown', text });
       else if (renderer === 'csv') setState({ phase: 'csv', text });
-      else if (renderer === 'html') setState({ phase: 'html', html: text });
-      else setState({ phase: 'text', text });
+      else if (renderer === 'html') {
+        setState({ phase: 'html', html: text });
+        // The frame's own violation events never reach the parent (see
+        // `usesExternalContent`); decide from the source.
+        if (usesExternalContent(text)) setExternalBlocked(true);
+      } else setState({ phase: 'text', text });
     })();
 
     return () => {
@@ -156,9 +161,6 @@ export function PreviewPane(props: PreviewPaneProps): ReactElement {
       const frame = frameRef.current;
       if (frame === null || event.source !== frame.contentWindow) return;
       const data = event.data as { type?: unknown; out?: unknown } | null;
-      if (data?.type === 'preview-blocked-external') {
-        setExternalBlocked(true);
-      }
       if (data?.type === 'preview-probe') {
         setProbe(JSON.stringify(data.out ?? null, null, 2).slice(0, 4000));
       }

@@ -183,6 +183,14 @@ async function onPrompt(message) {
         stopReason: `selected:${first.result.outcome.optionId},${second.result.outcome.optionId}`,
       });
     }
+    case 'permission-abandon': {
+      // The harness asks, then ends its turn without waiting (hermes does
+      // after its own timeout). The request stays open in the host; a later
+      // console decision must not claim a running turn.
+      void permissionRequest(sessionId);
+      await sleep(50);
+      return respond(message.id, { stopReason: 'end_turn' });
+    }
     case 'permission-hang': {
       const reply = await permissionRequest(sessionId);
       return respond(message.id, { stopReason: stopReasonFrom(reply) });
