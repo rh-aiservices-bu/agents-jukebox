@@ -10,6 +10,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(cxbox): the session host supports a per-harness ACP `authenticate`
+  step (#384, M28 28.1a) — after `initialize` and before any `session/new`
+  the host sends the method the adapter declares and fails the open like an
+  initialize failure when it is refused; the new cxbox adapter declares
+  `codex-api-key` when the sandbox carries a `CODEX_API_KEY`. The cxbox
+  image's `cxbox-session` wrapper writes the references-only
+  `$HOME/.codex/config.toml` on first start (the same `model_provider=maas`
+  wiring as the `codex()` term shim; `env_key = "CODEX_API_KEY"` names the
+  variable, never a value), never overwrites an existing config, and fails
+  loud (exit 78) when the model or base URL name is empty. The catalog chat
+  row is unchanged: it still follows the live wire record.
+
 - feat(cxbox): the cxbox image carries the pinned Codex ACP adapter (#384,
   M28 28.1a) — `@zed-industries/codex-acp@0.16.0` and its
   `codex-acp-linux-x64@0.16.0` platform package are installed globally at

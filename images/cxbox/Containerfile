@@ -80,6 +80,15 @@ RUN set -e; \
     test -x /usr/local/lib/node_modules/@zed-industries/codex-acp-linux-x64/bin/codex-acp; \
     test -x /usr/local/bin/codex-acp
 
+# The catalog session command wrapper (#384): writes the references-only
+# $HOME/.codex/config.toml on first start, then execs the adapter. Not a
+# contract entry — the adapter is the pinned input; the guard turns a missing
+# script or lost mode into a build failure instead of a session failure.
+COPY images/cxbox/cxbox-session /usr/local/bin/cxbox-session
+RUN set -e; \
+    chmod 0755 /usr/local/bin/cxbox-session; \
+    test -x /usr/local/bin/cxbox-session
+
 # Session host (D-G): copied from the digest-pinned #352 OCI image, never
 # built here. The published checksum must match the installed bytes; the
 # host is 0755 root-owned, readable/executable by an arbitrary uid, and is

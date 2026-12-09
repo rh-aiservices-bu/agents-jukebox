@@ -31,6 +31,14 @@ const request = (method, params) => {
 
 const update = (sessionId, body) => notify('session/update', { sessionId, update: body });
 
+// #384 — the exact handshake order the host sent, one line per message, in
+// the agent home (the host's cwd) so a test can assert initialize ->
+// authenticate -> session/new (and the absence of authenticate).
+const handshake = (method, detail) => {
+  const line = detail === undefined ? `${method}\n` : `${method} ${detail}\n`;
+  appendFileSync(join(process.cwd(), 'acp-handshake.log'), line);
+};
+
 const chunk = (sessionId, role, messageId, text) =>
   update(sessionId, {
     sessionUpdate: role === 'user' ? 'user_message_chunk' : 'agent_message_chunk',
@@ -233,6 +241,7 @@ async function onPrompt(message) {
 
 async function handle(message) {
   if (message.method === 'initialize') {
+    handshake('initialize');
     initCounter += 1;
     // #506 — the warm-up's initialize fails once. The retry is a new harness
     // process, so the one-shot fact lives in the cwd (the host home), not in
@@ -251,7 +260,17 @@ async function handle(message) {
       agentInfo: { name: 'fake-acp', version: '0.0.1' },
     });
   }
+  if (message.method === 'authenticate') {
+    // #384 — codex-acp accepts `{methodId}` with an empty result; the
+    // always-fail scenario proves a refusal fails the open like initialize.
+    handshake('authenticate', message.params?.methodId ?? '');
+    if (scenario === 'auth-fail') {
+      return respondError(message.id, -32000, 'authenticate failed');
+    }
+    return respond(message.id, {});
+  }
   if (message.method === 'session/new') {
+    handshake('session/new');
     sessionCounter += 1;
     const sessionId = `ses_fake_${sessionCounter}`;
     // #506 — warm-up bounds: one failed session/new, an exit after the reply,

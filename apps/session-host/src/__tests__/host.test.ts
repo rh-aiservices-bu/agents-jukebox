@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { SessionEventDraft } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 import type { HarnessAdapter } from '../adapters/adapter.js';
+import { CodexAdapter } from '../adapters/codex.js';
 import { permissionBackstopMs, SessionHost } from '../host.js';
 import { Journal } from '../journal.js';
 import {
@@ -2084,6 +2085,70 @@ describe('#506 warm ACP session', () => {
       );
       await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
       expect(harness.console.connectionCount).toBe(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+});
+
+// #384 — the per-harness ACP authenticate. The adapter declares the method;
+// the one startAcp path sends it, so both the warm-up and a console open do.
+describe('ACP authenticate (#384)', () => {
+  function codexAdapter(): HarnessAdapter {
+    return new CodexAdapter({
+      nextHostEventId: () => `host-${nextCommandId()}`,
+      emit: () => undefined,
+      env: { CODEX_API_KEY: 'test-key' },
+    });
+  }
+
+  /** The fake agent records every handshake message in the host home; the
+   *  warm-up sends `session/new` last, so its line means the start settled. */
+  async function handshake(home: string): Promise<string[]> {
+    const path = join(home, 'acp-handshake.log');
+    await waitUntil(() => existsSync(path) && readFileSync(path, 'utf8').includes('session/new\n'));
+    return readFileSync(path, 'utf8').trim().split('\n');
+  }
+
+  it('sends authenticate after initialize and before session/new when declared', async () => {
+    const harness = await startHost('full', { adapter: codexAdapter() });
+    try {
+      await createSession(harness);
+      expect(await handshake(harness.home)).toEqual([
+        'initialize',
+        'authenticate codex-api-key',
+        'session/new',
+      ]);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('sends no authenticate when the adapter declares none', async () => {
+    const harness = await startHost('full');
+    try {
+      await createSession(harness);
+      expect(await handshake(harness.home)).toEqual(['initialize', 'session/new']);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('an authenticate refusal fails the open like an initialize failure', async () => {
+    const harness = await startHost('auth-fail', { adapter: codexAdapter() });
+    try {
+      // The warm-up pays the same authenticate first; wait until it settled
+      // so the console open starts its own harness (the deterministic path
+      // the console sees after a failed warm-up).
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_warm_failed'));
+      harness.console.sendCommand(nextCommandId(), { kind: 'session_new', sessionId: SESSION });
+      const event = await harness.console.waitForEvent(
+        (frame) =>
+          frame.sessionId === SESSION &&
+          frame.type === 'status' &&
+          payload<{ detail?: string }>(frame).detail === 'acp_initialize_failed',
+      );
+      expect(payload<{ state: string }>(event).state).toBe('error');
     } finally {
       await harness.stop();
     }
