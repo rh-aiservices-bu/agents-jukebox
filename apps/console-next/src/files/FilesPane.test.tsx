@@ -7,24 +7,26 @@ import { act, fireEvent, type RenderResult, screen, waitFor } from '@testing-lib
 import { type ReactElement, useEffect, useReducer } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentsContext } from '../data/agents';
+import { WAKE_UPLOAD_TARGET_CHANGED_MESSAGE } from '../lib/useWakeUpload';
 import { renderWithUi } from '../test/renderApp';
 import { FilesPane } from './FilesPane';
 
 function agentWith(
   status: AgentSummary['status'],
   channelState?: AgentSummary['channelState'],
+  id = 'a1',
 ): AgentSummary {
   return {
-    id: 'a1',
+    id,
     name: 'Data analysis',
     description: '',
     ownerSub: 'owner',
     harness: 'ocbox',
     storageMode: 'private',
-    volumeName: 'agent-a1',
+    volumeName: `agent-${id}`,
     sharedVolumeName: null,
     generation: 1,
-    sandboxName: 'sb-a1',
+    sandboxName: `sb-${id}`,
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-01T00:00:00.000Z',
     status,
@@ -104,6 +106,7 @@ class FakeXhr {
 
 interface PaneOptions {
   agent: AgentSummary;
+  sessionId?: string;
   onOpenFile?: (dir: 'uploads' | 'outputs', name: string) => void;
   onFilesUnsupported?: () => void;
   onUploaded?: () => void;
@@ -112,13 +115,19 @@ interface PaneOptions {
 
 interface PaneHandle extends RenderResult {
   setAgent: (agent: AgentSummary) => void;
+  setSession: (sessionId: string | undefined) => void;
 }
 
 function renderPane(options: PaneOptions): PaneHandle {
   let current = options.agent;
+  let session: string | undefined = options.sessionId ?? 's1';
   const listeners = new Set<() => void>();
   const setAgent = (agent: AgentSummary): void => {
     current = agent;
+    for (const listener of listeners) listener();
+  };
+  const setSession = (sessionId: string | undefined): void => {
+    session = sessionId;
     for (const listener of listeners) listener();
   };
   function Host(): ReactElement {
@@ -141,7 +150,7 @@ function renderPane(options: PaneOptions): PaneHandle {
       >
         <FilesPane
           agent={current}
-          sessionId="s1"
+          sessionId={session}
           refreshKey={0}
           onOpenFile={options.onOpenFile ?? vi.fn()}
           onFilesUnsupported={options.onFilesUnsupported}
@@ -151,7 +160,7 @@ function renderPane(options: PaneOptions): PaneHandle {
       </AgentsContext.Provider>
     );
   }
-  return { ...renderWithUi(<Host />), setAgent };
+  return { ...renderWithUi(<Host />), setAgent, setSession };
 }
 
 afterEach(() => {
@@ -262,6 +271,33 @@ describe('FilesPane', () => {
     });
     expect(FakeXhr.instances[0]?.openUrl).toContain('path=notes.txt');
     expect(FakeXhr.instances[0]?.openUrl).toContain('sessionId=s1');
+  });
+
+  it('never sends a queued drop to another agent or conversation after navigation', async () => {
+    const handlers = defaultHandlers();
+    handlers['GET /api/agents/a2/files/list?dir=uploads'] = { status: 200, body: UPLOAD_LIST };
+    handlers['GET /api/agents/a2/files/list?dir=outputs'] = { status: 200, body: OUTPUT_LIST };
+    const mock = stubApi(handlers);
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const pane = renderPane({ agent: agentWith('off'), sessionId: 's1' });
+    const dropzone = (await screen.findByText(/Drop a file/)).closest('.dropzone');
+    expect(dropzone).not.toBeNull();
+    fireEvent.drop(dropzone as Element, {
+      dataTransfer: { files: [new File(['abc'], 'notes.txt')] },
+    });
+    await waitFor(() => {
+      expect(mock.mock.calls.some(([url]) => String(url) === '/api/agents/a1/start')).toBe(true);
+    });
+    // Navigate to agent B's conversation before the wake resolves.
+    act(() => {
+      pane.setAgent(agentWith('running', 'connected', 'a2'));
+      pane.setSession('s2');
+    });
+    expect(await screen.findByText(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE)).toBeInTheDocument();
+    expect(FakeXhr.instances).toHaveLength(0);
+    expect(mock.mock.calls.some(([url]) => String(url).includes('/api/agents/a2/files?'))).toBe(
+      false,
+    );
   });
 
   it('uploads a drop once the agent is running', async () => {

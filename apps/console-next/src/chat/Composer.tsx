@@ -24,7 +24,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useWakeUpload, WAKE_UPLOAD_COPY } from '../lib/useWakeUpload';
+import { useWakeUpload, WAKE_UPLOAD_COPY, type WakeUploadTarget } from '../lib/useWakeUpload';
 
 export interface ComposerProps {
   agentId: string;
@@ -70,7 +70,6 @@ export function Composer(props: ComposerProps): ReactElement {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wasSendingRef = useRef(false);
-  const pendingSessionRef = useRef<string | undefined>(undefined);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadNote, setUploadNote] = useState<string | null>(null);
@@ -97,10 +96,10 @@ export function Composer(props: ComposerProps): ReactElement {
     }
   };
 
-  const transfer = async (files: File[]): Promise<void> => {
-    // The session the gesture happened in: a later navigation must never
-    // retarget a pending upload to another conversation.
-    const targetSession = pendingSessionRef.current;
+  // The target captured at gesture time: a later navigation must never
+  // retarget a pending upload to another agent or conversation.
+  const transfer = async (files: File[], target: WakeUploadTarget): Promise<void> => {
+    const targetSession = target.sessionId;
     if (targetSession === undefined) {
       setUploadError(NO_SESSION_MESSAGE);
       return;
@@ -109,7 +108,7 @@ export function Composer(props: ComposerProps): ReactElement {
     try {
       for (const file of files) {
         await uploadFile({
-          agentId,
+          agentId: target.agentId,
           path: file.name,
           sessionId: targetSession,
           count: files.length,
@@ -121,7 +120,9 @@ export function Composer(props: ComposerProps): ReactElement {
           },
         });
       }
-      setUploadNote(`${files.length} file${files.length === 1 ? '' : 's'} uploaded to uploads/`);
+      setUploadNote(
+        `${files.length} file${files.length === 1 ? '' : 's'} uploaded to ${target.dir}/`,
+      );
       onUploaded?.();
     } catch (err) {
       setUploadError(mapSessionError(err));
@@ -131,7 +132,7 @@ export function Composer(props: ComposerProps): ReactElement {
   };
 
   const wake = useWakeUpload({
-    agentId,
+    target: { agentId, sessionId, dir: 'uploads' },
     running,
     channelState,
     onUpload: transfer,
@@ -154,7 +155,6 @@ export function Composer(props: ComposerProps): ReactElement {
       setUploadError(FILE_TOO_LARGE_MESSAGE);
       return;
     }
-    pendingSessionRef.current = sessionId;
     wake.request(files);
   };
 

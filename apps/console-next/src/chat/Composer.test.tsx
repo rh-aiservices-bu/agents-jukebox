@@ -4,6 +4,7 @@ import {
 } from '@agents-jukebox/client-logic/sessionApi';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
+import { WAKE_UPLOAD_TARGET_CHANGED_MESSAGE } from '../lib/useWakeUpload';
 import { Composer, type ComposerProps } from './Composer';
 
 class FakeXhr {
@@ -179,6 +180,28 @@ describe('Composer uploads', () => {
     await waitFor(() => {
       expect(FakeXhr.instances).toHaveLength(1);
     });
+  });
+
+  it('never sends a queued attach to another agent or conversation after navigation', async () => {
+    const start = stubStart();
+    const { rerender } = render(
+      <Composer {...props({ agentId: 'a1', sessionId: 's1', running: false })} />,
+    );
+    fireEvent.change(screen.getByLabelText('Attach files'), {
+      target: { files: [file('a.txt')] },
+    });
+    await waitFor(() => {
+      expect(start).toHaveBeenCalledTimes(1);
+    });
+    expect(FakeXhr.instances).toHaveLength(0);
+    // Navigate to agent B's conversation before the wake resolves.
+    rerender(
+      <Composer
+        {...props({ agentId: 'a2', sessionId: 's2', running: true, channelState: 'connected' })}
+      />,
+    );
+    expect(await screen.findByText(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE)).toBeInTheDocument();
+    expect(FakeXhr.instances).toHaveLength(0);
   });
 
   it('posts an attach through the upload route with the session and count', async () => {

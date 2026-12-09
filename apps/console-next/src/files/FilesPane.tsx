@@ -35,7 +35,7 @@ import {
   useState,
 } from 'react';
 import { useAgentsContext } from '../data/agents';
-import { useWakeUpload, WAKE_UPLOAD_COPY } from '../lib/useWakeUpload';
+import { useWakeUpload, WAKE_UPLOAD_COPY, type WakeUploadTarget } from '../lib/useWakeUpload';
 
 export interface FilesPaneProps {
   agent: AgentSummary;
@@ -127,13 +127,15 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
 
   const limits = uploads?.limits ?? outputs?.limits;
 
-  const transfer = async (files: File[]): Promise<void> => {
+  // The target captured at gesture time: a later navigation must never
+  // retarget a pending upload to another agent or conversation.
+  const transfer = async (files: File[], target: WakeUploadTarget): Promise<void> => {
     setBusy(true);
     try {
-      const targetSession = sessionId ?? (await createSession(agentId)).id;
+      const targetSession = target.sessionId ?? (await createSession(target.agentId)).id;
       for (const file of files) {
         await uploadFile({
-          agentId,
+          agentId: target.agentId,
           path: file.name,
           sessionId: targetSession,
           count: files.length,
@@ -145,7 +147,7 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
           },
         });
       }
-      setNote(`${files.length} file${files.length === 1 ? '' : 's'} uploaded to uploads/`);
+      setNote(`${files.length} file${files.length === 1 ? '' : 's'} uploaded to ${target.dir}/`);
       await refreshAgents();
       onUploaded?.();
       setNonce((value) => value + 1);
@@ -157,7 +159,7 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
   };
 
   const wake = useWakeUpload({
-    agentId,
+    target: { agentId, sessionId, dir: 'uploads' },
     running,
     channelState: agent.channelState,
     onUpload: transfer,
