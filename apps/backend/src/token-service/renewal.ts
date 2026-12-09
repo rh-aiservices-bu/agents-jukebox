@@ -41,6 +41,8 @@ export interface TokenRenewerDeps {
   gateway: TokenServiceGateway;
   log: TokenServiceLog;
   renewBeforeMs: number;
+  /** The MAXIMUM wait between passes; the loop shortens it so a wake-up
+   *  lands on the next renewal point (`expiresAt - renewBeforeMs`). */
   pollMs: number;
   now?: () => number; // default Date.now
   stopWaitMs?: number; // default 10_000
@@ -53,12 +55,17 @@ export interface RenewalReport {
 }
 
 export interface TokenRenewer {
-  /** One pass over every connection; never rejects (each is caught). */
+  /** One pass over every connection; never rejects (each is caught). A
+   *  call made while a pass is running is all-skipped and never stands in
+   *  for the real pass (the tracked in-flight promise stays the real one). */
   tick(): Promise<RenewalReport>;
-  /** Immediate first tick + `setInterval(pollMs).unref()`. */
+  /** Immediate first tick, then an unref'd chained wake-up: never more
+   *  than `pollMs` later and shortened to land on the next renewal point,
+   *  so a tick fires no later than the instant `renewBeforeMs` remains. */
   start(): void;
-  /** Clears the interval and awaits the in-flight tick, bounded by
-   *  `stopWaitMs`; the bounded wait is unref'd and cancelled when the tick
+  /** Cancels the pending wake-up and awaits the REAL in-flight tick,
+   *  bounded by `stopWaitMs` (a skipped overlapping poll never stands in
+   *  for it); the bounded wait is unref'd and cancelled when the tick
    *  finishes first, so a clean stop leaves no timer behind. */
   stop(): Promise<void>;
 }
@@ -75,6 +82,8 @@ export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
   const stopWaitMs = deps.stopWaitMs ?? STOP_WAIT_MS_DEFAULT;
   const states = new Map<string, ConnectionState>();
   let running = false;
+  let started = false;
+  let generation = 0;
   let timer: NodeJS.Timeout | undefined;
   let inflight: Promise<RenewalReport> | undefined;
 
@@ -132,15 +141,9 @@ export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
     return targets;
   };
 
+  // The pass itself: the re-entrancy guard lives in `kick`, so ONLY a real
+  // pass is ever assigned to `inflight`.
   const tick = async (): Promise<RenewalReport> => {
-    if (running) {
-      deps.log.info(
-        { connections: deps.connections.length },
-        'token-service: tick skipped (previous tick still running)',
-      );
-      return { delivered: 0, failed: 0, skipped: deps.connections.length };
-    }
-    running = true;
     const report: RenewalReport = { delivered: 0, failed: 0, skipped: 0 };
     try {
       for (const connection of deps.connections) {
@@ -187,31 +190,93 @@ export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
   };
 
   const kick = (): Promise<RenewalReport> => {
+    if (running) {
+      deps.log.info(
+        { connections: deps.connections.length },
+        'token-service: tick skipped (previous tick still running)',
+      );
+      // Deliberately never touches `inflight`: this pass did no work, so
+      // `stop()` must keep draining the real pending one.
+      return Promise.resolve<RenewalReport>({
+        delivered: 0,
+        failed: 0,
+        skipped: deps.connections.length,
+      });
+    }
+    running = true;
     const promise = tick();
     inflight = promise;
-    void promise.finally(() => {
+    const clear = (): void => {
       if (inflight === promise) {
         inflight = undefined;
       }
-    });
+    };
+    void promise.then(clear, clear);
     return promise;
+  };
+
+  /**
+   * The next wake-up, in ms: never more than `pollMs` (the documented poll
+   * cadence, and the retry cadence after a failed delivery) and shortened to
+   * land on the earliest renewal point — `expiresAt - renewBeforeMs` —
+   * whenever that point is nearer. Without the shortening a pass could step
+   * over the point and find the token at (or past) expiry; with it a tick
+   * fires no later than the instant `renewBeforeMs` remains. A connection
+   * that is already due or overdue (a failed delivery keeps its old expiry)
+   * is left to the full `pollMs` retry, never a busy loop.
+   */
+  const nextWaitMs = (): number => {
+    let wait = deps.pollMs;
+    const nowMs = now();
+    for (const connection of deps.connections) {
+      const expiresAt = states.get(connection.name)?.expiresAt;
+      if (expiresAt === undefined) {
+        continue;
+      }
+      const dueIn = expiresAt - deps.renewBeforeMs - nowMs;
+      if (dueIn > 0 && dueIn < wait) {
+        wait = dueIn;
+      }
+    }
+    return wait;
+  };
+
+  /** One chained, unref'd wake-up per running generation. */
+  const schedule = (thisGeneration: number): void => {
+    if (!started || generation !== thisGeneration || timer !== undefined) {
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = undefined;
+      // `tick` never rejects (each connection is caught); rescheduling on
+      // both settlement paths keeps the loop alive even if one ever did.
+      const settled = (): void => {
+        schedule(thisGeneration);
+      };
+      void kick().then(settled, settled);
+    }, nextWaitMs());
+    timer.unref();
   };
 
   return {
     tick: kick,
     start() {
-      if (timer !== undefined) {
+      if (started) {
         return;
       }
-      void kick();
-      timer = setInterval(() => {
-        void kick();
-      }, deps.pollMs);
-      timer.unref();
+      started = true;
+      generation += 1;
+      const thisGeneration = generation;
+      const settled = (): void => {
+        schedule(thisGeneration);
+      };
+      void kick().then(settled, settled);
     },
     async stop() {
+      started = false;
+      generation += 1;
       if (timer !== undefined) {
-        clearInterval(timer);
+        clearTimeout(timer);
         timer = undefined;
       }
       const pending = inflight;

@@ -424,7 +424,7 @@
         "profile": {
           "type": "string",
           "pattern": "^[a-z0-9._-]{1,128}$",
-          "description": "TOKEN_SERVICE_PROVIDER_PROFILE: the OpenShell provider profile id of every instance this service creates (default `github-https`). Must be imported platform-scoped and admit credentialed github.com:443 rules."
+          "description": "TOKEN_SERVICE_PROVIDER_PROFILE: the OpenShell provider profile id of every instance this service creates (default `github-https`). Must be imported platform-scoped, and the gateway must admit the credentialed host(s) its endpoints name (github.com:443 for the shipped profile)."
         },
         "apiBaseUrl": {
           "type": "string",
@@ -435,13 +435,13 @@
           "type": "integer",
           "minimum": 1000,
           "maximum": 600000,
-          "description": "TOKEN_SERVICE_POLL_MS: the renewal poll interval (default 60000). The service refuses to boot outside 1000-600000."
+          "description": "TOKEN_SERVICE_POLL_MS: the maximum wait between renewal passes (default 60000), shortened so a pass lands on the renewal point. The service refuses to boot outside 1000-600000 and when renewBeforeMs is below twice this value."
         },
         "renewBeforeMs": {
           "type": "integer",
           "minimum": 60000,
           "maximum": 3540000,
-          "description": "TOKEN_SERVICE_RENEW_BEFORE_MS: how long before expiry a token is re-minted (default 1200000). Must stay below 3600000 (installation tokens live one hour); the service refuses to boot outside 60000-3540000."
+          "description": "TOKEN_SERVICE_RENEW_BEFORE_MS: how long before expiry a token is re-minted (default 1200000). Must stay below 3600000 (installation tokens live one hour) and at least twice pollMs; the service refuses to boot outside 60000-3540000 or below 2 × pollMs."
         },
         "mintTimeoutMs": {
           "type": "integer",

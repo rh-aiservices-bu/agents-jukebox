@@ -34,7 +34,10 @@ export interface TokenServiceConfig {
   port: number; // PORT, default 8090
   profile: string; // TOKEN_SERVICE_PROVIDER_PROFILE, default github-https
   pollMs: number; // TOKEN_SERVICE_POLL_MS, default 60000, 1000..600000
-  renewBeforeMs: number; // TOKEN_SERVICE_RENEW_BEFORE_MS, default 1200000, 60000..3540000
+  /** TOKEN_SERVICE_RENEW_BEFORE_MS, default 1200000, 60000..3540000 and at
+   *  least 2× `pollMs`: a shorter lead can pass the renewal point between
+   *  two polls and renew only at (or after) expiry. */
+  renewBeforeMs: number;
   mintTimeoutMs: number; // TOKEN_SERVICE_MINT_TIMEOUT_MS, default 10000, 1000..60000
   connections: readonly GitHubAppConnection[]; // 1..16, unique name + provider
   /** name → PEM content, read once at boot from GITHUB_APP_KEY_DIR. */
@@ -384,19 +387,38 @@ export function loadTokenServiceConfig(
   if (!PROVIDER_PATTERN.test(profile)) {
     throw new Error('TOKEN_SERVICE_PROVIDER_PROFILE is not a valid provider name');
   }
+  const pollMs = boundedIntEnv(
+    env,
+    'TOKEN_SERVICE_POLL_MS',
+    POLL_MS_DEFAULT,
+    POLL_MS_MIN,
+    POLL_MS_MAX,
+  );
+  const renewBeforeMs = boundedIntEnv(
+    env,
+    'TOKEN_SERVICE_RENEW_BEFORE_MS',
+    RENEW_BEFORE_MS_DEFAULT,
+    RENEW_BEFORE_MS_MIN,
+    RENEW_BEFORE_MS_MAX,
+  );
+  // A lead shorter than two poll intervals can be stepped over: the token
+  // passes the renewal point between two passes and the next one finds it
+  // already at (or past) expiry. Both values are bounded plain integers by
+  // `boundedIntEnv`, so naming the keys (never the values) is the whole
+  // message. The 60 s floor is `RENEW_BEFORE_MS_MIN` above.
+  if (renewBeforeMs < 2 * pollMs) {
+    throw new Error(
+      'TOKEN_SERVICE_RENEW_BEFORE_MS must be at least twice TOKEN_SERVICE_POLL_MS ' +
+        '(a shorter lead can pass the renewal point between polls and renew only at expiry)',
+    );
+  }
   return {
     gateway: loadGatewayConfig(env),
     apiBaseUrl: loadApiBaseUrl(env),
     port: boundedIntEnv(env, 'PORT', PORT_DEFAULT, 1, 65535),
     profile,
-    pollMs: boundedIntEnv(env, 'TOKEN_SERVICE_POLL_MS', POLL_MS_DEFAULT, POLL_MS_MIN, POLL_MS_MAX),
-    renewBeforeMs: boundedIntEnv(
-      env,
-      'TOKEN_SERVICE_RENEW_BEFORE_MS',
-      RENEW_BEFORE_MS_DEFAULT,
-      RENEW_BEFORE_MS_MIN,
-      RENEW_BEFORE_MS_MAX,
-    ),
+    pollMs,
+    renewBeforeMs,
     mintTimeoutMs: boundedIntEnv(
       env,
       'TOKEN_SERVICE_MINT_TIMEOUT_MS',

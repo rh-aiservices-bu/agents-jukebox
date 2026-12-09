@@ -379,6 +379,28 @@ describe('loadTokenServiceConfig', () => {
     expect(config.mintTimeoutMs).toBe(1000);
   });
 
+  it('rejects a lead shorter than two polls and accepts the 2× boundary', async () => {
+    // Both values are inside their own documented ranges; only the relation
+    // is fatal — a 10-min poll with a 1-min lead steps over the renewal
+    // point and renews at expiry.
+    const rejected = await baseEnv({
+      TOKEN_SERVICE_POLL_MS: '600000',
+      TOKEN_SERVICE_RENEW_BEFORE_MS: '60000',
+    });
+    const message = loudMessage(rejected.env);
+    expect(message).toContain('TOKEN_SERVICE_POLL_MS');
+    expect(message).toContain('TOKEN_SERVICE_RENEW_BEFORE_MS');
+    expect(message).toContain('at least twice');
+
+    const boundary = await baseEnv({
+      TOKEN_SERVICE_POLL_MS: '600000',
+      TOKEN_SERVICE_RENEW_BEFORE_MS: '1200000',
+    });
+    const config = loadTokenServiceConfig(boundary.env);
+    expect(config.pollMs).toBe(600_000);
+    expect(config.renewBeforeMs).toBe(1_200_000);
+  });
+
   it('requires the gateway block and the all-or-none OIDC triple', async () => {
     for (const key of ['OPENSHELL_GATEWAY', 'OPENSHELL_CLIENT_CERT', 'OPENSHELL_CLIENT_KEY']) {
       const { env } = await baseEnv({ [key]: undefined });

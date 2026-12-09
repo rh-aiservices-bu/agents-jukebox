@@ -277,8 +277,8 @@ usage:
 # console API. `false` keeps the rendered object set byte-identical
 # (CONTRIBUTING § Quality gate). Enabling it requires the `github-https` (or
 # `profile`) provider profile imported platform-scoped and the gateway to
-# admit credentialed github.com:443 rules (deployment.md § Credentialed hosts
-# and L4-only rules).
+# admit the credentialed host(s) its endpoints name (github.com:443 for the
+# shipped profile; deployment.md § Credentialed hosts and L4-only rules).
 tokenService:
   enabled: false
   port: 8090
@@ -287,7 +287,8 @@ tokenService:
   apiBaseUrl: https://api.github.com
   # TOKEN_SERVICE_POLL_MS / TOKEN_SERVICE_RENEW_BEFORE_MS /
   # TOKEN_SERVICE_MINT_TIMEOUT_MS (the service refuses to boot outside the
-  # ranges in values.schema.json).
+  # ranges in values.schema.json, and when renewBeforeMs < 2 × pollMs: a
+  # shorter lead could step over the renewal point between polls).
   pollMs: 60000
   renewBeforeMs: 1200000
   mintTimeoutMs: 10000

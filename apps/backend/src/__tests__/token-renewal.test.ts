@@ -542,6 +542,82 @@ describe('createTokenRenewer', () => {
     }
   });
 
+  it('wakes on the renewal point so a 60-min token keeps the full lead', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T);
+      // A valid configuration (25-min lead, 10-min max wait) whose renewal
+      // point (T+35 min) does NOT fall on the poll grid: a plain interval
+      // would next check at T+40 min, 5 min after the point and with only
+      // 20 min left.
+      const ctx = setup({ renewBeforeMs: 1_500_000, pollMs: 600_000, now: () => Date.now() });
+      const renewer = createTokenRenewer(ctx.deps);
+
+      renewer.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.github.calls).toHaveLength(1);
+      const firstExpiry = ctx.github.minted[0]?.expiresAt as number;
+      expect(firstExpiry).toBe(T + HOUR);
+
+      // One minute before the renewal point: not due yet.
+      await vi.advanceTimersByTimeAsync(HOUR - 1_500_000 - 60_000);
+      expect(ctx.github.calls).toHaveLength(1);
+      expect(Date.now()).toBe(T + HOUR - 1_500_000 - 60_000);
+
+      // The wake-up lands ON the renewal point, not on the next grid tick:
+      // the token is replaced while the full lead remains, never later.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ctx.github.calls).toHaveLength(2);
+      expect(Date.now()).toBe(firstExpiry - 1_500_000);
+      expect(firstExpiry - Date.now()).toBeGreaterThanOrEqual(1_500_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stop drains the real renewal after a skipped overlapping poll', async () => {
+    vi.useFakeTimers();
+    try {
+      const entered = deferred<void>();
+      const gate = deferred<void>();
+      let completedUpdates = 0;
+      const ctx = setup({
+        now: () => Date.now(),
+        gateway: {
+          getProvider: async (name) => ({ name, type: 'github-https' }),
+          createProvider: async () => {},
+          updateProvider: async () => {
+            entered.resolve(undefined);
+            await gate.promise;
+            completedUpdates += 1;
+            return { mutationId: 'mutation-1', targets: 0 };
+          },
+        },
+      });
+      const renewer = createTokenRenewer(ctx.deps);
+
+      renewer.start();
+      await entered.promise;
+
+      // The overlapping poll is all-skipped; it must not replace or clear
+      // the tracked in-flight renewal.
+      const skipped = await renewer.tick();
+      expect(skipped).toStrictEqual<RenewalReport>({ delivered: 0, failed: 0, skipped: 1 });
+
+      const stopped = renewer.stop();
+      gate.resolve(undefined);
+      await stopped;
+
+      // The drain waited for the real pass: it completed its delivery.
+      expect(completedUpdates).toBe(1);
+      expect(
+        ctx.log.info.filter((entry) => entry.msg === 'token-service: installation token delivered'),
+      ).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('stop resolves after stopWaitMs even when a tick hangs', async () => {
     const gate = deferred<void>();
     const ctx = setup({

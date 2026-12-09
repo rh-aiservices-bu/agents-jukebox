@@ -66,9 +66,11 @@ existing log scrubber, mints an RS256 App JWT (`jose`, already a dependency)
 and exchanges it at `POST /app/installations/{id}/access_tokens`, then
 delivers the token into one OpenShell provider instance per configured
 connection under the profile's credential-key names, together with
-`credentialExpirationTimes` = GitHub's `expires_at`. It polls every
-`tokenService.pollMs`, re-mints when at most `tokenService.renewBeforeMs`
-remain, and treats each connection independently. The console keeps the
+`credentialExpirationTimes` = GitHub's `expires_at`. It wakes at most
+`tokenService.pollMs` apart (shortened to land on the renewal point), re-mints
+when at most `tokenService.renewBeforeMs` remain — refusing to boot when that
+lead is below twice the poll, so a pass can never step over the point — and
+treats each connection independently. The console keeps the
 **binding** half: an admin registers the instance
 (`POST /api/admin/shared-providers`) and an owner attaches it
 (`PUT /api/agents/:id/shared-providers`), unchanged (ADR-012).

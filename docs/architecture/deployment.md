@@ -573,7 +573,10 @@ token with the log scrubber, mints an RS256 App JWT, exchanges it at
 token into one OpenShell **provider instance** per connection
 (`createProvider` the first time, `updateProvider` in place afterwards) with
 `credentialExpirationTimes` = GitHub's `expires_at`. It re-mints when at most
-`tokenService.renewBeforeMs` remain, polling every `tokenService.pollMs`.
+`tokenService.renewBeforeMs` remain; the loop wakes at most
+`tokenService.pollMs` apart and is shortened to land on that renewal point, so
+the pass that re-mints fires no later than the instant the lead remains (the
+service refuses to boot when the lead is shorter than two polls).
 
 Values (`tokenService.*`):
 
@@ -583,8 +586,8 @@ Values (`tokenService.*`):
 | `port` | `8090` | `PORT`: the container port the `/health` probes use. |
 | `profile` | `github-https` | `TOKEN_SERVICE_PROVIDER_PROFILE`: the OpenShell profile id of every instance the service creates. Must be imported platform-scoped (below). |
 | `apiBaseUrl` | `https://api.github.com` | `GITHUB_API_BASE_URL`: https only, no query/fragment. A GHES path (`https://ghe.example/api/v3`) is preserved; the service refuses to boot otherwise. |
-| `pollMs` | `60000` | `TOKEN_SERVICE_POLL_MS` (1000–600000): the renewal poll. |
-| `renewBeforeMs` | `1200000` | `TOKEN_SERVICE_RENEW_BEFORE_MS` (60000–3540000, strictly below one hour): re-mint when this much remains. |
+| `pollMs` | `60000` | `TOKEN_SERVICE_POLL_MS` (1000–600000): the maximum wait between renewal passes, and at most half `renewBeforeMs` (the service refuses to boot otherwise). |
+| `renewBeforeMs` | `1200000` | `TOKEN_SERVICE_RENEW_BEFORE_MS` (60000–3540000, strictly below one hour, and at least twice `pollMs`): re-mint when this much remains. A shorter lead could pass the renewal point between two passes and renew only at expiry, so the loader fails loud naming both keys. |
 | `mintTimeoutMs` | `10000` | `TOKEN_SERVICE_MINT_TIMEOUT_MS` (1000–60000): the GitHub mint request timeout. |
 | `githubAppSecretName` | `""` | REQUIRED when enabled: the existing Secret holding the Apps' private keys, one key per connection `keyFile`. Mounted by name only, read-only, `defaultMode: 0400`; the value never enters the chart or env. |
 | `keyDir` | `/etc/agents-jukebox-github-apps` | `GITHUB_APP_KEY_DIR`: the mount path of that Secret (the env carries this path only). |
@@ -611,13 +614,15 @@ oc -n "$NS" create secret generic agents-jukebox-github-apps \
 
 Prerequisites (operator):
 
-- the chosen profile (`github-https` by default) is imported
+- the chosen profile (`github-https` by default; the owner-run `github-api`
+  for the REST leg, below) is imported
   **platform-scoped** (`.install.sh profiles`,
   [§ 11. Provider profiles](#11-provider-profiles--profiles)); provider
   creation itself stays the user-only step § 10 points at
   ([`infra/dev-install/providers.md`](../../infra/dev-install/providers.md));
-- the gateway admits the App's credentialed host — for github.com that is
-  the [#212 amendment](#credentialed-hosts-and-l4-only-rules-212): without
+- the gateway admits the App's credentialed host(s) — `github.com` and, for
+  the REST leg, `api.github.com`, per the
+  [#212 amendment](#credentialed-hosts-and-l4-only-rules-212): without
   it every start that attaches the provider answers
   `502 credential_rule_l4_only`, and the live rows are BLOCKED on the
   prerequisite, not a code defect.
@@ -644,6 +649,68 @@ echoes it, with `username=x-access-token`:
 git config --global credential.helper \
   '!f() { echo username=x-access-token; echo "password=$GIT_TOKEN"; }; f'
 ```
+
+**`gh` and the REST API (bearer) — owner-run profile.** The shipped
+`github-https` profile substitutes the token as HTTPS **basic** auth on
+`github.com:443` only (git clone/push). A harness that calls the GitHub REST
+API needs its own profile for `api.github.com:443` with
+`auth_style: bearer`; the same installation token then rides
+`Authorization: Bearer <token>`, which is what `gh` sends for `GH_TOKEN`.
+This profile is **not shipped**: it is owner-run material, imported
+platform-scoped exactly like `github-https`
+(`.install.sh profiles`,
+[§ 11. Provider profiles](#11-provider-profiles--profiles)), and its live
+behaviour is OWED with live row B. Exact content:
+
+```yaml
+id: github-api
+display_name: GitHub REST API (installation token)
+description: "GitHub REST API bearer credential for gh/curl; scoped to api.github.com:443"
+category: source_control
+credentials:
+- name: token
+  description: GitHub App installation token (minted by the token service)
+  env_vars:
+  - GH_TOKEN
+  required: true
+  auth_style: bearer
+  header_name: authorization
+discovery:
+  credentials:
+  - token
+endpoints:
+- host: api.github.com
+  port: 443
+  path: /**
+  protocol: rest
+  access: read-write
+  enforcement: enforce
+  allow_uninspected_credentials: true
+binaries:
+- /usr/bin/curl
+- /usr/local/bin/curl
+- /usr/bin/gh
+- /usr/local/bin/gh
+```
+
+Two constraints on that snippet:
+
+- **One profile for every instance.** `tokenService.profile` is one value
+  for all connections, so a deployment picks one leg: `github-https` (git on
+  `github.com`, basic) **or** `github-api` (REST, bearer). The connection
+  that uses this profile must deliver the token under its env name:
+  `credentialKeys: ["GH_TOKEN"]` (`gh` reads `GH_TOKEN`/`GITHUB_TOKEN`; the
+  git-over-HTTPS helper above stays on `github-https`). Serving both legs
+  from one token service would need a second profile and a second
+  deployment — not supported here; live row B records which recipe worked.
+- **`binaries` name the processes that open the connection**, and they are
+  checked against the sandbox image: the `curl` paths above are the ones the
+  shipped `github-https` already lists; if the API leg runs through `gh`,
+  list the harness image's real `gh` path (confirm it in a sandbox with
+  `readlink -f "$(command -v gh)"`) — a profile is binary-, host- and
+  path-scoped, so a glob on an entry-point script never matches. The gateway
+  must also admit the credentialed `api.github.com:443` rule (the #212
+  amendment above).
 
 Removal and revocation: drop the connection from `tokenService.connections`
 and roll the Deployment (the config is boot-fixed). Renewals stop; the last
