@@ -10,7 +10,7 @@ gate passed**). `main` carries tag **`v0.9.0`** (the release merge of `dev`
 `aj-dev` runs the dev console image `dev-3cc0e16@sha256:2c42c73f…` (superseded
 in-session by `dev-5bfe3355` for #388).
 
-## Now — M34 closed, M37 wave 1
+## Now — M34 and M37 closed
 
 - **M34 — closed** (milestone 38, 7/7). #514 fixed the save-point push
   egress: git's HTTPS helper (`git-remote-http`, matched by its resolved real
@@ -32,7 +32,8 @@ in-session by `dev-5bfe3355` for #388).
   round-trips on ocbox and hmbox; a live idle sweep stopped the past-due
   agent with `stopped 1` and the row reached `off`/`idle` (#510). #509
   (pre-pull DaemonSet) is the one **OWED** row — no fresh node on `aj-dev`
-  to measure cold pulls; it stays open (PR #540).
+  to measure cold pulls; the DaemonSet merged as PR #540 and the issue is
+  closed with the cold row recorded as OWED, not passed.
 
 ## 0.9.0 — the stable step
 
