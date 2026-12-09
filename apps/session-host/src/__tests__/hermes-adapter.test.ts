@@ -2,6 +2,7 @@ import type { SessionEventDraft } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 
 import type { AcpPermissionRequest, AdapterMessage } from '../adapters/adapter.js';
+import { ClaudeCodeAdapter } from '../adapters/claude.js';
 import { CodexAdapter } from '../adapters/codex.js';
 import { selectAdapter } from '../adapters/factory.js';
 import { HermesAdapter } from '../adapters/hermes.js';
@@ -174,15 +175,16 @@ describe('HermesAdapter (#378)', () => {
     }
   });
 
-  it('selectAdapter picks Hermes for hmbox, Codex for cxbox, Qwen for qcbox and OpenCode for the rest', () => {
+  it('selectAdapter picks Hermes for hmbox, Codex for cxbox, Claude Code for ccbox, Qwen for qcbox and OpenCode for the rest', () => {
     const options = {
       nextHostEventId: () => 'host-1',
       emit: (_events: SessionEventDraft[]) => undefined,
     };
     expect(selectAdapter('hmbox', options)).toBeInstanceOf(HermesAdapter);
     expect(selectAdapter('cxbox', options)).toBeInstanceOf(CodexAdapter);
+    expect(selectAdapter('ccbox', options)).toBeInstanceOf(ClaudeCodeAdapter);
     expect(selectAdapter('qcbox', options)).toBeInstanceOf(QwenAdapter);
-    for (const key of ['ccbox', 'ocbox', 'ompbox'] as const) {
+    for (const key of ['ocbox', 'ompbox'] as const) {
       expect(selectAdapter(key, options), key).toBeInstanceOf(OpenCodeAdapter);
     }
   });

@@ -2134,6 +2134,16 @@ describe('ACP authenticate (#384)', () => {
     }
   });
 
+  it('sends no authenticate for ccbox (the Claude Code adapter declares none)', async () => {
+    const harness = await startHost('full', { harness: 'ccbox' });
+    try {
+      await createSession(harness);
+      expect(await handshake(harness.home)).toEqual(['initialize', 'session/new']);
+    } finally {
+      await harness.stop();
+    }
+  });
+
   it('sends no authenticate for qcbox (qwen has only the env-var openai method)', async () => {
     const harness = await startHost('full', { harness: 'qcbox' });
     try {
