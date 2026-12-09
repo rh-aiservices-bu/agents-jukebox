@@ -19,17 +19,17 @@ export function Dock({ panel, onPanel, onClose, children }: DockProps): ReactEle
   const [width, setWidth] = useState(380);
   const dragging = useRef(false);
 
-  const onPointerDown = (event: PointerEvent<HTMLDivElement>): void => {
+  const onPointerDown = (event: PointerEvent<HTMLButtonElement>): void => {
     dragging.current = true;
     event.currentTarget.setPointerCapture(event.pointerId);
   };
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
+  const onPointerMove = (event: PointerEvent<HTMLButtonElement>): void => {
     if (!dragging.current) return;
     const max = Math.max(MIN_WIDTH, Math.round(window.innerWidth * 0.6));
     const next = Math.min(Math.max(MIN_WIDTH, window.innerWidth - event.clientX), max);
     setWidth(next);
   };
-  const onPointerUp = (event: PointerEvent<HTMLDivElement>): void => {
+  const onPointerUp = (event: PointerEvent<HTMLButtonElement>): void => {
     dragging.current = false;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);

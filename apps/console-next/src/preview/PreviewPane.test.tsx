@@ -173,7 +173,7 @@ describe('PreviewPane renderers', () => {
     const mock = installFetch({ 'report.html': { body: '<p>x</p>' } });
     const onStart = vi.fn(async () => undefined);
     renderPane({
-      agent: agentWith('stopped'),
+      agent: agentWith('off'),
       file: { dir: 'outputs', name: 'report.html' },
       onStart,
     });

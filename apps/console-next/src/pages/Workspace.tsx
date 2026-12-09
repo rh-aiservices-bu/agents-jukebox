@@ -24,6 +24,7 @@ import { FilesPane } from '../files/FilesPane';
 import { minutesUntil, statusLabel } from '../lib/format';
 import { sessionTitle, viewsFor } from '../lib/grouping';
 import { type PreviewFile, PreviewPane } from '../preview/PreviewPane';
+import { AgentSettings } from '../settings/AgentSettings';
 import { useUi } from '../settings/UiProvider';
 import { TerminalView } from '../term/TerminalView';
 
@@ -262,20 +263,7 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
           aria-label={view === 'terminal' ? 'Terminal' : 'Conversation'}
         >
           {view === 'settings' ? (
-            <div className="chat">
-              <div className="messages">
-                <h2 className="workspace-title">Settings</h2>
-                <p className="muted">
-                  Sharing, credentials, configuration, save points and deletion stay in the classic
-                  console.
-                </p>
-                <p>
-                  <a className="btn btn-quiet btn-small" href={`/agents/${agentId}`}>
-                    More settings in the classic console
-                  </a>
-                </p>
-              </div>
-            </div>
+            <AgentSettings agent={agent} />
           ) : view === 'terminal' && views.includes('terminal') ? (
             <TerminalView agent={agent} />
           ) : views.includes('chat') ? (

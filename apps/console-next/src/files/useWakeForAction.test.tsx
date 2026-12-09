@@ -101,7 +101,7 @@ describe('useWakeForAction', () => {
     const onRun = vi.fn();
     const { rerender } = render(
       <Harness
-        agent={agentWith('stopped')}
+        agent={agentWith('off')}
         sessionId="s1"
         start={start}
         create={create}
@@ -153,7 +153,7 @@ describe('useWakeForAction', () => {
     const onError = vi.fn();
     render(
       <Harness
-        agent={agentWith('stopped')}
+        agent={agentWith('off')}
         sessionId="s1"
         start={start}
         refresh={refresh}

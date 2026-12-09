@@ -225,7 +225,7 @@ describe('FilesPane', () => {
 
   it('never queries a stopped agent on open, and Start is explicit', async () => {
     const mock = stubApi(defaultHandlers());
-    renderPane({ agent: agentWith('stopped') });
+    renderPane({ agent: agentWith('off') });
     expect(await screen.findByText(/Agent is stopped/)).toBeInTheDocument();
     expect(mock.mock.calls.some(([url]) => String(url).includes('/files/list'))).toBe(false);
 
@@ -240,7 +240,7 @@ describe('FilesPane', () => {
     vi.useFakeTimers();
     const mock = stubApi(defaultHandlers());
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
-    const pane = renderPane({ agent: agentWith('stopped') });
+    const pane = renderPane({ agent: agentWith('off') });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
