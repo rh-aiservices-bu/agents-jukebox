@@ -43,14 +43,19 @@ ADR-015 (the event vocabulary).
    read from `TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH`, never a chart value, DB
    row or log line. Both sides are `sha256`-hashed and compared with
    `timingSafeEqual` (no length oracle). The scheme is recognized only when
-   configured; a wrong/absent token is 401. A new exact-match
-   `CHANNEL_SERVICE_ROUTES` table beside `BEARER_API_ROUTES`; a request on
-   any other route (or an encoded/unmatched path) is 403
-   `route_not_delegable`. The table is also a positive requirement: a
-   session-cookie request (owner, stranger or administrator) on a
-   `CHANNEL_SERVICE_ROUTES` route answers 403 `route_not_delegable` after
-   the session is verified (an anonymous request stays 401), so only the
-   service principal reaches the three handlers. The channel branch runs
+   configured; a wrong/absent token is 401. The allow-list is the MATCHED
+   route's own registration flag (`config.channelService: true` on the three
+   service routes), never request path text: find-my-way decodes
+   percent-escapes before matching, so an encoded alias can only be judged
+   by the route it actually dispatches. A request on any route without the
+   flag (a 404 included) is 403 `route_not_delegable`. The flag is also a
+   positive requirement: a session-cookie request (owner, stranger or
+   administrator) on a flagged route answers 403 `route_not_delegable`
+   after the session is verified (an anonymous request stays 401), so only
+   the service principal reaches the three handlers. Fastify's auto HEAD
+   sibling for the two GET routes carries the same flag, so the gate
+   refuses HEAD with 405 `method_not_allowed` and a HEAD can never run the
+   feed read (which advances the per-link cursor). The channel branch runs
    before the cookie path and the Origin rule; it never upserts a user and
    never marks a request `delegatedUnsafe`.
 2. **Principal.** `{sub: 'service:telegram-channel', username:
@@ -134,6 +139,28 @@ lands): migration 047 (`channel_approval_nonces`, `channel_receipts`), the
 three content routes, the mode gate (`403 channel_mode_notifications`), the
 bot's message/event loop and keyboards, the L9 live rows, and a second
 security review for content egress.
+
+## Amendment 2026-12-08 (acceptance gate-1) — route identity, not path text
+
+The first implementation keyed the service allow-list on an exact
+`"METHOD <route pattern>"` table *and* on the raw and percent-decoded paths
+being identical. find-my-way decodes unreserved percent-escapes before
+matching, so `…/%66eed` (or `link%2Dstatus`) dispatched the service handler
+while the path-text check saw a non-matching spelling; Fastify's automatic
+HEAD sibling for the two GET routes also ran the GET handler for a cookie
+principal because the method key (`HEAD …`) was not in the table — on the
+feed that advanced the poller cursor with no response body.
+
+The gate now keys only on the matched route's own
+`config.channelService: true` flag (`auth/plugin.ts` reads
+`request.routeOptions.config`), the same flag both deny directions (service
+credential on an unflagged route, cookie/bearer on a flagged one), and it
+refuses HEAD with 405 `method_not_allowed` whenever the matched route
+carries the flag — Fastify's auto HEAD sibling inherits it, so a HEAD can
+never run the feed read. Tests: the owner/stranger/admin cookie matrix on
+all three routes for the plain path and a per-segment percent-encoded
+alias; HEAD refused 405 with the feed cursor proven unadvanced; the service
+credential admitted through the same aliases; anonymous 401.
 
 ## References
 

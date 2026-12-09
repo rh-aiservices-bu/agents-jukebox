@@ -997,12 +997,16 @@ amendment; realm setup in
   A **third principal** exists for the Telegram channel (#390): the bot
   presents `Authorization: Jukebox-Channel <token>` (≥43 characters from a
   mounted Secret, `sha256`-compared with `timingSafeEqual`) and may reach
-  only the three `CHANNEL_SERVICE_ROUTES`; its principal is
-  `service:telegram-channel` with `via: 'telegram-channel'`, it is never an
-  administrator, never upserted into `users`, and the backend resolves the
-  acting user from the link row on every request. An off-list route answers
-  403 `route_not_delegable`; a wrong token 401. ADR-019 records the threats
-  and residuals.
+  only the three service routes whose registration carries
+  `config.channelService` — matched by route identity, never path text, so
+  a percent-encoded alias is the same route; Fastify's auto HEAD sibling
+  inherits the flag, so the gate refuses HEAD 405 and it cannot advance the
+  feed cursor. Its
+  principal is `service:telegram-channel` with `via: 'telegram-channel'`,
+  it is never an administrator, never upserted into `users`, and the
+  backend resolves the acting user from the link row on every request. An
+  off-list route answers 403 `route_not_delegable`; a wrong token 401.
+  ADR-019 records the threats and residuals.
 - **Websocket** — a shared, single-use, 30 s ticket store: PostgreSQL
   `term_tickets` (migration `016`, `db/stores/term-ticket-store.ts` behind
   `auth/tickets.ts`), so a mint on any replica is consumed on any other and

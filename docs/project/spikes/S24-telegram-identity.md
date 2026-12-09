@@ -410,7 +410,11 @@ The three candidate surfaces:
   exact-match table beside `BEARER_API_ROUTES` in
   `apps/backend/src/auth/plugin.ts:42-50`, checked on the same
   raw/decoded/matched-route triple as the bearer branch
-  (`:252-300`). Any other route answers `403 route_not_delegable`. The
+  (`:252-300`). Any other route answers `403 route_not_delegable`.
+  [Implementation note 2026-12-08 (acceptance gate-1): shipped as the
+  matched route's own `config.channelService` flag instead of the
+  path-text triple, and the gate refuses HEAD 405 by that flag — see
+  ADR-019's 2026-12-08 amendment.] The
   branch returns before the cookie and Origin code, exactly as the
   bearer branch does (`:289-322`), because the bot has no ambient
   credential; the Origin rule stays for cookie routes (`:361-370`).

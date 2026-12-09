@@ -54,8 +54,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `turn_finished` are posted — ids, the agent name and a console URL, never
   conversation content: the console writes a content-free projection in the
   same transaction as the event and the bot reads it from a reviewed
-  service route (`Authorization: Jukebox-Channel`, an exact-match
-  allow-list beside the delegated-bearer one, never admin). Off by default
+  service route (`Authorization: Jukebox-Channel`, a route-level allow-list
+  flag matched by route identity — percent-encoded aliases included, HEAD
+  refused — never admin). Off by default
   (`channels.telegram.enabled`, `mode: notifications` only); the bot is a
   second entrypoint of the console image, a singleton with no Service, no
   DB and no ServiceAccount token; both tokens live in one existing Secret.

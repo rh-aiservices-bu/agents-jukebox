@@ -352,9 +352,10 @@ export interface CreateAppOptions {
   };
   // #390 — the Telegram notifications channel. Present = the eight channel
   // routes register (five owner/cookie routes and three service routes);
-  // absent = they stay off (404), the default for every existing app. The
-  // service routes are reachable only through the auth gate's
-  // CHANNEL_SERVICE_ROUTES allow-list.
+  // absent = they stay off (404), the default for every existing app. Each
+  // service registration carries `config.channelService: true`; the auth
+  // gate admits only the platform service credential on a route with that
+  // flag (matched by route identity, not path text).
   channels?: { telegram?: TelegramChannelDeps };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.

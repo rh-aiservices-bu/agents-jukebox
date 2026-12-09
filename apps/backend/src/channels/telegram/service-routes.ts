@@ -1,7 +1,8 @@
 // The three service routes of the Telegram notifications channel (#390, M28
-// 28.5; ADR-019). No agent gate here: the auth gate admits only the
-// `CHANNEL_SERVICE_ROUTES` allow-list with the platform service credential,
-// and the backend resolves the acting user from the link row on every
+// 28.5; ADR-019). No agent gate here: each registration carries
+// `config.channelService` — the auth gate's allow-list, matched by route
+// identity — so the platform service credential is admitted on these routes
+// only, and the backend resolves the acting user from the link row on every
 // request.
 //
 // The service claim's authorization order (the owner-only rule, without
@@ -56,12 +57,18 @@ export function registerTelegramServiceRoutes(
   app: FastifyInstance,
   deps: TelegramServiceRouteDeps,
 ): void {
+  // #390 gate-1 — `channelService: true` is the auth gate's allow-list,
+  // matched on route identity (never path text). The GET registrations keep
+  // Fastify's auto HEAD sibling so the gate sees the matched route and
+  // refuses HEAD with 405: a HEAD would otherwise run the GET handler
+  // without a body — for the feed that advances the per-link cursor.
+  //
   // 1. The bot's DM-forwarded claim: claim the code for the sending account.
   app.post<{ Body: unknown }>(
     '/api/channels/telegram/service/link-claims',
     {
       errorHandler: channelRouteErrorHandler,
-      config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+      config: { channelService: true, rateLimit: { max: 10, timeWindow: 60_000 } },
     },
     async (req, reply) => {
       const v = parseLinkClaimBody(req.body);
@@ -109,7 +116,7 @@ export function registerTelegramServiceRoutes(
     '/api/channels/telegram/service/link-status',
     {
       errorHandler: channelRouteErrorHandler,
-      config: { rateLimit: { max: 30, timeWindow: 60_000 } },
+      config: { channelService: true, rateLimit: { max: 30, timeWindow: 60_000 } },
     },
     async (req, reply) => {
       const v = parseLinkStatusQuery(req.query);
@@ -127,7 +134,7 @@ export function registerTelegramServiceRoutes(
     '/api/channels/telegram/service/feed',
     {
       errorHandler: channelRouteErrorHandler,
-      config: { rateLimit: { max: 60, timeWindow: 60_000 } },
+      config: { channelService: true, rateLimit: { max: 60, timeWindow: 60_000 } },
     },
     async (req, reply) => {
       const v = parseFeedLimit(req.query);

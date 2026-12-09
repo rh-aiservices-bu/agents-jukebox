@@ -51,17 +51,6 @@ export const BEARER_API_ROUTES: Readonly<Record<string, true>> = {
   'POST /api/agents/:id/start': true,
 };
 
-/** #390 — the only routes the Telegram channel service credential may
- *  reach, keyed `"METHOD <matched route pattern>"`. A reviewed code change
- *  is the only way a route becomes reachable by the bot; anything else
- *  answers 403 `route_not_delegable`. The principal is never an
- *  administrator (`via` is set) and resolves the linked user itself. */
-export const CHANNEL_SERVICE_ROUTES: Readonly<Record<string, true>> = {
-  'POST /api/channels/telegram/service/link-claims': true,
-  'GET /api/channels/telegram/service/link-status': true,
-  'GET /api/channels/telegram/service/feed': true,
-};
-
 /** Parses `Authorization: Bearer …`. `present` distinguishes "no bearer
  *  scheme" (the cookie path is unchanged) from a bearer request whose token
  *  is empty (which fails verification and answers 401). */
@@ -101,6 +90,14 @@ function readChannelHeader(header: string | string[] | undefined): {
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
+/** #390 gate-1 — Fastify auto-registers HEAD for GET routes. The service
+ *  routes are GET/POST only, and a HEAD on a GET route would run the
+ *  handler (for the feed: advance the per-link cursor) with no body
+ *  returned, so the gate refuses it by route identity. */
+const HEAD_NOT_ALLOWED = {
+  error: { code: 'method_not_allowed', message: 'this route does not serve HEAD' },
+};
+
 /** #113 — the optional third argument of `authenticate`: a document
  *  navigation gets a 302 to the sign-in route instead of the raw 401 JSON
  *  (the proxied app's tabs are plain browser navigations). `/api` callers
@@ -124,6 +121,14 @@ function isNavigationRequest(request: FastifyRequest): boolean {
 }
 
 declare module 'fastify' {
+  interface FastifyContextConfig {
+    /** #390 — set by the three Telegram channel service route registrations
+     *  (`channels/telegram/service-routes.ts`). The auth gate keys the
+     *  channel-service allow-list on the MATCHED route's flag — route
+     *  identity, never request path text — so an alias the router decodes
+     *  cannot sidestep the check. Absent on every other route and on 404s. */
+    channelService?: boolean;
+  }
   interface FastifyInstance {
     authenticate: (
       request: FastifyRequest,
@@ -269,6 +274,13 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       normalizedPath = rawPath;
     }
     const routeUrl = request.routeOptions?.url;
+    // #390 gate-1 — the channel-service allow-list is the MATCHED route's
+    // own registration flag, never the request path text: find-my-way
+    // decodes percent-escapes before matching, so an encoded alias
+    // (`…/%66eed`, `link%2Dstatus`) dispatches the same route and must be
+    // judged by identity. A 404 has no route config and is never a service
+    // route.
+    const channelServiceRoute = request.routeOptions?.config?.channelService === true;
 
     const isApi =
       isApiPath(rawPath) ||
@@ -291,8 +303,11 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
 
     // #390 — the Telegram channel service principal. Load-bearing order
     // (mirrors the bearer branch below): verify first (401), then the
-    // exact-match allow-list on the SAME raw/decoded/matched-route triple
-    // (403 `route_not_delegable`). The branch returns BEFORE the cookie path
+    // matched-route allow-list — the route's own `channelService`
+    // registration flag (403 `route_not_delegable`), so every path spelling
+    // the router resolves to the route (percent-encoded aliases included)
+    // and every other route (a 404 included) are judged by identity rather
+    // than path text. The branch returns BEFORE the cookie path
     // and the Origin rule (a bot has no ambient credential and no browser
     // Origin), never upserts a user, and never marks the request
     // `delegatedUnsafe` (the handlers' strict body parsers reject unknown
@@ -308,17 +323,17 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
         reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
         return;
       }
-      const reachable =
-        routeUrl !== undefined &&
-        rawPath === decodedPath &&
-        CHANNEL_SERVICE_ROUTES[`${request.method} ${routeUrl}`] === true;
-      if (!reachable) {
+      if (!channelServiceRoute) {
         reply.code(403).send({
           error: {
             code: 'route_not_delegable',
             message: 'this route is not available to this service credential',
           },
         });
+        return;
+      }
+      if (request.method === 'HEAD') {
+        reply.code(405).header('allow', 'GET').send(HEAD_NOT_ALLOWED);
         return;
       }
       request.user = {
@@ -435,16 +450,21 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       // take `userSub` from the service principal and treat the asserted
       // Telegram id as theirs, so a signed-in user must not read the feed,
       // poll another user's link status or spend a code. Placed after
-      // `authenticate` so an anonymous request keeps its 401; the same
-      // exact-match triple as the channel branch below the public check, so
-      // an encoded or absolute-form target never matches a service route
-      // here. `route_not_delegable` is this gate's one refusal body for
-      // both directions of the credential/allow-list mismatch.
-      const serviceOnly =
-        routeUrl !== undefined &&
-        rawPath === decodedPath &&
-        CHANNEL_SERVICE_ROUTES[`${request.method} ${routeUrl}`] === true;
-      if (serviceOnly) {
+      // `authenticate` so an anonymous request keeps its 401. The allow-list
+      // is the matched route's own `channelService` registration flag, so a
+      // percent-encoded alias the router decodes (`…/%66eed`,
+      // `link%2Dstatus`) is refused exactly like the plain path — path text
+      // is never the authority. HEAD is refused first (405): the GET
+      // registrations keep Fastify's auto HEAD sibling, whose matched route
+      // carries the same flag, and running the feed read for a HEAD would
+      // advance the poller cursor with no body. `route_not_delegable` is
+      // this gate's one refusal body for both directions of the
+      // credential/allow-list mismatch.
+      if (channelServiceRoute) {
+        if (request.method === 'HEAD') {
+          reply.code(405).header('allow', 'GET').send(HEAD_NOT_ALLOWED);
+          return;
+        }
         reply.code(403).send({
           error: {
             code: 'route_not_delegable',

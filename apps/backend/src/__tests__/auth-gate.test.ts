@@ -797,6 +797,22 @@ describe('telegram channel service authentication (#390)', () => {
     return { app, agentA, agentB, channelStore };
   }
 
+  /** Percent-encode the first character of every path segment and one
+   *  hyphen: aliases find-my-way decodes before matching the same route
+   *  (the gate-1 bypass class). */
+  function encodedAlias(url: string): string {
+    const [path = '', query] = url.split('?');
+    const alias = path
+      .split('/')
+      .map((segment) => {
+        if (segment.length === 0) return segment;
+        const head = `%${segment.charCodeAt(0).toString(16)}`;
+        return head + segment.slice(1).replace('-', '%2D');
+      })
+      .join('/');
+    return query === undefined ? alias : `${alias}?${query}`;
+  }
+
   it('a session cookie never reaches a service route, whatever the role', async () => {
     const auth = await channelAuth();
     const { app } = await channelApp(auth);
@@ -806,7 +822,7 @@ describe('telegram channel service authentication (#390)', () => {
         ['stranger', STRANGER],
         ['admin', TEST_ADMIN],
       ] as const;
-      const cases: InjectOptions[] = [
+      const cases: Array<InjectOptions & { url: string }> = [
         { method: 'GET', url: '/api/channels/telegram/service/feed' },
         {
           method: 'GET',
@@ -821,11 +837,22 @@ describe('telegram channel service authentication (#390)', () => {
       for (const [label, principal] of principals) {
         const session = withSession(app, principal);
         for (const opts of cases) {
-          const res = await session(opts);
-          expect(res.statusCode, `${label} ${opts.method} ${opts.url}`).toBe(403);
-          expect(res.json().error.code, `${label} ${opts.method} ${opts.url}`).toBe(
-            'route_not_delegable',
-          );
+          for (const url of [opts.url, encodedAlias(opts.url)]) {
+            const res = await session({ ...opts, url });
+            expect(res.statusCode, `${label} ${opts.method} ${url}`).toBe(403);
+            expect(res.json().error.code, `${label} ${opts.method} ${url}`).toBe(
+              'route_not_delegable',
+            );
+          }
+          // gate-1 — HEAD must never run a service handler: the GET
+          // routes' auto HEAD sibling carries the same `channelService`
+          // flag, so the gate refuses it 405 and the feed read cannot
+          // advance the cursor. The POST route has no HEAD route at all,
+          // so it falls through to the 404 handler.
+          for (const url of [opts.url, encodedAlias(opts.url)]) {
+            const head = await session({ method: 'HEAD', url });
+            expect(head.statusCode, `${label} HEAD ${url}`).toBe(opts.method === 'GET' ? 405 : 404);
+          }
         }
       }
 
@@ -841,34 +868,44 @@ describe('telegram channel service authentication (#390)', () => {
     }
   });
 
-  it('reaches every allow-listed handler with the service credential', async () => {
+  it('reaches every allow-listed handler with the service credential, aliases included', async () => {
     const auth = await channelAuth();
     const { app } = await channelApp(auth);
     try {
-      const feed = await app.inject({
-        method: 'GET',
-        url: '/api/channels/telegram/service/feed',
-        headers: channelHeaders,
-      });
-      expect(feed.statusCode).toBe(200);
-      expect(feed.json()).toEqual({ chats: [] });
+      const feedPaths = [
+        '/api/channels/telegram/service/feed',
+        encodedAlias('/api/channels/telegram/service/feed'),
+      ];
+      for (const url of feedPaths) {
+        const feed = await app.inject({ method: 'GET', url, headers: channelHeaders });
+        expect(feed.statusCode, url).toBe(200);
+        expect(feed.json()).toEqual({ chats: [] });
+      }
 
-      const status = await app.inject({
-        method: 'GET',
-        url: '/api/channels/telegram/service/link-status?telegramUserId=12345',
-        headers: channelHeaders,
-      });
-      expect(status.statusCode).toBe(200);
-      expect(status.json()).toEqual({ pending: false, linked: false });
+      const statusPaths = [
+        '/api/channels/telegram/service/link-status?telegramUserId=12345',
+        encodedAlias('/api/channels/telegram/service/link-status?telegramUserId=12345'),
+      ];
+      for (const url of statusPaths) {
+        const status = await app.inject({ method: 'GET', url, headers: channelHeaders });
+        expect(status.statusCode, url).toBe(200);
+        expect(status.json()).toEqual({ pending: false, linked: false });
+      }
 
-      const claim = await app.inject({
-        method: 'POST',
-        url: '/api/channels/telegram/service/link-claims',
-        headers: channelHeaders,
-        payload: { telegramUserId: '12345', code: 'ABCDEFGH1K' },
-      });
-      expect(claim.statusCode).toBe(404);
-      expect(claim.json().error.code).toBe('link_code_not_found');
+      const claimPaths = [
+        '/api/channels/telegram/service/link-claims',
+        encodedAlias('/api/channels/telegram/service/link-claims'),
+      ];
+      for (const url of claimPaths) {
+        const claim = await app.inject({
+          method: 'POST',
+          url,
+          headers: channelHeaders,
+          payload: { telegramUserId: '12345', code: 'ABCDEFGH1K' },
+        });
+        expect(claim.statusCode, url).toBe(404);
+        expect(claim.json().error.code).toBe('link_code_not_found');
+      }
     } finally {
       await app.close();
     }
@@ -894,11 +931,22 @@ describe('telegram channel service authentication (#390)', () => {
     const auth = await channelAuth();
     const { app } = await channelApp(auth);
     try {
-      const absent = await app.inject({
-        method: 'GET',
-        url: '/api/channels/telegram/service/feed',
-      });
-      expect(absent.statusCode).toBe(401);
+      const anonymous: Array<{ method: 'GET' | 'POST'; url: string }> = [
+        { method: 'GET', url: '/api/channels/telegram/service/feed' },
+        { method: 'GET', url: encodedAlias('/api/channels/telegram/service/feed') },
+        { method: 'GET', url: '/api/channels/telegram/service/link-status?telegramUserId=12345' },
+        { method: 'POST', url: '/api/channels/telegram/service/link-claims' },
+      ];
+      for (const { method, url } of anonymous) {
+        const absent = await app.inject({
+          method,
+          url,
+          ...(method === 'POST'
+            ? { payload: { telegramUserId: '12345', code: 'ABCDEFGH1K' } }
+            : {}),
+        });
+        expect(absent.statusCode, `${method} ${url}`).toBe(401);
+      }
 
       const empty = await app.inject({
         method: 'GET',
@@ -938,17 +986,60 @@ describe('telegram channel service authentication (#390)', () => {
     }
   });
 
-  it('an encoded service path answers 403', async () => {
+  it('HEAD never runs a service handler: the feed cursor cannot advance', async () => {
     const auth = await channelAuth();
-    const { app } = await channelApp(auth);
+    const { app, agentA, channelStore } = await channelApp(auth);
     try {
-      const res = await app.inject({
-        method: 'GET',
-        url: '/api/channels/telegram/service/%66eed',
+      channelStore.seedAgent(agentA.id, 'Agent A');
+      const notificationId = channelStore.seedNotification({
+        agentId: agentA.id,
+        sessionId: 'session-1',
+        kind: 'turn_finished',
+      });
+      await channelStore.mintLinkCode({
+        agentId: agentA.id,
+        userSub: OWNER.sub,
+        codeHash: 'head-cursor-code-hash',
+        ttlSeconds: 600,
+      });
+      const claimed = await channelStore.claimLinkCode({
+        codeHash: 'head-cursor-code-hash',
+        telegramUserId: '424242',
+        telegramUsername: 'alice_tg',
+      });
+      expect(claimed.outcome).toBe('claimed');
+      if (claimed.outcome !== 'claimed') throw new Error('fixture: claim failed');
+      const confirmed = await channelStore.confirmClaim({
+        claimId: claimed.claimId,
+        agentId: agentA.id,
+        userSub: OWNER.sub,
+      });
+      expect(confirmed.outcome).toBe('confirmed');
+
+      const feedUrl = encodedAlias('/api/channels/telegram/service/feed');
+      // gate-1 — a signed-in owner: the old method-keyed guard let HEAD
+      // through and the auto HEAD sibling ran the feed read, advancing the
+      // cursor with no body returned. The matched route's flag now refuses
+      // it 405 for every principal.
+      const ownerHead = await withSession(app, OWNER)({ method: 'HEAD', url: feedUrl });
+      expect(ownerHead.statusCode).toBe(405);
+      const tokenHead = await app.inject({
+        method: 'HEAD',
+        url: feedUrl,
         headers: channelHeaders,
       });
-      expect(res.statusCode).toBe(403);
-      expect(res.json().error.code).toBe('route_not_delegable');
+      expect(tokenHead.statusCode).toBe(405);
+      // The cursor is still 0: this first real GET is what delivers the item.
+      const feed = await app.inject({ method: 'GET', url: feedUrl, headers: channelHeaders });
+      expect(feed.statusCode).toBe(200);
+      const chats = feed.json().chats as Array<{
+        telegramUserId: string;
+        cursor: string;
+        items: unknown[];
+      }>;
+      expect(chats).toHaveLength(1);
+      expect(chats[0]).toMatchObject({ telegramUserId: '424242', cursor: notificationId });
+      expect(chats[0]?.items).toHaveLength(1);
     } finally {
       await app.close();
     }

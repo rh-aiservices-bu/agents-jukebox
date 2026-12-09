@@ -61,7 +61,8 @@ ignored. With the two settings unset the bearer path is off: every
 configured with `TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH` (chart
 `channels.telegram.enabled`), the Telegram bot authenticates with
 `Authorization: Jukebox-Channel <token>` on exactly three reviewed service
-routes (`CHANNEL_SERVICE_ROUTES` in `auth/plugin.ts`):
+routes (each registration carries `config.channelService: true`; the gate
+matches the route, never the request path text):
 
 | Route | What the bot can do |
 |---|---|
@@ -74,13 +75,19 @@ existing Secret `channels.telegram.existingSecret` / `serviceTokenKey`; both
 sides `sha256`-hash it and compare with `timingSafeEqual`, so there is no
 length oracle and no credential value in a chart value, a database row or a
 log line. A wrong or absent token answers 401 `unauthenticated`; a valid
-token on any other route — a 404, an encoded path the router still matches,
-or even the channel's own cookie routes — answers 403 `route_not_delegable`.
-The rule holds in the other direction too: a session cookie (owner,
-stranger or administrator alike) on a `CHANNEL_SERVICE_ROUTES` route answers
-403 `route_not_delegable`, so only the service principal reaches the three
-handlers — the matched-route check runs after the session is verified, so an
-anonymous request still answers 401.
+token on any route whose registration does not carry the flag — a 404, or
+even the channel's own cookie routes — answers 403 `route_not_delegable`.
+Because the allow-list is the matched route's identity, a percent-encoded
+alias the router decodes (`…/%66eed`, `link%2Dstatus`) is the same route:
+the service credential reaches the handler, and every refusal below applies
+to every spelling of the path. Fastify's auto HEAD sibling for the two GET
+service routes inherits the same flag, so the gate refuses HEAD with 405
+`method_not_allowed`: a HEAD can never run the feed read that advances the
+poller cursor. The rule holds in the other
+direction too: a session cookie (owner, stranger or administrator alike) on
+a service route answers 403 `route_not_delegable`, so only the service
+principal reaches the three handlers — the matched-route check runs after
+the session is verified, so an anonymous request still answers 401.
 The principal is `service:telegram-channel` with `via: 'telegram-channel'`,
 never an administrator (`isAdmin` answers false for any `via`), never a
 console session and never upserted into `users`; a channel request carries

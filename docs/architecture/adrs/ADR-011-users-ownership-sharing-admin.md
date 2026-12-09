@@ -397,7 +397,9 @@ sharing remains unchanged.
 Beside the cookie principal and the delegated bearer principal, the console
 recognizes one service principal: the Telegram bot's
 `Authorization: Jukebox-Channel` credential (ADR-019), admitted only on the
-reviewed `CHANNEL_SERVICE_ROUTES` allow-list. It is never an administrator
+routes whose registration carries `config.channelService` (the service
+allow-list, matched by route identity rather than path text). It is never
+an administrator
 (`via` is set, exactly as for a delegated caller), it is never written to
 `users`, and it resolves the acting user from the owner-confirmed link row
 on every request. The cookie matrix above is unchanged: the channel's own

@@ -9,7 +9,6 @@ export {
 export {
   type AuthDeps,
   BEARER_API_ROUTES,
-  CHANNEL_SERVICE_ROUTES,
   PUBLIC_API_ROUTES,
   registerAuth,
 } from './plugin.js';
