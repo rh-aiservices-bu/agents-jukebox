@@ -1,0 +1,75 @@
+{{- if .Values.consoleNext.enabled }}
+{{- if not .Values.route.enabled }}
+{{- fail "consoleNext.enabled needs route.enabled: /next is served on the console Route's origin (same host, path /next); without the console Route there is no origin to share" }}
+{{- end }}
+{{- $cn := .Values.consoleNext }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agents-jukebox.consoleNext.fullname" . }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "console-next") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "console-next") | nindent 8 }}
+      annotations:
+        agents-jukebox.io/deploy-rollout: {{ randAlphaNum 8 | quote }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
+      containers:
+        - name: console-next
+          image: "{{ $cn.image.repository }}:{{ required "consoleNext.image.tag is required when consoleNext.enabled=true" $cn.image.tag }}@{{ required "consoleNext.image.digest is required when consoleNext.enabled=true (digest-pinned image)" $cn.image.digest }}"
+          imagePullPolicy: Always
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /next/healthz
+              port: http
+            timeoutSeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /next/healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          volumeMounts:
+            - name: nginx-tmp
+              mountPath: /tmp
+            {{- if $cn.extraThemes }}
+            - name: extra-themes
+              mountPath: /usr/share/nginx/html/themes/extra
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml ($cn.resources | default dict) | nindent 12 }}
+      volumes:
+        - name: nginx-tmp
+          emptyDir: {}
+        {{- if $cn.extraThemes }}
+        - name: extra-themes
+          configMap:
+            name: {{ $cn.extraThemes | quote }}
+            optional: true
+        {{- end }}
+{{- end }}

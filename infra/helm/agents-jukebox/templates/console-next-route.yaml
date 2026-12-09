@@ -1,0 +1,29 @@
+{{- if .Values.consoleNext.enabled }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "agents-jukebox.consoleNext.fullname" . }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+  annotations:
+    # The console Route's fixed policy (templates/route.yaml): HSTS belongs
+    # to the edge and both Routes share the host.
+    haproxy.router.openshift.io/hsts_header: "max-age=31536000"
+spec:
+  {{- $host := required "consoleNext.host is required when consoleNext.enabled=true (the console Route host, e.g. agents-jukebox-<namespace>.apps.<cluster>)" .Values.consoleNext.host }}
+  {{- if or (contains "://" $host) (contains "/" $host) (contains ":" $host) }}
+  {{- fail "consoleNext.host must be a bare Route host: no scheme, no path, no port" }}
+  {{- end }}
+  host: {{ $host }}
+  # Prefix match; OpenShift serves the most specific path on a shared host.
+  # The console Route has no path, so everything except /next/* stays there.
+  path: /next
+  to:
+    kind: Service
+    name: {{ include "agents-jukebox.consoleNext.fullname" . }}
+    weight: 100
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+{{- end }}
