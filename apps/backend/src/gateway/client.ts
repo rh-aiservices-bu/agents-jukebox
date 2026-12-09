@@ -421,6 +421,25 @@ function timestampToIso(
 }
 
 /**
+ * #389 — the write-side counterpart of `timestampToIso`: epoch ms →
+ * the proto `Timestamp` init (`seconds` is int64, hence bigint). Keyed by
+ * the credential/env-var name (`Provider.credential_expiration_times`,
+ * datamodel_pb.d.ts:246-254). Absent/empty = no expiry, today's relay.
+ */
+function credentialExpiryTimestamps(
+  times: Record<string, number> | undefined,
+): Record<string, { seconds: bigint; nanos: number }> {
+  const out: Record<string, { seconds: bigint; nanos: number }> = {};
+  for (const [key, ms] of Object.entries(times ?? {})) {
+    out[key] = {
+      seconds: BigInt(Math.floor(ms / 1000)),
+      nanos: Math.floor((ms % 1000) * 1_000_000),
+    };
+  }
+  return out;
+}
+
+/**
  * #111 — raw `PolicyChunk` (proto openshell_pb.d.ts:6780-6930) projected
  * to the structural `DraftChunkView`, field-for-field (the
  * curated-mapped style, `listSandboxes`): exactly the view's fields,
@@ -888,6 +907,33 @@ export interface ProviderInit {
   type: string; // platform profile id
   credentials: Record<string, string>; // key = the env-var name
   profileWorkspace: string; // '' = platform-scoped profile
+  /** #389 — per-credential expiry, epoch ms, keyed by the same env-var name
+   *  as `credentials` (`Provider.credential_expiration_times`,
+   *  datamodel_pb.d.ts:246-254). Omitted = no expiry (today's relay). */
+  credentialExpirationTimes?: Record<string, number>;
+}
+
+/**
+ * #389 — an in-place provider value update (`UpdateProviderRequest`,
+ * openshell_pb.d.ts:3621-3655): the only way to replace a credential while
+ * keeping the instance (and its attachments) in place. NOT a lifecycle
+ * transition: the caller retries the same values, so a deadline is never
+ * marked outcome-uncertain.
+ */
+export interface ProviderUpdate {
+  name: string;
+  /** The instance's profile id, read from `getProvider` — never guessed. */
+  type: string;
+  credentials: Record<string, string>; // key = env-var name, value = secret
+  profileWorkspace: string; // '' = platform-scoped profile
+  credentialExpirationTimes?: Record<string, number>;
+}
+
+export interface ProviderUpdateResult {
+  /** The gateway's mutation id (a UUID; never a credential). */
+  mutationId: string;
+  /** How many attached sandboxes the gateway selected for this update. */
+  targets: number;
 }
 
 // --- #111 (pending network rules): mapped draft views ------------------------
@@ -1032,6 +1078,16 @@ export interface GatewayClient {
    * `ProviderInit`). Returns `void` — no method returns the credential map.
    */
   createProvider(init: ProviderInit): Promise<void>;
+  /**
+   * #389 — workspace-scoped `updateProvider` (`UpdateProviderRequest`,
+   * openshell_pb.d.ts:3621-3655): replaces one instance's credential values
+   * and their expiry in place. A fresh `requestId` per call; only the
+   * fields this console owns are sent (no `config`, no credential handles —
+   * server-side state). Returns the mutation id and the selected target
+   * count; `NOT_FOUND` propagates as `SdkError('not_found')` (the
+   * `getProvider` precedent).
+   */
+  updateProvider(update: ProviderUpdate): Promise<ProviderUpdateResult>;
   /**
    * Workspace-scoped `getProvider` by name (#92, review r1 M2 — provider
    * IDENTITY). Metadata only: the projection is `{ name, type }` from the
@@ -1305,6 +1361,25 @@ export function oidcClientSecretSupplier(secretPath: string): () => string {
   return () => readSecretFileAt(secretPath, 'OIDC_CLIENT_SECRET_PATH');
 }
 
+/** The inputs `createGatewayClient` actually reads: a `Pick` of
+ *  `BackendConfig` so the console and #389's token service share one
+ *  definition and cannot drift. The console passes its whole
+ *  `BackendConfig`, which satisfies this structurally. */
+export type GatewayConnectionConfig = Pick<
+  BackendConfig,
+  | 'gateway'
+  | 'clientCert'
+  | 'clientKey'
+  | 'caCert'
+  | 'oidcIssuer'
+  | 'oidcClientId'
+  | 'oidcClientSecretPath'
+  | 'oidcAudience'
+  | 'workspace'
+  | 'rpcTimeoutMs'
+  | 'rpcCreateTimeoutMs'
+>;
+
 /**
  * The single runtime-SDK integration point (ADR-006, invariant 3).
  * `OpenShellClient.connect` is lazy — no network request until the first
@@ -1315,7 +1390,7 @@ export function oidcClientSecretSupplier(secretPath: string): () => string {
  * surfaces as a string-coded `SdkError` from the transport, not from
  * connect.
  */
-export async function createGatewayClient(config: BackendConfig): Promise<GatewayClient> {
+export async function createGatewayClient(config: GatewayConnectionConfig): Promise<GatewayClient> {
   const options: ConnectOptions = {
     gateway: config.gateway,
     clientCert: config.clientCert,
@@ -1643,6 +1718,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
               credentials: init.credentials,
               config: {},
               profileWorkspace: init.profileWorkspace,
+              credentialExpirationTimes: credentialExpiryTimestamps(init.credentialExpirationTimes),
             },
             workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
             requestId: randomUUID(),
@@ -1652,6 +1728,37 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       } catch (err) {
         throw markDeadlineUncertain(fromConnect(err));
       }
+    },
+
+    /**
+     * #389 — see the interface member's doc. No `config` and no
+     * `credentialHandles` are sent (server-side state; the update carries
+     * only what the token service owns). No `markDeadlineUncertain`: the
+     * retry is value-idempotent by construction.
+     */
+    async updateProvider(update) {
+      let resp: ProviderResponse;
+      try {
+        resp = await client.raw.updateProvider(
+          {
+            provider: {
+              metadata: { name: update.name },
+              type: update.type,
+              credentials: update.credentials,
+              profileWorkspace: update.profileWorkspace,
+              credentialExpirationTimes: credentialExpiryTimestamps(
+                update.credentialExpirationTimes,
+              ),
+            },
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            requestId: randomUUID(),
+          },
+          { timeoutMs: rpcCreateTimeoutMs },
+        );
+      } catch (err) {
+        throw fromConnect(err);
+      }
+      return { mutationId: resp.mutationId, targets: resp.targetReceipts.length };
     },
 
     /**
