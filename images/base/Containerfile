@@ -130,6 +130,11 @@ RUN set -e; \
       > /etc/profile.d/zz-codebox-openshell.sh; \
     chmod 0644 /etc/profile.d/zz-codebox-openshell.sh
 
+# #522 / spike S25 — 24-bit colour passthrough for the browser terminal.
+# tmux 3.x does not advertise RGB for TERM=xterm-256color by default; the
+# config adds `terminal-features 'xterm*:RGB'` for every harness image.
+COPY images/base/tmux.conf /etc/tmux.conf
+
 # The executable contract (#397) — last, so editing it never invalidates
 # the package and npm layers above.
 COPY images/contract-check.sh /usr/local/bin/contract-check.sh

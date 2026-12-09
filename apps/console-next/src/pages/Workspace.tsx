@@ -22,6 +22,7 @@ import { useSessionsContext } from '../data/sessions';
 import { minutesUntil, statusLabel } from '../lib/format';
 import { sessionTitle, viewsFor } from '../lib/grouping';
 import { useUi } from '../settings/UiProvider';
+import { TerminalView } from '../term/TerminalView';
 
 export interface WorkspaceProps {
   settingsOpen?: boolean;
@@ -246,37 +247,7 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
               </div>
             </div>
           ) : view === 'terminal' && views.includes('terminal') ? (
-            status === 'running' ? (
-              <div className="term-wrap">
-                <div className="term-bar">
-                  <span>Terminal</span>
-                </div>
-                <div
-                  className="term-host"
-                  role="application"
-                  aria-label={`Terminal for ${agent.name}`}
-                />
-              </div>
-            ) : (
-              <div className="term-wrap">
-                <div className="stopped">
-                  <h4>Terminal is unavailable while the agent is stopped</h4>
-                  <p>
-                    The tmux session ends with the pod. Start the agent to open a fresh terminal.
-                  </p>
-                  {canAct ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-small"
-                      disabled={busy}
-                      onClick={() => void start()}
-                    >
-                      Start
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            )
+            <TerminalView agent={agent} />
           ) : views.includes('chat') ? (
             <ChatView agent={agent} agentId={agentId} sessionId={sessionId} session={session} />
           ) : (

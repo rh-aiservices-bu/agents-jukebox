@@ -154,3 +154,35 @@ describe('applyTheme', () => {
     warn.mockRestore();
   });
 });
+
+describe('xtermTheme', () => {
+  it('maps the palette to all sixteen ANSI slots and the four surface colours', async () => {
+    const { xtermTheme } = await import('../term/theme');
+    const theme = xtermTheme(redhat.terminal.dark);
+    expect(theme.background).toBe(redhat.terminal.dark.background);
+    expect(theme.foreground).toBe(redhat.terminal.dark.foreground);
+    expect(theme.cursor).toBe(redhat.terminal.dark.cursor);
+    expect(theme.selectionBackground).toBe(redhat.terminal.dark.selection);
+    const slots = [
+      'black',
+      'red',
+      'green',
+      'yellow',
+      'blue',
+      'magenta',
+      'cyan',
+      'white',
+      'brightBlack',
+      'brightRed',
+      'brightGreen',
+      'brightYellow',
+      'brightBlue',
+      'brightMagenta',
+      'brightCyan',
+      'brightWhite',
+    ] as const;
+    for (const [index, slot] of slots.entries()) {
+      expect(theme[slot]).toBe(redhat.terminal.dark.ansi[index]);
+    }
+  });
+});
