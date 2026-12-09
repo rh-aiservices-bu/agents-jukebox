@@ -1464,8 +1464,8 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   ompbox (#387) also carry the session host and its main-process wrapper
   (contract entry 16, #505); cxbox additionally carries the pinned Codex
   ACP adapter its `cxbox-session` wrapper execs, ccbox the pinned Claude
-  Code ACP adapter (its catalog row does not declare chat yet — the
-  adapter's Agent SDK turn hangs under the MaaS proxy), qcbox's qwen
+  Code ACP adapter whose Agent SDK child runs the image CLI
+  (`CLAUDE_CODE_EXECUTABLE`; both declare chat), qcbox's qwen
   speaks ACP itself (`qwen --acp`, no separate adapter), and ompbox's omp
   speaks ACP itself (`omp acp`) behind the `ompbox-session` wrapper that
   supplies the model flag a bare `omp acp` lacks. All are seeded

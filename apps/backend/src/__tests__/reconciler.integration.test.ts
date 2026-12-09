@@ -23,6 +23,7 @@ import {
   enqueueOutbox,
   type LifecycleState,
   seedHarnessCatalog,
+  updateHarness,
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
@@ -120,7 +121,7 @@ async function setup(
   await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
   if (opts?.harnesses !== undefined) {
     // The boot seed's effect, so the #373 composition derivation sees real
-    // catalog rows (chat for ocbox, terminal-only for ccbox).
+    // catalog rows (every shipped row declares chat since #385).
     await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
   }
   await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
@@ -404,6 +405,13 @@ describeWithDatabase('reconciler (integration, #372)', () => {
     // Running with no host and no named error.
     const { s, pools, agentIds } = await setup(2, { harnesses: ['ocbox', 'ccbox'] });
     const pool = pools[0] as Pool;
+    // ccbox declares chat by default since #385: make it the terminal-only
+    // pre-M26 shape this test needs.
+    await updateHarness(pool, 'ccbox', {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
+    });
     try {
       const [chatId, terminalId] = agentIds as [string, string];
       const phases = new Map<string, AgentStatus>([

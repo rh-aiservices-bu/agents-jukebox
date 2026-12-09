@@ -217,28 +217,25 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Four rows declare chat: ocbox and hmbox natively, cxbox through the pinned
-// Codex ACP adapter its image carries (#384) and qcbox through Qwen Code's
-// own `--acp` server (#386); ccbox (#385) and ompbox (#387) are terminal-only
-// while their model turns are blocked (upstream SDK stall and MaaS model-id
-// resolution respectively). ccbox's image carries the pinned Claude Code ACP adapter
-// (#385), but its Agent SDK turn hangs under the MaaS proxy (system init, no
-// turn), so the chat row stays undeclared until that clears.
+// Five rows declare chat: ocbox and hmbox natively, cxbox through the pinned
+// Codex ACP adapter its image carries (#384), qcbox through Qwen Code's own
+// `--acp` server (#386) and ccbox through the pinned Claude Code ACP adapter
+// with its Agent SDK child pinned to the image CLI (#385); ompbox (#387)
+// stays terminal-only while its MaaS model-id resolution is blocked.
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   ccbox: {
-    // #385 — the image carries the pinned Claude Code ACP adapter
-    // (@zed-industries/claude-code-acp 0.16.2) and the session host, but the
-    // row stays terminal-only: the adapter's Agent SDK turn yields `system
-    // init` and then no turn under the MaaS proxy (the image's own CLI
-    // answers), so declaring chat would hang the console. The tag@digest
-    // moves to the rebuilt image once the blocker clears.
+    // #385 — chat through the pinned Claude Code ACP adapter
+    // (@zed-industries/claude-code-acp 0.16.2). The image pins the adapter's
+    // Agent SDK child to the image CLI (CLAUDE_CODE_EXECUTABLE); the SDK's
+    // bundled cli.js stalls under the MaaS proxy while the CLI answers. Wire
+    // record: logs/m28/385-wire2.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-49@sha256:ad3edea6c3c61d617eb895aab583fd46ca3f0f6f6ebb2d0ce6fc224eec04046a',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/claude-code-acp'],
+    sessionResume: true,
     memoryDir: null,
   },
   ocbox: {
