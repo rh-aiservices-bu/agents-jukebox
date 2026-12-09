@@ -1,24 +1,45 @@
 # images/ccbox/Containerfile — Claude Code harness image (#398, M32).
 #
-# Built FROM the Jukebox harness base (#397) and adds only the Claude Code
-# CLI, its state dir and the state-dir manifest. What the image must
-# provide is docs/architecture/harness-image-contract.md, checked by
-# images/contract-check.sh (stage `harness`).
+# Built FROM the Jukebox harness base (#397) and adds the Claude Code CLI,
+# the pinned Claude Code ACP adapter, the shared session host and the
+# entry-16 main wrapper, its state dir and the state-dir manifest. What the
+# image must provide is docs/architecture/harness-image-contract.md, checked
+# by images/contract-check.sh (stage `harness`).
 #
-# The build context is the REPOSITORY ROOT, and both build arguments are
-# required — no default may hide a wrong base or a drifting version:
+# The build context is the REPOSITORY ROOT, and the three build arguments
+# are required — no default may hide a wrong base, a drifting version or an
+# unpinned host:
 #   docker build -f images/ccbox/Containerfile \
 #     --build-arg BASE_IMAGE=<base tag@sha256:digest> \
-#     --build-arg HARNESS_VERSION=$(cat images/ccbox/version) .
+#     --build-arg HARNESS_VERSION=$(cat images/ccbox/version) \
+#     --build-arg SESSION_HOST_IMAGE=$(cat images/ocbox/session-host.pin) .
 #
 # Integrity: the release's own versioned manifest.json carries the SHA-256
 # and size of linux-x64/claude; both are verified before the binary is
 # installed. The version guard after install is the backstop: a binary
 # that reports anything but HARNESS_VERSION fails the build.
+#
+# The ACP adapter (#385, M28 28.1b) is a security-sensitive, digest-carrying
+# image input (invariant 5): the npm registry SRI is its provenance, like
+# the claude install, and the exact pin below plus the image digest are the
+# control. The adapter reads ANTHROPIC_AUTH_TOKEN/ANTHROPIC_BASE_URL from the
+# sandbox environment (verified live on ccbox agent 4d3e71b8), so the image
+# installs no config wrapper. The catalog row does NOT declare chat yet: the
+# adapter's Agent SDK turn yields `system init` and then no turn under the
+# MaaS proxy while the image's own CLI answers, so the row stays terminal-only
+# until that blocker clears. The session host is copied from the
+# digest-pinned #352 OCI image; the pin is images/ocbox/session-host.pin
+# (shared by every chat carrier) and the build verifies its published
+# SHA-256.
 ARG BASE_IMAGE
+ARG SESSION_HOST_IMAGE
+# BuildKit cannot expand a variable in COPY --from; define the pinned
+# session-host image as a build-time stage and copy from its name.
+FROM ${SESSION_HOST_IMAGE} AS session-host
 FROM ${BASE_IMAGE}
 ARG HARNESS_VERSION
-RUN test -n "$HARNESS_VERSION"
+ARG SESSION_HOST_IMAGE
+RUN test -n "$HARNESS_VERSION" && test -n "$SESSION_HOST_IMAGE"
 
 LABEL org.opencontainers.image.title="agents-jukebox ccbox" \
       org.opencontainers.image.version="${HARNESS_VERSION}" \
@@ -49,6 +70,56 @@ RUN set -e; \
       *) echo "claude version mismatch" >&2; exit 1 ;; \
     esac; \
     rm -rf /tmp/build-home /tmp/claude /tmp/manifest.json
+
+# The pinned ACP adapter (#385) the chat session host speaks ACP to. The
+# adapter is pure JS and drives the official Claude Agent SDK, so this is a
+# normal global install that brings its transitive dependencies; the exact
+# version is the pin and the npm registry SRI is its provenance. It lands
+# under /usr/local/lib/node_modules/@zed-industries with the
+# `claude-code-acp` bin at /usr/local/bin/claude-code-acp
+# (NPM_CONFIG_PREFIX=/usr/local is inherited from the base). No config
+# wrapper is installed: the adapter reads ANTHROPIC_AUTH_TOKEN and
+# ANTHROPIC_BASE_URL from the sandbox environment. Chat is not declared yet
+# (the Agent SDK turn hangs under the MaaS proxy; see the header). The guard
+# turns a missing bin into a build failure, not a session failure.
+RUN set -e; \
+    npm install -g --no-audit --no-fund "@zed-industries/claude-code-acp@0.16.2"; \
+    npm cache clean --force; \
+    rm -rf /root/.npm /root/.cache; \
+    chmod -R a+rX /usr/local/lib/node_modules/@zed-industries; \
+    test -x /usr/local/bin/claude-code-acp
+
+# Session host (D-G): copied from the digest-pinned #352 OCI image, never
+# built here. The published checksum must match the installed bytes; the
+# host is 0755 root-owned, readable/executable by an arbitrary uid, and is
+# not in HARNESS_BINARIES (the MaaS profile); the channel provider profile
+# allow-lists it when the catalog row declares chat (not yet for ccbox).
+#
+# The host is a Node SEA binary linked against libatomic.so.1; the Stream 10
+# base does not install it by default (the host image's own base does). The
+# `ldd` guard below turns a missing runtime library into a build failure
+# instead of a gate failure.
+RUN dnf -y --setopt=install_weak_deps=False install libatomic \
+    && dnf clean all && rm -rf /var/cache/dnf
+COPY --from=session-host /jukebox-session-host /usr/local/bin/jukebox-session-host
+COPY --from=session-host /jukebox-session-host.sha256 /etc/codebox/session-host.sha256
+RUN set -e; \
+    cd /usr/local/bin; \
+    sha256sum -c /etc/codebox/session-host.sha256; \
+    chmod 0755 /usr/local/bin/jukebox-session-host; \
+    chmod 0644 /etc/codebox/session-host.sha256; \
+    if ldd /usr/local/bin/jukebox-session-host | grep -q 'not found'; then \
+      ldd /usr/local/bin/jukebox-session-host >&2; \
+      echo "session host has unresolved shared libraries" >&2; \
+      exit 1; \
+    fi
+
+# Contract entry 16 (#505): the canonical main-process wrapper a chat
+# sandbox's create spec runs in the image (ADR-016 §7). It starts the same
+# tmux host as the reconciler's ensure literal, then holds the sandbox; the
+# contract check gates it beside the session host.
+COPY images/session-host-main /usr/local/bin/jukebox-session-host-main
+RUN chmod 0755 /usr/local/bin/jukebox-session-host-main
 
 # Contract entry 3: the state dir 0777 and the exact manifest line. The
 # path equals HARNESS_STATE_DIRS.ccbox in packages/shared; the drift test

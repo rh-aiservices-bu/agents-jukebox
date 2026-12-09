@@ -10,6 +10,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(ccbox): the ccbox image carries the pinned Claude Code ACP adapter
+  (#385, M28 28.1b) — `@zed-industries/claude-code-acp@0.16.2` is installed
+  globally at `/usr/local/lib/node_modules/@zed-industries` (the npm registry
+  SRI is the provenance; the exact pin and the image digest are the control),
+  the image also carries the shared digest-pinned session host and the
+  entry-16 main wrapper, and the session host selects a new `ClaudeCodeAdapter`
+  for `ccbox` (no ACP `authenticate`: the adapter offers only `claude-login`).
+  Chat is **not** declared: the adapter's Agent SDK turn yields `system init`
+  and then no turn under the MaaS proxy while the image's own CLI answers, so
+  the catalog row stays terminal-only until that clears. The egress binaries
+  are unchanged (`HARNESS_BINARIES.ccbox` keeps the CLI-only list).
 - feat(cxbox): cxbox is chat-declared (#384, M28 28.1a) — the catalog row
   carries the pinned adapter image `0.163.0-44`, `interfaces: ['terminal',
   'chat']`, the `cxbox-session` wrapper as the session command and
