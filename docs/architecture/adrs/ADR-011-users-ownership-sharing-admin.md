@@ -434,11 +434,13 @@ reading #355 used. The rule is now one rule:
   lets "owner, shared and admin callers" open a terminal, and the #113
   amendment's "owner, shared user/group and admin are served" for `/apps`;
   both are amended, not deleted, so the record shows what changed and why.
-- **The terminal caps lose their admin exemption.** With no administrator
-  admitted, the per-user socket exemption had no reachable caller and is
-  removed; the per-agent cap is unchanged. The two frontends stop
-  offering Chat, Terminal and Open app for a non-owner admin, with a note —
-  the backend remains the gate (invariant 8).
+- **The connection caps are unchanged.** The per-user terminal and
+  app-socket bounds still exempt the admin flag; #581 makes that exemption
+  reachable only by an administrator who **owns** the agent (the refusal
+  keys on the resolved role, and an owner resolves to `owner`). The
+  per-agent cap is unchanged. The two frontends stop offering Chat,
+  Terminal and Open app for a non-owner admin, with a note — the backend
+  remains the gate (invariant 8).
 
 Why not the other direction (grant admins every content surface): the
 owner's 2026-12-09 decision keeps conversation content owner/shared only,

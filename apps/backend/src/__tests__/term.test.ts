@@ -2992,6 +2992,51 @@ describe('term connection caps (#184)', () => {
     wsA.close();
   });
 
+  it('an owner-admin keeps the per-user cap exemption (#581)', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const store = createMemoryAgentStore();
+    const agentA = await store.createAgent({
+      id: 'c0000000-0000-4000-8000-000000000003',
+      name: 'agent-c',
+      description: '',
+      ownerSub: TEST_ADMIN.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: 'agent-c0000000-0000-4000-8000-000000000003',
+      sharedVolumeName: null,
+    });
+    const agentB = await store.createAgent({
+      id: 'd0000000-0000-4000-8000-000000000004',
+      name: 'agent-d',
+      description: '',
+      ownerSub: TEST_ADMIN.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: 'agent-d0000000-0000-4000-8000-000000000004',
+      sharedVolumeName: null,
+    });
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const { app, port } = await startApp(
+      fake,
+      { termMaxSocketsPerAgent: 1, termMaxSocketsPerUser: 1 },
+      { agents: { store, runtime } },
+    );
+    // Two sockets for one owner-admin sub on two owned agents: the admin flag
+    // is exempt from the per-user bound; #581 refuses only the non-owner admin.
+    const tA = await mintAgentTicket(app, TEST_ADMIN, agentA.id);
+    const wsA = await connect(port, `/term/${agentA.id}`, tA);
+    const tB = await mintAgentTicket(app, TEST_ADMIN, agentB.id);
+    const wsB = await connect(port, `/term/${agentB.id}`, tB);
+    await fake.waitForAttach(2);
+    // The per-agent cap still applies on the same agent.
+    const tA2 = await mintAgentTicket(app, TEST_ADMIN, agentA.id);
+    await expect(connect(port, `/term/${agentA.id}`, tA2)).rejects.toThrow(
+      /Unexpected server response: 503/,
+    );
+    wsA.close();
+    wsB.close();
+  });
+
   it('a non-admin in the same cross-agent shape is refused by the per-user bound', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const store = createMemoryAgentStore();

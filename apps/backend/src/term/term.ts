@@ -26,8 +26,9 @@
  * drops to a login shell. Stop deletes the pod,
  * so the next attach after Start re-bootstraps a fresh harness session
  * (`HOME` persists across Stop/Start, #83/#84 — no in-pane continuity).
- * Every authorized principal (owner, shared user/group, admin) attaches the
- * identical tmux session, so they are clients of one shared pane (#81, D6).
+ * The owner and every shared principal attach the identical tmux session, so
+ * they are clients of one shared pane (#81, D6); a non-owner administrator is
+ * refused as content access (#581, ADR-011 amendment 2026-12-09).
  *
  * NOTE (#26): the per-create filesystem policy MUST include `/dev/pts` for
  * tmux PTY allocation — Step-0 re-run root cause: under the default
@@ -378,21 +379,22 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         return;
       }
       // #184 — connection caps (raw pre-handshake rejection; the browser
-      // cannot read it and the frontend's reconnect budget applies). #581
-      // admits no administrator, so both caps apply to every attach; the
-      // per-agent cap is checked first and stays exact.
+      // cannot read it and the frontend's reconnect budget applies).
+      // Admin exempt from the per-user bound ONLY (ADR-011, D2); the
+      // per-agent cap applies to admins too. #581 refuses a NON-OWNER admin
+      // above, so this exemption now reaches only an admin who owns the
+      // agent — the owner path is unchanged.
       const attached = deps.attachments.count(lookup.agent.id);
       if (attached >= config.termMaxSocketsPerAgent) {
         rejectUpgrade(socket, 503, 'terminal_limit_reached');
         return;
       }
-      // #581 — no administrator reaches this point (the content boundary
-      // refuses them above), so the former admin exemption from the per-user
-      // bound has no reachable caller: the bound applies to every attach.
-      const subSet = socketsBySub.get(consumed.principal.sub);
-      if (subSet !== undefined && subSet.size >= config.termMaxSocketsPerUser) {
-        rejectUpgrade(socket, 503, 'terminal_limit_reached');
-        return;
+      if (!consumed.principal.admin) {
+        const subSet = socketsBySub.get(consumed.principal.sub);
+        if (subSet !== undefined && subSet.size >= config.termMaxSocketsPerUser) {
+          rejectUpgrade(socket, 503, 'terminal_limit_reached');
+          return;
+        }
       }
       const target = agentTarget(lookup.agent, agents.runtime, agents.harnessStore, app.log);
       wss.handleUpgrade(req, socket, head, (ws) => {

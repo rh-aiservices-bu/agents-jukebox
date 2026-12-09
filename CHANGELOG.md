@@ -232,8 +232,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `/term/:agentId` upgrade and `/apps/:agentId/*` (HTTP and websocket)
   answer `403 admin_metadata_only`; `GET …/save-points` joins them (its tags
   and file counts are content, narrowing the #381 metadata ruling). One predicate,
-  `contentDeniedFor(role)`, spells the rule; the terminal's per-user socket
-  exemption had no reachable caller and is removed. The classic console and
+  `contentDeniedFor(role)`, spells the rule; the connection caps are
+  unchanged — their admin-flag exemption now serves only an administrator
+  who owns the agent (a non-owner admin is refused before the caps). The classic console and
   console-next stop offering Chat/Terminal/Open app to a non-owner admin
   (backend remains the gate). ADR-011 amendment 2026-12-09 records it;
   supersedes the #81 (#term) and #113 (`/apps`) admin clauses.
