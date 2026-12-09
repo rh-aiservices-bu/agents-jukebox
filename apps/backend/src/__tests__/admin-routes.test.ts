@@ -1411,7 +1411,11 @@ describe('#354 harness session declaration', () => {
     const reset = await withSession(
       ctx.app,
       TEST_ADMIN,
-    )({ method: 'PUT', url: '/api/admin/harnesses/ccbox', payload: { interfaces: ['terminal'], sessionCommand: [] } });
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { interfaces: ['terminal'], sessionCommand: [] },
+    });
     expect(reset.statusCode).toBe(200);
     const chatOnly = await withSession(
       ctx.app,
