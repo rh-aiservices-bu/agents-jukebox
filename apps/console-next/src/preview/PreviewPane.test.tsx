@@ -209,7 +209,24 @@ describe('PreviewPane HTML sandbox', () => {
     });
   });
 
-  it('shows the blocked notice only for its own frame and the probe diagnostics', async () => {
+  it('warns when the document source references external content', async () => {
+    installFetch({
+      'report.html': {
+        body: '<p>report</p><script src="https://cdn.example.com/chart.js"></script>',
+      },
+    });
+    renderPane({ agent: agentWith('running'), file: { dir: 'outputs', name: 'report.html' } });
+    expect(await screen.findByText(/uses external content/)).toBeInTheDocument();
+  });
+
+  it('shows no external-content warning for a self-contained document', async () => {
+    installFetch({ 'report.html': { body: '<p>report</p>' } });
+    renderPane({ agent: agentWith('running'), file: { dir: 'outputs', name: 'report.html' } });
+    await screen.findByTitle('Sandboxed preview');
+    expect(screen.queryByText(/uses external content/)).toBeNull();
+  });
+
+  it('shows the probe diagnostics only for its own frame', async () => {
     installFetch({ 'report.html': { body: '<p>report</p>' } });
     renderPane({ agent: agentWith('running'), file: { dir: 'outputs', name: 'report.html' } });
     const iframe = (await screen.findByTitle('Sandboxed preview')) as HTMLIFrameElement;
@@ -219,20 +236,11 @@ describe('PreviewPane HTML sandbox', () => {
     fireEvent(
       window,
       new MessageEvent('message', {
-        data: { type: 'preview-blocked-external' },
+        data: { type: 'preview-probe', out: { origin: null } },
         source: null,
       }),
     );
-    expect(screen.queryByText(/External content was blocked/)).toBeNull();
-
-    fireEvent(
-      window,
-      new MessageEvent('message', {
-        data: { type: 'preview-blocked-external' },
-        source: frame as unknown as MessageEventSource,
-      }),
-    );
-    expect(await screen.findByText(/External content was blocked/)).toBeInTheDocument();
+    expect(screen.queryByText('Sandbox diagnostics')).toBeNull();
 
     fireEvent(
       window,

@@ -72,3 +72,18 @@ export function rendererFor(name: string): PreviewRenderer {
 export function isPreviewTooLarge(bytes: number): boolean {
   return bytes > PREVIEW_MAX_BYTES;
 }
+
+/**
+ * The preview frame blocks every external origin (`default-src 'none'`), but
+ * the parent cannot observe the frame's CSP violations: the shell fills the
+ * frame with `document.write`, which drops the window listeners registered
+ * before it (verified in Chromium — a listener added inside the written
+ * document fires, the shell's never does). So the "external content is
+ * blocked" notice is decided from the document source: any absolute http(s)
+ * reference cannot load in the frame.
+ */
+const EXTERNAL_REFERENCE = /https?:\/\//i;
+
+export function usesExternalContent(html: string): boolean {
+  return EXTERNAL_REFERENCE.test(html);
+}

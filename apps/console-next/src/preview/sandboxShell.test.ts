@@ -75,18 +75,15 @@ describe('preview sandbox shell', () => {
     expect(shell.document.write).not.toHaveBeenCalled();
   });
 
-  it('reports a CSP violation without the blocked URL', () => {
+  it('registers no CSP listener: document.write drops the shell window listeners', () => {
+    // Verified in Chromium: `document.open()/write()/close()` replaces the
+    // document and its listeners, so a listener registered here never sees a
+    // violation from the written page. The app decides the notice from the
+    // source instead (`usesExternalContent`), and the shell never forwards a
+    // blocked URL.
     const shell = runShell();
-    shell.listeners.get('securitypolicyviolation')?.({
-      blockedURI: 'https://example.com/tracker.js',
-      violatedDirective: 'script-src',
-    });
-    expect(shell.parent.postMessage).toHaveBeenCalledWith(
-      { type: 'preview-blocked-external' },
-      '*',
-    );
-    const calls = JSON.stringify(shell.parent.postMessage.mock.calls);
-    expect(calls).not.toContain('example.com');
+    expect(shell.listeners.has('securitypolicyviolation')).toBe(false);
+    expect(HTML).not.toContain('preview-blocked-external');
   });
 
   it('embeds no external origin in the shell itself', () => {

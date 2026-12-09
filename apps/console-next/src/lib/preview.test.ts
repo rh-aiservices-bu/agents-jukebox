@@ -6,6 +6,7 @@ import {
   PREVIEW_MAX_COLUMNS,
   PREVIEW_MAX_ROWS,
   rendererFor,
+  usesExternalContent,
 } from './preview';
 
 describe('rendererFor', () => {
@@ -65,5 +66,16 @@ describe('parseCsv', () => {
     const narrow = parseCsv(header);
     expect(narrow.rows[0]).toHaveLength(PREVIEW_MAX_COLUMNS);
     expect(narrow.truncated).toBe(true);
+  });
+});
+
+describe('usesExternalContent', () => {
+  it('flags an absolute http(s) reference and nothing else', () => {
+    expect(usesExternalContent('<script src="https://cdn.example.com/a.js"></script>')).toBe(true);
+    expect(usesExternalContent('<img src="HTTP://example.com/a.png">')).toBe(true);
+    expect(usesExternalContent('<p>See https://example.com</p>')).toBe(true);
+    expect(usesExternalContent('<img src="data:image/png;base64,AAAA">')).toBe(false);
+    expect(usesExternalContent('<a href="/api/agents">local</a>')).toBe(false);
+    expect(usesExternalContent('<p>plain</p>')).toBe(false);
   });
 });

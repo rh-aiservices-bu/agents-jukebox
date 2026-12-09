@@ -66,12 +66,14 @@ export function createEngine(host: HTMLElement, options: EngineOptions): Termina
 
   // The WebGL renderer is an upgrade, never a requirement: a load failure or
   // a lost context falls back to xterm's default renderer without throwing.
+  let webgl: WebglAddon | null = null;
   try {
-    const webgl = new WebglAddon();
-    webgl.onContextLoss(() => {
-      webgl.dispose();
+    const addon = new WebglAddon();
+    addon.onContextLoss(() => {
+      addon.dispose();
     });
-    terminal.loadAddon(webgl);
+    terminal.loadAddon(addon);
+    webgl = addon;
   } catch {
     // Default renderer.
   }
@@ -97,8 +99,13 @@ export function createEngine(host: HTMLElement, options: EngineOptions): Termina
       return { cols: terminal.cols, rows: terminal.rows };
     },
     setTheme(theme) {
-      // In place: never recreate the emulator on a palette change.
+      // In place: never recreate the emulator on a palette change. The write
+      // alone repaints only new cells — a live check showed the WebGL canvas
+      // staying dark while the surrounding surface went light — so drop the
+      // renderer's cached atlas and repaint the viewport.
       terminal.options.theme = theme;
+      webgl?.clearTextureAtlas();
+      terminal.refresh(0, terminal.rows - 1);
     },
     onData(listener) {
       return terminal.onData(listener);
