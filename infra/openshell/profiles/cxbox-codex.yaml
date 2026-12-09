@@ -35,3 +35,5 @@ binaries:
 - /usr/local/bin/curl
 - /usr/local/bin/codex
 - /usr/local/lib/node_modules/@openai/codex/**
+# #384 — the adapter's Rust binary opens the TLS connection; the node shim only execs it.
+- /usr/local/lib/node_modules/@zed-industries/**
