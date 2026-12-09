@@ -48,6 +48,68 @@ through `PUT /api/admin/harnesses/:key`. See
 [`harness-image-contract.md`](harness-image-contract.md) and
 [`../../images/README.md`](../../images/README.md).
 
+### Pre-pulling the catalog pins (#509)
+
+A pin change or a fresh node otherwise pays the image pull inside the user's
+first start; the warm path never touches it (spike S23). The chart carries an
+OPT-IN pre-pull — `prepull.enabled` (default `false`) and `prepull.images` (an
+operator list of full digest-pinned refs) — so the default render's object set
+stays unchanged. With `prepull.enabled=true` the chart renders one DaemonSet
+`<release>-prepull` on every node; the `operator: Exists` toleration covers a
+single-node cluster whose only node is the control plane. Each listed pin is an
+initContainer with `imagePullPolicy: IfNotPresent` and a no-op command (the
+kubelet pulls it before running it), and one hold container keeps the pod
+Running on the first pin, so no image beyond the pins is introduced. The pod
+mounts no volumes, uses no host namespaces, has no privileges and no
+ServiceAccount token, and requests 10m CPU / 16Mi memory per node. A ref
+without `@sha256:<64 hex>` fails the render: the digest is the supply-chain
+guarantee (invariant 5).
+
+The six shipped pins at the time of writing (2026-12-08), from
+`DEFAULT_HARNESS_CATALOG`:
+
+- `ccbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b`
+- `ocbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-37@sha256:9340b33740e9f0799269045880376266c270329b7dade6bfbb05fa12cd09dba9`
+- `qcbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912`
+- `cxbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061`
+- `ompbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
+- `hmbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-38@sha256:de70c3c2606eee2d23b4128b4c282d80a9b51f0b770874d16991c10227c471c4`
+
+A catalog change (audited, #194) moves these, so re-read the list before
+rendering:
+
+```bash
+grep -oE "quay\.io/rh-aiservices-bu/agents-jukebox-images/[^']+" apps/backend/src/config.ts
+```
+
+Owner-run steps (Helm is owner-run; `infra/dev-install` never writes these
+values):
+
+1. Put the pins in a values overlay of your own, e.g.
+   `prepull-values.yaml`:
+
+   ```yaml
+   prepull:
+     enabled: true
+     images:
+       - quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b
+       # ...the other five pins...
+   ```
+
+2. Install or upgrade the release with that overlay
+   (`helm upgrade --install agents-jukebox infra/helm/agents-jukebox -f prepull-values.yaml ...`).
+3. Verify: `oc -n <namespace> rollout status ds/<release>-prepull`, then
+   `oc -n <namespace> get pods -l app.kubernetes.io/component=prepull` shows
+   one Running pod per node.
+
+A changed pin means re-rendering with the new list: the DaemonSet rolls and the
+kubelet pulls the new ref on every node. Dropping a pin, or setting
+`prepull.enabled=false`, stops caching it — the chart never prunes an image
+that is already on a node. Node disk budget: the six shipped pins are 321–471
+MiB compressed each (~2.5 GiB resident on every node). The live S23 cold-node
+rows stay OWED until a fresh, image-less node exists; a rendered DaemonSet
+listing every catalog pin is #509's merge bar.
+
 Cluster-scoped, installed by the charts but not held in `$NS`:
 
 - the gateway chart's `ClusterRole`/`ClusterRoleBinding`
