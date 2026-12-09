@@ -1601,3 +1601,59 @@ describe('AgentPage owner name (#135)', () => {
     expect(screen.getByText(`Owner: ${AGENT_SHARED.ownerSub}`)).toBeInTheDocument();
   });
 });
+
+// #581 — an administrator may operate an agent, never read its content: the
+// backend refuses the terminal, the proxied app and session content for a
+// non-owner admin, so the page offers none of them.
+describe('AgentPage — #581 admin content gate', () => {
+  const APP_PATH = `/apps/${AGENT_ADMIN_VIEW.id}/`;
+
+  function stubAdmin(over: Record<string, unknown> = {}): void {
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/harnesses': {
+          status: 200,
+          body: [makeHarnessEntry({ key: 'ompbox', interfaces: ['chat', 'terminal'] })],
+        },
+        [`GET /api/agents/${AGENT_ADMIN_VIEW.id}`]: {
+          status: 200,
+          body: { ...AGENT_ADMIN_VIEW, status: 'running', appPath: APP_PATH, ...over },
+        },
+      }),
+    );
+  }
+
+  it('hides Chat, Terminal and Open app behind one note and keeps the operating surfaces', async () => {
+    stubAdmin();
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ADMIN_VIEW.id}` });
+    await screen.findByRole('heading', { name: 'ops-agent', level: 2 });
+    expect(await screen.findByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Terminal' })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mock-terminal')).not.toBeInTheDocument();
+    expect(screen.queryByText('Open app')).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Administrators can see and operate this agent, but not read its conversation.',
+      ),
+    ).toBeInTheDocument();
+    // Operating surfaces are unchanged: shares, edit, lifecycle.
+    expect(screen.getByRole('tab', { name: 'Sharing' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop ops-agent' })).toBeInTheDocument();
+  });
+
+  it('a ?tab=terminal deep link lands on Configuration and mounts no terminal', async () => {
+    stubAdmin();
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ADMIN_VIEW.id}?tab=terminal` });
+    await screen.findByRole('heading', { name: 'ops-agent', level: 2 });
+    await vi.waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Configuration' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      ),
+    );
+    expect(screen.queryByTestId('mock-terminal')).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Terminal' })).not.toBeInTheDocument();
+  });
+});

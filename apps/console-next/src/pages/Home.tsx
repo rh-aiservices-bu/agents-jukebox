@@ -12,7 +12,7 @@ import { StatusDot } from '../components/StatusDot';
 import { useAgentsContext } from '../data/agents';
 import { useSessionsContext } from '../data/sessions';
 import { avatarIndex, formatWhen, initials } from '../lib/format';
-import { sessionTitle } from '../lib/grouping';
+import { contentDenied, sessionTitle } from '../lib/grouping';
 import { useUi } from '../settings/UiProvider';
 
 export interface HomeProps {
@@ -86,6 +86,7 @@ export function Home({ onNewAgent }: HomeProps): ReactElement {
   const approvals = agents.reduce((sum, agent) => sum + (agent.pendingNetworkRequests ?? 0), 0);
 
   const recent = agents
+    .filter((agent) => !contentDenied(agent))
     .flatMap((agent) => (byAgent[agent.id] ?? []).map((session) => ({ agent, session })))
     .sort((a, b) =>
       (b.session.lastEventAt ?? b.session.createdAt).localeCompare(

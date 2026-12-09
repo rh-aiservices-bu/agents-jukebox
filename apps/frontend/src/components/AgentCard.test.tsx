@@ -141,6 +141,35 @@ describe('AgentCard home (#380)', () => {
     );
   });
 
+  it('Open never leaves the agent page for a non-owner admin (#581)', () => {
+    const stoppedWeb = toSummary(
+      makeAgent({
+        name: 'admin-webby',
+        role: 'admin',
+        status: 'running',
+        primaryInterface: 'web',
+        appPath: '/apps/webby/',
+      }),
+    );
+    const { unmount } = renderCard(stoppedWeb);
+    // Not the external app: the bare agent page, where the note replaces the
+    // content tabs.
+    expect(screen.getByRole('link', { name: 'Open admin-webby' })).toHaveAttribute(
+      'href',
+      `/agents/${stoppedWeb.id}`,
+    );
+    unmount();
+
+    const chatAdmin = toSummary(
+      makeAgent({ name: 'admin-chat', role: 'admin', primaryInterface: 'chat' }),
+    );
+    renderCard(chatAdmin);
+    expect(screen.getByRole('link', { name: 'Open admin-chat' })).toHaveAttribute(
+      'href',
+      `/agents/${chatAdmin.id}`,
+    );
+  });
+
   it('dense: the pre-#380 card body, harness chip, lifecycle buttons and Delete render', () => {
     const agent = toSummary(AGENT_OWNED);
     renderCard(agent, 'dense');

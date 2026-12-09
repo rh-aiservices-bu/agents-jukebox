@@ -22,7 +22,7 @@ import { useAgentsContext } from '../data/agents';
 import { useSessionsContext } from '../data/sessions';
 import { FilesPane } from '../files/FilesPane';
 import { minutesUntil, statusLabel } from '../lib/format';
-import { sessionTitle, viewsFor } from '../lib/grouping';
+import { contentDenied, sessionTitle, viewsFor } from '../lib/grouping';
 import { type PreviewFile, PreviewPane } from '../preview/PreviewPane';
 import { AgentSettings } from '../settings/AgentSettings';
 import { useUi } from '../settings/UiProvider';
@@ -71,6 +71,8 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
     );
   }
 
+  // #581 — an administrator may operate an agent, never read its content.
+  const denied = contentDenied(agent);
   const views = viewsFor(agent, interfaces);
   const terminalPathActive = /^\/agents\/[^/]+\/terminal$/.test(location.pathname);
   const chatPathActive = /^\/agents\/[^/]+\/chat$/.test(location.pathname);
@@ -206,10 +208,10 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
               Terminal
             </button>
           </fieldset>
-        ) : (
+        ) : denied ? null : (
           <span className="tag">{views[0] ?? agent.primaryInterface ?? 'agent'}</span>
         )}
-        {filesUnsupported ? null : (
+        {filesUnsupported || denied ? null : (
           <button
             type="button"
             className="btn btn-quiet btn-small"
@@ -219,15 +221,18 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
             Files
           </button>
         )}
-        <button
-          type="button"
-          className="btn btn-quiet btn-small"
-          aria-pressed={settings.dock === 'preview'}
-          onClick={() => setDock(settings.dock === 'preview' ? null : 'preview')}
-        >
-          Preview
-        </button>
-        {agent.primaryInterface === 'web' &&
+        {denied ? null : (
+          <button
+            type="button"
+            className="btn btn-quiet btn-small"
+            aria-pressed={settings.dock === 'preview'}
+            onClick={() => setDock(settings.dock === 'preview' ? null : 'preview')}
+          >
+            Preview
+          </button>
+        )}
+        {!denied &&
+        agent.primaryInterface === 'web' &&
         agent.appPath !== null &&
         agent.appPath !== undefined ? (
           <a
@@ -277,6 +282,14 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
         >
           {view === 'settings' ? (
             <AgentSettings agent={agent} />
+          ) : denied ? (
+            <div className="chat">
+              <div className="messages">
+                <p className="muted">
+                  Administrators can see and operate this agent, but not read its conversation.
+                </p>
+              </div>
+            </div>
           ) : view === 'terminal' && views.includes('terminal') ? (
             <TerminalView agent={agent} />
           ) : views.includes('chat') ? (
