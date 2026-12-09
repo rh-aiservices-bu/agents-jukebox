@@ -217,11 +217,11 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Five rows declare chat: ocbox and hmbox natively, cxbox through the pinned
+// Six rows declare chat: ocbox and hmbox natively, cxbox through the pinned
 // Codex ACP adapter its image carries (#384), qcbox through Qwen Code's own
-// `--acp` server (#386) and ccbox through the pinned Claude Code ACP adapter
-// with its Agent SDK child pinned to the image CLI (#385); ompbox (#387)
-// stays terminal-only while its MaaS model-id resolution is blocked.
+// `--acp` server (#386), ccbox through the pinned Claude Code ACP adapter
+// with its Agent SDK child pinned to the image CLI (#385) and ompbox through
+// omp's own `acp` server behind the model-flag wrapper (#387).
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   ccbox: {
     // #385 — chat through the pinned Claude Code ACP adapter
@@ -276,19 +276,19 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     memoryDir: null,
   },
   ompbox: {
-    // #387 — the image carries the `ompbox-session` wrapper (omp speaks ACP)
-    // and the session host, but the row stays terminal-only: omp's `aiand`
-    // provider cannot resolve this deployment's MaaS publisher model id
-    // (publishers/prelude-maas/models/gemma4 is not in its discovered
-    // catalog), so every chat turn fails `prompt_failed` before a request.
-    // Declaring chat resumes when the model mapping is fixed.
+    // #387 — chat through omp's own ACP server: the image carries the
+    // `ompbox-session` wrapper, which expands JUKEBOX_LLM_MODEL into the
+    // `aiand/<model>` flag a bare `omp acp` lacks. The MaaS proxy's
+    // `/v1/models` lists publisher-style ids (`publishers/prelude-maas/...`),
+    // so omp's discovered `aiand` catalog resolves them and turns complete
+    // (wire record logs/m28/387-wire/; live rows on 18.12.2-48).
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-48@sha256:193f112a80191e76e4b37b23de101f4783b501707614704601f51b2fc7c8dad6',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-52@sha256:16764d7f36c708745486a0e608646dd74cb0a130c731f80d8720186d90a3b072',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/ompbox-session'],
+    sessionResume: true,
     memoryDir: null,
   },
   hmbox: {
