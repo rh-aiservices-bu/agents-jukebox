@@ -49,6 +49,27 @@ function attachment(name = 'notes.txt'): File {
   return new File(['abc'], name);
 }
 
+/** Captures the hook's two-minute wait timer without scheduling it, so a test
+ *  can fire it while React still owns the effect cleanup — the race the hook
+ *  must survive. Every other timer, React's scheduler included, passes
+ *  through. */
+function captureWakeTimers(): Array<() => void> {
+  const callbacks: Array<() => void> = [];
+  const realSetTimeout = globalThis.setTimeout;
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+    callback: TimerHandler,
+    delay?: number,
+    ...args: unknown[]
+  ) => {
+    if (typeof callback === 'function' && delay === WAKE_UPLOAD_TIMEOUT_MS) {
+      callbacks.push(() => (callback as (...rest: unknown[]) => void)(...args));
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }
+    return realSetTimeout(callback, delay, ...args);
+  }) as typeof setTimeout);
+  return callbacks;
+}
+
 function apiReply(status: number, body: unknown): unknown {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
@@ -68,6 +89,7 @@ const onUpload = vi.fn(async (_files: File[], _target: WakeUploadTarget) => unde
 afterEach(() => {
   onUpload.mockClear();
   dismissNotice();
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -106,6 +128,7 @@ describe('useWakeUpload', () => {
     });
     expect(result.current.waking).toBe(false);
     expect(result.current.error).toBe(WAKE_UPLOAD_TIMEOUT_MESSAGE);
+    expect(getNotice()).toBe(WAKE_UPLOAD_TIMEOUT_MESSAGE);
     expect(onUpload).not.toHaveBeenCalled();
   });
 
@@ -121,7 +144,71 @@ describe('useWakeUpload', () => {
       expect(result.current.error).toBe(AGENT_BUSY_MESSAGE);
     });
     expect(result.current.waking).toBe(false);
+    expect(getNotice()).toBe(AGENT_BUSY_MESSAGE);
     expect(onUpload).not.toHaveBeenCalled();
+  });
+
+  it('reports a refusal through the shell when it drops the queue just before the view detaches', async () => {
+    vi.useFakeTimers();
+    const { settle } = deferredFetch();
+    const seen: (string | null)[] = [];
+    const unsubscribe = subscribeNotices(() => seen.push(getNotice()));
+    try {
+      const { result, unmount } = renderHook(() =>
+        useWakeUpload({ target: hookProps().target, running: false, onUpload }),
+      );
+      act(() => {
+        result.current.request([attachment()]);
+      });
+      await act(async () => {
+        settle(
+          apiReply(409, {
+            error: { code: 'agent_busy', message: 'an earlier operation is pending' },
+          }),
+        );
+      });
+      expect(result.current.error).toBe(AGENT_BUSY_MESSAGE);
+      // The refusal is the drop site, so the notice is there even though the
+      // view is about to unmount and its cleanup finds no queue to drop.
+      expect(getNotice()).toBe(AGENT_BUSY_MESSAGE);
+      unmount();
+      expect(seen).toEqual([AGENT_BUSY_MESSAGE]);
+      expect(getNotice()).toBe(AGENT_BUSY_MESSAGE);
+      expect(onUpload).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('reports the wait timeout at its drop site when it lands just before the view detaches', () => {
+    vi.useFakeTimers();
+    const seen: (string | null)[] = [];
+    const unsubscribe = subscribeNotices(() => seen.push(getNotice()));
+    try {
+      const { result, unmount } = renderHook(() =>
+        useWakeUpload({
+          target: hookProps().target,
+          running: true,
+          channelState: 'connecting',
+          onUpload,
+        }),
+      );
+      act(() => {
+        result.current.request([attachment()]);
+      });
+      expect(result.current.waking).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(WAKE_UPLOAD_TIMEOUT_MS);
+      });
+      expect(result.current.waking).toBe(false);
+      expect(result.current.error).toBe(WAKE_UPLOAD_TIMEOUT_MESSAGE);
+      expect(getNotice()).toBe(WAKE_UPLOAD_TIMEOUT_MESSAGE);
+      unmount();
+      expect(seen).toEqual([WAKE_UPLOAD_TIMEOUT_MESSAGE]);
+      expect(onUpload).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
   });
 
   it('hands the gesture target, not the current props, to the upload', async () => {
@@ -144,6 +231,7 @@ describe('useWakeUpload', () => {
       expect(onUpload).toHaveBeenCalledTimes(1);
     });
     expect(onUpload.mock.calls[0]?.[1]).toEqual({ agentId: 'a1', sessionId: 's1', dir: 'uploads' });
+    expect(getNotice()).toBeNull();
   });
 
   it.each([
@@ -257,19 +345,103 @@ describe('useWakeUpload', () => {
     }
   });
 
-  it('drops a queued upload and reports the cancellation when the view unmounts', async () => {
+  it('drops a queued upload and reports the cancellation once when the view unmounts', async () => {
     stubFetch();
-    const { result, unmount } = renderHook(() =>
-      useWakeUpload({ target: hookProps().target, running: false, onUpload }),
-    );
-    act(() => {
-      result.current.request([attachment()]);
-    });
-    expect(result.current.waking).toBe(true);
-    unmount();
-    await act(async () => undefined);
-    expect(onUpload).not.toHaveBeenCalled();
-    expect(getNotice()).toBe(WAKE_UPLOAD_CANCELLED_MESSAGE);
+    const seen: (string | null)[] = [];
+    const unsubscribe = subscribeNotices(() => seen.push(getNotice()));
+    try {
+      const { result, unmount } = renderHook(() =>
+        useWakeUpload({ target: hookProps().target, running: false, onUpload }),
+      );
+      act(() => {
+        result.current.request([attachment()]);
+      });
+      expect(result.current.waking).toBe(true);
+      unmount();
+      await act(async () => undefined);
+      expect(onUpload).not.toHaveBeenCalled();
+      expect(seen).toEqual([WAKE_UPLOAD_CANCELLED_MESSAGE]);
+      expect(getNotice()).toBe(WAKE_UPLOAD_CANCELLED_MESSAGE);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('leaves a dropped queue’s wait timer inert, even when it fires before cleanup', () => {
+    vi.useFakeTimers();
+    const callbacks = captureWakeTimers();
+    const seen: (string | null)[] = [];
+    const unsubscribe = subscribeNotices(() => seen.push(getNotice()));
+    try {
+      const { result, rerender, unmount } = renderHook(
+        (props: HookProps) =>
+          useWakeUpload({
+            target: props.target,
+            running: props.running,
+            channelState: props.channelState,
+            onUpload,
+          }),
+        { initialProps: hookProps({ running: true, channelState: 'connecting' }) },
+      );
+      act(() => {
+        result.current.request([attachment('a.txt')]);
+      });
+      expect(result.current.waking).toBe(true);
+      // The target change drops the queue and advances its generation.
+      rerender(hookProps({ target: VIEW_B, running: true, channelState: 'connecting' }));
+      expect(result.current.waking).toBe(false);
+      expect(getNotice()).toBe(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
+      // Fire whatever the dropped queue armed, as if the timer beat the effect
+      // cleanup: it must not upload, repaint an error or announce a second time.
+      act(() => {
+        for (const fire of callbacks) fire();
+      });
+      expect(result.current.error).toBeNull();
+      expect(getNotice()).toBe(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
+      unmount();
+      expect(seen).toEqual([WAKE_UPLOAD_TARGET_CHANGED_MESSAGE]);
+      expect(onUpload).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('announces a dropped queue exactly once when later paths try to drop it again', async () => {
+    vi.useFakeTimers();
+    const { settle } = deferredFetch();
+    const seen: (string | null)[] = [];
+    const unsubscribe = subscribeNotices(() => seen.push(getNotice()));
+    try {
+      const { result, rerender, unmount } = renderHook(
+        (props: HookProps) =>
+          useWakeUpload({
+            target: props.target,
+            running: props.running,
+            channelState: props.channelState,
+            onUpload,
+          }),
+        { initialProps: hookProps() },
+      );
+      act(() => {
+        result.current.request([attachment('a.txt')]);
+      });
+      rerender(hookProps({ target: VIEW_B, running: true, channelState: 'connected' }));
+      expect(getNotice()).toBe(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
+      // The obsolete start's refusal arrives after the drop: a no-op.
+      await act(async () => {
+        settle(
+          apiReply(409, {
+            error: { code: 'agent_busy', message: 'an earlier operation is pending' },
+          }),
+        );
+      });
+      expect(result.current.error).toBeNull();
+      unmount();
+      expect(seen).toEqual([WAKE_UPLOAD_TARGET_CHANGED_MESSAGE]);
+      expect(onUpload).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
   });
 
   it('shows the cancellation in the shell after the view unmounts, with no queue left', async () => {

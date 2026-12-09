@@ -7,15 +7,21 @@
  * like the chat's wake: this path has no server-supplied deadline.
  *
  * A gesture is bound to the view target it was made on — agent, session and
- * destination directory — at drop time. Every queue carries the generation it
- * was created in: a target change, a newer gesture, a timeout or an unmount
- * advances it, and every asynchronous callback (the start, the wait's timer)
- * checks its generation before writing state, so an obsolete request can never
- * clear the current queue, replace the current view's error or gate the new
- * view. A cancelled queue is reported through the app-level notice store —
- * the notice outlives the view that dropped it (navigation, a closed dock, a
- * tab switch) — while a start refusal or the wait's timeout stays a view
- * error.
+ * destination directory — at drop time. Every queue is stamped with the
+ * generation it was created in: a target change, a newer gesture, a timeout, a
+ * refusal, a handoff or an unmount advances it, and every asynchronous callback
+ * (the start, the wait's timer) compares that stamp before writing state, so
+ * an obsolete request can never clear the current queue, replace the current
+ * view's error or gate the new view.
+ *
+ * A queue is never dropped silently: the single `dropQueue` helper cancels its
+ * timer, clears it and reports it through the app-level notice store at the
+ * drop site, so the message survives the view that dropped it (navigation, a
+ * closed dock, a tab switch, an unmount) and a refusal or timeout that lands
+ * just before React runs a passive cleanup is still reported. The unmount
+ * cleanup only drops a queue that still belongs to its own generation, and
+ * dropping an already-dropped queue is a no-op, so no path can lose the
+ * message or announce it twice.
  */
 import {
   mapLifecycleError,
@@ -23,7 +29,7 @@ import {
   startAgent,
 } from '@agents-jukebox/client-logic/agentApi';
 import type { AgentChannelState, SessionFileDir } from '@agents-jukebox/shared';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { notifyNotice } from '../data/notices';
 
 export const WAKE_UPLOAD_TIMEOUT_MS = 120_000;
@@ -67,6 +73,9 @@ export interface WakeUpload {
 interface PendingUpload {
   files: File[];
   target: WakeUploadTarget;
+  /** The generation this queue was created in; callbacks compare this stamp,
+   *  never the mutable current value. */
+  generation: number;
 }
 
 export function useWakeUpload({
@@ -82,17 +91,42 @@ export function useWakeUpload({
   const deadline = useRef(0);
   const uploadRef = useRef(onUpload);
   uploadRef.current = onUpload;
-  // The queue's generation. A gesture stamps its queue with the next value and
-  // a target change, a timeout or an unmount advances it; a callback from a
-  // superseded generation writes no state at all.
+  // The newest queue's generation. A gesture stamps its queue with the next
+  // value and every drop advances it; a callback from a superseded queue writes
+  // no state at all.
   const generation = useRef(0);
   const pendingRef = useRef<PendingUpload | null>(null);
-  pendingRef.current = pending;
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const ready = running && (channelState === undefined || channelState === 'connected');
 
+  // The one exit for a dropped queue, used at every drop site so the notice is
+  // emitted where the queue is dropped — never later in a passive cleanup that
+  // a refusal or timer can beat. A queue that is no longer current (already
+  // dropped, superseded or handed off) is a no-op: an old callback can neither
+  // drop the queue that replaced it nor announce the same drop twice.
+  const dropQueue = useCallback((queued: PendingUpload | null, message: string): boolean => {
+    if (
+      queued === null ||
+      pendingRef.current !== queued ||
+      queued.generation !== generation.current
+    ) {
+      return false;
+    }
+    pendingRef.current = null;
+    generation.current += 1;
+    if (timer.current !== null) {
+      clearTimeout(timer.current);
+      timer.current = null;
+    }
+    setPending(null);
+    setStarting(false);
+    notifyNotice(message);
+    return true;
+  }, []);
+
   const request = (files: File[]): void => {
-    if (files.length === 0 || pending !== null) return;
+    if (files.length === 0 || pendingRef.current !== null) return;
     setError(null);
     const captured: WakeUploadTarget = { agentId, sessionId, dir };
     if (ready) {
@@ -101,7 +135,11 @@ export function useWakeUpload({
     }
     const generationAtGesture = generation.current + 1;
     generation.current = generationAtGesture;
-    const queued: PendingUpload = { files, target: captured };
+    const queued: PendingUpload = {
+      files,
+      target: captured,
+      generation: generationAtGesture,
+    };
     pendingRef.current = queued;
     deadline.current = Date.now() + WAKE_UPLOAD_TIMEOUT_MS;
     setPending(queued);
@@ -114,13 +152,10 @@ export function useWakeUpload({
         setStarting(false);
       },
       (err) => {
-        // A superseded refusal must not clear or repaint the current queue.
-        if (generation.current !== generationAtGesture) return;
-        generation.current += 1;
-        pendingRef.current = null;
-        setStarting(false);
-        setPending(null);
-        setError(mapLifecycleError(err));
+        // The refusal drops its own queue and reports it here; a superseded
+        // refusal is a no-op and must not clear or repaint the current queue.
+        const message = mapLifecycleError(err);
+        if (dropQueue(queued, message)) setError(message);
       },
     );
   };
@@ -132,66 +167,69 @@ export function useWakeUpload({
   // this hook now renders for; the notice goes to the shell so it survives
   // the view that dropped the file.
   useEffect(() => {
-    if (pending === null) return;
+    if (pending === null || pendingRef.current !== pending) return;
     const captured = pending.target;
     if (captured.agentId !== agentId || captured.sessionId !== sessionId || captured.dir !== dir) {
-      generation.current += 1;
-      pendingRef.current = null;
-      setPending(null);
-      setStarting(false);
-      setError(null);
-      notifyNotice(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
+      if (dropQueue(pending, WAKE_UPLOAD_TARGET_CHANGED_MESSAGE)) setError(null);
       return;
     }
     if (starting) return;
     if (channelState === 'unavailable') {
-      generation.current += 1;
-      pendingRef.current = null;
-      setPending(null);
-      setError(SESSION_CHANNEL_UNAVAILABLE_MESSAGE);
+      if (dropQueue(pending, SESSION_CHANNEL_UNAVAILABLE_MESSAGE)) {
+        setError(SESSION_CHANNEL_UNAVAILABLE_MESSAGE);
+      }
       return;
     }
     if (!running) return;
     if (channelState !== undefined && channelState !== 'connected') return;
+    // The queue becomes the upload: clear it without a notice, advance the
+    // generation and drop the timer so the start callbacks and the wait are
+    // inert from here on.
     generation.current += 1;
     pendingRef.current = null;
+    if (timer.current !== null) {
+      clearTimeout(timer.current);
+      timer.current = null;
+    }
     setPending(null);
     void uploadRef.current(pending.files, captured);
-  }, [pending, starting, running, channelState, agentId, sessionId, dir]);
+  }, [pending, starting, running, channelState, agentId, sessionId, dir, dropQueue]);
 
   // The chat bounds its wake with the server's wait; this gesture has no
-  // server-supplied bound, so the same two-minute fallback applies. The timer
-  // carries its queue's generation: once that queue is gone, firing late must
-  // not erase the queue that replaced it.
+  // server-supplied bound, so the same two-minute fallback applies. The
+  // callback carries its queue and the queue carries its stamp: a timer that
+  // fires after a drop — even before React runs the effect cleanup — compares
+  // against its own generation and writes nothing.
   useEffect(() => {
-    if (pending === null) return;
-    const generationAtWait = generation.current;
-    const timer = setTimeout(
+    if (pending === null || pendingRef.current !== pending) return;
+    const queued = pending;
+    const timerId = setTimeout(
       () => {
-        if (generation.current !== generationAtWait) return;
-        generation.current += 1;
-        pendingRef.current = null;
-        setPending(null);
-        setStarting(false);
-        setError(WAKE_UPLOAD_TIMEOUT_MESSAGE);
+        if (dropQueue(queued, WAKE_UPLOAD_TIMEOUT_MESSAGE)) {
+          setError(WAKE_UPLOAD_TIMEOUT_MESSAGE);
+        }
       },
       Math.max(0, deadline.current - Date.now()),
     );
-    return () => clearTimeout(timer);
-  }, [pending]);
+    timer.current = timerId;
+    return () => {
+      clearTimeout(timerId);
+      if (timer.current === timerId) timer.current = null;
+    };
+  }, [pending, dropQueue]);
 
-  // The queue belongs to this mount: leaving the view cancels it and says so
-  // through the shell, because the view can no longer show it. The generation
-  // bump turns any in-flight start or timer callback into a no-op, and the
-  // next mount starts with no queue.
+  // The queue belongs to this mount: leaving the view drops it and says so
+  // through the shell, because the view can no longer show it. Only a queue
+  // that still belongs to its own generation is dropped; a queue a refusal or
+  // the timer already dropped announced itself at that drop site, so this
+  // cleanup adds nothing.
   useEffect(() => {
     return () => {
-      if (pendingRef.current === null) return;
-      generation.current += 1;
-      pendingRef.current = null;
-      notifyNotice(WAKE_UPLOAD_CANCELLED_MESSAGE);
+      const queued = pendingRef.current;
+      if (queued === null || queued.generation !== generation.current) return;
+      dropQueue(queued, WAKE_UPLOAD_CANCELLED_MESSAGE);
     };
-  }, []);
+  }, [dropQueue]);
 
   const clear = (): void => setError(null);
 
