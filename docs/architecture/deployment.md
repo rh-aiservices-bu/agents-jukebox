@@ -40,11 +40,12 @@ Harness images: the six catalog rows start from `DEFAULT_HARNESS_CATALOG`
 (`apps/backend/src/config.ts`). All six harnesses are built and
 published by `.github/workflows/harness-images.yml` from `images/<key>/`
 to `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` only after the
-contract check passes; ocbox, hmbox, cxbox (#384) and ccbox (#385)
-additionally carry the session host from #352's digest-pinned image and the
-entry-16 main-process wrapper; cxbox and ccbox also carry their pinned ACP
-adapters (Codex and Claude Code respectively — ccbox's catalog row does not
-declare chat yet). The console consumes them through the full
+contract check passes; ocbox, hmbox, cxbox (#384), ccbox (#385) and qcbox
+(#386) additionally carry the session host from #352's digest-pinned image
+and the entry-16 main-process wrapper; cxbox and ccbox also carry their
+pinned ACP adapters (Codex and Claude Code respectively — ccbox's catalog
+row does not declare chat yet), and qcbox's qwen is its own ACP server. The
+console consumes them through the full
 `tag@sha256:<digest>` pin, and a deploy does not re-seed catalog rows (the
 seed is `ON CONFLICT DO NOTHING`), so an existing install switches a row
 through `PUT /api/admin/harnesses/:key`. See

@@ -1445,12 +1445,13 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 - Harness images: the shipped defaults for all six harnesses are
   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>:<version>-<run>@sha256:<digest>`,
   built in this repository (`images/<key>`, #398, #357, #378) on the shared
-  base (#397); ocbox, hmbox, cxbox (#384) and ccbox (#385) also carry the
-  session host and its main-process wrapper (contract entry 16, #505); cxbox
-  additionally carries the pinned Codex ACP adapter its `cxbox-session`
-  wrapper execs, and ccbox the pinned Claude Code ACP adapter (its catalog row
-  does not declare chat yet — the adapter's Agent SDK turn hangs under the
-  MaaS proxy). All are seeded
+  base (#397); ocbox, hmbox, cxbox (#384), ccbox (#385) and qcbox (#386)
+  also carry the session host and its main-process wrapper (contract entry
+  16, #505); cxbox additionally carries the pinned Codex ACP adapter its
+  `cxbox-session` wrapper execs, ccbox the pinned Claude Code ACP adapter
+  (its catalog row does not declare chat yet — the adapter's Agent SDK turn
+  hangs under the MaaS proxy), and qcbox's qwen speaks ACP itself
+  (`qwen --acp`, no separate adapter). All are seeded
   from `config.ts` `DEFAULT_HARNESS_CATALOG` (#90) and run as an arbitrary
   uid (#68): per-harness state dirs pre-created 0777 under `/sandbox`
   (hmbox's under the mounted `/sandbox/home`; manifest

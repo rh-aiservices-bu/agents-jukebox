@@ -21,6 +21,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   and then no turn under the MaaS proxy while the image's own CLI answers, so
   the catalog row stays terminal-only until that clears. The egress binaries
   are unchanged (`HARNESS_BINARIES.ccbox` keeps the CLI-only list).
+- feat(qcbox): the qcbox image carries Qwen Code 0.29.6 (ACP-capable) and
+  the shared digest-pinned session host plus the entry-16 main wrapper
+  (#386, M28 28.1c). qwen is the ACP server itself (`qwen --acp`, checked at
+  build time from the help text; no ACP session runs at build), so there is
+  no separate adapter package to pin; the image copies the #352 host and
+  verifies its published SHA-256. The session host selects a new
+  `QwenAdapter` for `qcbox` (the OpenCode dialect unchanged, no ACP
+  `authenticate` — the only method needs the `OPENAI_API_KEY` env pair the
+  sandbox already carries — and the standard permission mapping stays). The
+  catalog chat row and the live rows follow the image build. The egress
+  allowlist is unchanged: `HARNESS_BINARIES.qcbox` already lists node
+  (`/usr/bin/node-24`, `/usr/local/bin/node`) and
+  `/usr/local/lib/node_modules/@qwen-code/**`, the whole TLS-client set the
+  wire record needs.
 
 - feat(credentials): short-lived GitHub App installation tokens (#389, M29 28.4)
   — a singleton token service in the platform namespace mints ≤1 h
@@ -30,7 +44,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   sandbox, a log or the database; the sandbox holds only the provider
   placeholder; removing the connection ends access at the token's own expiry
   (≤1 h). Owner-gated live rows OWED.
-
 
 - feat(cxbox): cxbox is chat-declared (#384, M28 28.1a) — the catalog row
   carries the pinned adapter image `0.163.0-44`, `interfaces: ['terminal',

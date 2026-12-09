@@ -10,9 +10,9 @@
   `node --build-sea` (CI only — the container's Node 22 cannot build it).
 - Files: `src/index.ts` (env + entry), `src/host.ts` (wiring, commands,
   permission backstop), `src/acp/client.ts` (stdio JSON-RPC), `src/adapters/`
-  (ACP → shared session events; `hermes.ts` (hmbox), `codex.ts` (cxbox) and
-  `claude.ts` (ccbox) are the harness subclasses and `factory.ts` selects
-  them), `src/channel/client.ts` (ws, hello, ack,
+  (ACP → shared session events; `hermes.ts` (hmbox), `codex.ts` (cxbox),
+  `claude.ts` (ccbox) and `qwen.ts` (qcbox) are the harness subclasses and
+  `factory.ts` selects them), `src/channel/client.ts` (ws, hello, ack,
   heartbeat, backoff), `src/journal.ts` (NDJSON journal + command dedupe),
   `src/log.ts`.
 - Env comes only from `SESSION_ENV_NAMES` in `@agents-jukebox/shared`:
@@ -23,7 +23,7 @@
   | `JUKEBOX_AGENT_ID` | agent uuid; must match the URL path |
   | `JUKEBOX_SESSION_COMMAND` | JSON argv for the harness (`["opencode","acp"]`) |
   | `JUKEBOX_PERMISSION_TIMEOUT_S` | console setting; the host backstop is +30 s |
-  | `JUKEBOX_HARNESS` | harness key; selects the ACP adapter (ocbox → OpenCode, hmbox → Hermes, cxbox → Codex, ccbox → Claude Code); absent on a pre-#378 console = ocbox |
+  | `JUKEBOX_HARNESS` | harness key; selects the ACP adapter (ocbox → OpenCode, hmbox → Hermes, cxbox → Codex, ccbox → Claude Code, qcbox → Qwen Code); absent on a pre-#378 console = ocbox |
   | `JUKEBOX_JOURNAL_MAX_BYTES` | optional, default 64 MiB |
   | `HOME` | journal root `$HOME/.jukebox/session-host/` |
   | `JUKEBOX_CHANNEL_TOKEN` | `openshell:resolve:env:` placeholder; sent as `Authorization: Bearer`, substituted by the egress proxy (S18). The real secret never reaches the host. |

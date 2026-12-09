@@ -1,25 +1,41 @@
 # images/qcbox/Containerfile — Qwen Code harness image (#398, M32).
 #
-# Built FROM the Jukebox harness base (#397) and adds only the Qwen Code
-# CLI, its state dir and the state-dir manifest. What the image must
-# provide is docs/architecture/harness-image-contract.md, checked by
+# Built FROM the Jukebox harness base (#397) and adds the Qwen Code CLI,
+# the shared session host and the entry-16 main wrapper, its state dir and
+# the state-dir manifest. What the image must provide is
+# docs/architecture/harness-image-contract.md, checked by
 # images/contract-check.sh (stage `harness`).
 #
-# The build context is the REPOSITORY ROOT, and both build arguments are
-# required — no default may hide a wrong base or a drifting version:
+# The build context is the REPOSITORY ROOT, and the three build arguments
+# are required — no default may hide a wrong base, a drifting version or an
+# unpinned host:
 #   docker build -f images/qcbox/Containerfile \
 #     --build-arg BASE_IMAGE=<base tag@sha256:digest> \
-#     --build-arg HARNESS_VERSION=$(cat images/qcbox/version) .
+#     --build-arg HARNESS_VERSION=$(cat images/qcbox/version) \
+#     --build-arg SESSION_HOST_IMAGE=$(cat images/ocbox/session-host.pin) .
 #
 # Integrity: the npm registry's own SRI (the lockfile-style integrity that
 # `npm install` verifies) is the provenance of the package; the exact
 # version is in the install spec. The version guard after install is the
 # backstop: a CLI that reports anything but HARNESS_VERSION fails the
-# build.
+# build. 0.29.6 is the version the ACP wire was recorded on (#386,
+# logs/m28/386-wire): qwen itself is the ACP server (`qwen --acp`), so the
+# image installs no separate adapter package, and the `--acp` help guard
+# below fails the build if the CLI ever drops the flag. The catalog chat
+# row follows the image build; this change does not declare it.
+#
+# The session host is copied from the digest-pinned #352 OCI image; the pin
+# is images/ocbox/session-host.pin (shared by every carrier) and the build
+# verifies its published SHA-256.
 ARG BASE_IMAGE
+ARG SESSION_HOST_IMAGE
+# BuildKit cannot expand a variable in COPY --from; define the pinned
+# session-host image as a build-time stage and copy from its name.
+FROM ${SESSION_HOST_IMAGE} AS session-host
 FROM ${BASE_IMAGE}
 ARG HARNESS_VERSION
-RUN test -n "$HARNESS_VERSION"
+ARG SESSION_HOST_IMAGE
+RUN test -n "$HARNESS_VERSION" && test -n "$SESSION_HOST_IMAGE"
 
 LABEL org.opencontainers.image.title="agents-jukebox qcbox" \
       org.opencontainers.image.version="${HARNESS_VERSION}" \
@@ -28,7 +44,9 @@ LABEL org.opencontainers.image.title="agents-jukebox qcbox" \
 # NPM_CONFIG_PREFIX=/usr/local is inherited from the base, so the package
 # lands under /usr/local/lib/node_modules and the bin at
 # /usr/local/bin/qwen — the paths HARNESS_BINARIES and the provider
-# profiles name. npm's cache is build debris, not image content.
+# profiles name. npm's cache is build debris, not image content. The
+# `--acp` probe is a help-text guard only: the build never starts an ACP
+# session.
 RUN set -e; \
     npm install -g --no-audit --no-fund "@qwen-code/qwen-code@${HARNESS_VERSION}"; \
     npm cache clean --force; \
@@ -41,7 +59,44 @@ RUN set -e; \
       *"$HARNESS_VERSION"*) ;; \
       *) echo "qwen version mismatch" >&2; exit 1 ;; \
     esac; \
+    help=$(HOME=/tmp/build-home qwen --help 2>&1) || { printf '%s\n' "$help"; echo "qwen --help failed" >&2; exit 1; }; \
+    case "$help" in \
+      *'--acp'*) ;; \
+      *) echo "qwen does not offer --acp; the ACP session command cannot start" >&2; exit 1 ;; \
+    esac; \
     rm -rf /tmp/build-home
+
+# Session host (D-G): copied from the digest-pinned #352 OCI image, never
+# built here. The published checksum must match the installed bytes; the
+# host is 0755 root-owned, readable/executable by an arbitrary uid, and is
+# not in HARNESS_BINARIES (the MaaS profile); the channel provider profile
+# allow-lists it once qcbox declares chat (#386).
+#
+# The host is a Node SEA binary linked against libatomic.so.1; the Stream 10
+# base does not install it by default (the host image's own base does). The
+# `ldd` guard below turns a missing runtime library into a build failure
+# instead of a gate failure.
+RUN dnf -y --setopt=install_weak_deps=False install libatomic \
+    && dnf clean all && rm -rf /var/cache/dnf
+COPY --from=session-host /jukebox-session-host /usr/local/bin/jukebox-session-host
+COPY --from=session-host /jukebox-session-host.sha256 /etc/codebox/session-host.sha256
+RUN set -e; \
+    cd /usr/local/bin; \
+    sha256sum -c /etc/codebox/session-host.sha256; \
+    chmod 0755 /usr/local/bin/jukebox-session-host; \
+    chmod 0644 /etc/codebox/session-host.sha256; \
+    if ldd /usr/local/bin/jukebox-session-host | grep -q 'not found'; then \
+      ldd /usr/local/bin/jukebox-session-host >&2; \
+      echo "session host has unresolved shared libraries" >&2; \
+      exit 1; \
+    fi
+
+# Contract entry 16 (#505): the canonical main-process wrapper a chat
+# sandbox's create spec runs in the image (ADR-016 §7). It starts the same
+# tmux host as the reconciler's ensure literal, then holds the sandbox; the
+# contract check gates it beside the session host.
+COPY images/session-host-main /usr/local/bin/jukebox-session-host-main
+RUN chmod 0755 /usr/local/bin/jukebox-session-host-main
 
 # Contract entry 3: the state dir 0777 and the exact manifest line. The
 # path equals HARNESS_STATE_DIRS.qcbox in packages/shared; the drift test

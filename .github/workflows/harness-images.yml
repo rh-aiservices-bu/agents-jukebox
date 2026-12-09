@@ -423,7 +423,7 @@ jobs:
           persist-credentials: false
 
       # The shared session-host pin for every image that carries the host
-      # (ocbox, hmbox, cxbox and ccbox). It is refreshed from a
+      # (ocbox, hmbox, cxbox, ccbox and qcbox). It is refreshed from a
       # session-host.yml run before a dispatch.
       - name: Read the session host pin
         id: session_host
