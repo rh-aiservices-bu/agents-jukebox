@@ -2113,8 +2113,8 @@ describe('reconciler loop (unit)', () => {
   });
 
   // #585 — the completion line. A terminal-only sandbox's start completes at
-  // the observed running transition; a chat sandbox's completes at the
-  // channel hello (readStartTiming), so the loop must not double-report it.
+  // the observed running transition; a chat sandbox's at the connected
+  // supervision tick below, carrying the registry's hello stamp.
   it('#585: a terminal-only start logs one running line and clears the intent', async () => {
     const harness = makeHarness({ agentIds: [A] });
     const intentAt = new Date(Date.now() - 2_000);
@@ -2145,24 +2145,58 @@ describe('reconciler loop (unit)', () => {
     expect(harness.runtimeStore.clearStartIntent).toHaveBeenCalledWith(A);
   });
 
-  it('#585: a chat start emits no running line; the channel hello owns it', async () => {
+  it('#585: a chat start emits one channel line at the connected tick, with phases', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    const intentAt = new Date(Date.now() - 3_000);
+    addRow(harness, A, {
+      desired: 'running',
+      observed: 'running',
+      chatComposed: true,
+      hostStart: 'image',
+      channelState: null,
+      startIntentAt: intentAt,
+      startIntentTrigger: 'manual',
+      startAcceptedAt: new Date(Date.now() - 2_000),
+      runningSince: new Date(Date.now() - 1_000),
+    });
+    harness.setPhase(A, 'ready');
+    harness.setChannel(A, true);
+    await harness.loop.tickOnce();
+
+    const lines = harness.timingLogs.filter((line) => line.msg === 'agent start timing');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.fields).toMatchObject({
+      agentId: A,
+      harness: 'ccbox',
+      trigger: 'manual',
+      outcome: 'channel',
+    });
+    expect(typeof lines[0]?.fields.intentToStartMs).toBe('number');
+    expect(typeof lines[0]?.fields.startToRunningMs).toBe('number');
+    expect(typeof lines[0]?.fields.runningToChannelMs).toBe('number');
+    expect(typeof lines[0]?.fields.requestToChannelMs).toBe('number');
+    expect(harness.runtimeStore.clearStartIntent).toHaveBeenCalledWith(A);
+
+    // A later connected tick is not a new start.
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.timingLogs.filter((line) => line.msg === 'agent start timing')).toHaveLength(1);
+  });
+
+  it('#585: a chat connect with no start intent logs nothing (a reconcile/reconnect)', async () => {
     const harness = makeHarness({ agentIds: [A] });
     addRow(harness, A, {
       desired: 'running',
-      observed: 'off',
+      observed: 'running',
       chatComposed: true,
-      startIntentAt: new Date(Date.now() - 1_000),
-      startIntentTrigger: 'wake',
+      hostStart: 'image',
+      channelState: null,
     });
-    harness.setPhase(A, 'absent');
-    await harness.loop.tickOnce();
     harness.setPhase(A, 'ready');
-    harness.due(A);
+    harness.setChannel(A, true);
     await harness.loop.tickOnce();
-
-    expect(harness.rows.get(A)?.observed).toBe('running');
     expect(harness.timingLogs.filter((line) => line.msg === 'agent start timing')).toHaveLength(0);
-    expect(harness.runtimeStore.clearStartIntent).not.toHaveBeenCalled();
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
   });
 
   it('a starting sandbox whose claim does not bind is the recorded volume_provision_failed', async () => {

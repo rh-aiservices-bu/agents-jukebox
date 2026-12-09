@@ -27,11 +27,12 @@ output, a file name, gateway text or an error string.
 | `runningToChannelMs` | running → the session channel hello (chat only) |
 | `requestToRunningMs` / `requestToChannelMs` | intent → running / intent → channel |
 
-A start emits **one** terminal line: the channel hello for a chat sandbox
-(the pod that terminates the hello reads `agent_runtime`), the observed
-running transition for a terminal-only one, or the attempt bound. A
-reconnecting chat sandbox may emit further `channel` lines with the same
-`intentAt`; the aggregator keeps the first.
+A start emits **one** terminal line: the connected supervision tick for a
+chat sandbox (it carries the registry's hello timestamp, so the phases are
+the real ones), the observed running transition for a terminal-only one, or
+the attempt bound. A reconnect after that line is not a new start (the
+intent was cleared); a drop before the first line keeps the intent and still
+emits once.
 
 ## Where the stamps live
 
@@ -67,14 +68,13 @@ forces one completion kind. Its unit tests are
   `trigger: reconcile`. That is the earliest moment the loop can know it.
 - **A same-state Start on an already running agent is not stamped**
   (`stampStartIntent` skips `observed_state = 'running'`), so a later
-  reconciler-only restart cannot inherit an old intent. A reconnect whose
-  intent was never cleared (chat) may add a `channel` line whose phase
-  medians use the previous run's `running_since`; the aggregator's per-start
-  dedupe already keeps the first line, and `requestToChannelMs` (the p50/p90
-  sample) is unaffected.
-- **The channel line is exact across pods** because it reads the row, not
-  memory; a read failure logs one warning and is repaired by the next
-  start's line.
+  reconciler-only restart cannot inherit an old intent.
+- **The channel line is the pod that observes the connection** (the same
+  `channelState = 'connected'` projection the UI calls chat-ready), carrying
+  the registry's hello stamp. With one console replica (ADR-016 D7) that is
+  the pod that terminated the hello; a second replica would need a cross-pod
+  connected signal (the existing #271 limitation), and today its claim would
+  see the row's phase without the local socket and emit no line.
 - **TLS/network time is included** in each delta (the timestamps are the
   console's own clock).
 
@@ -94,6 +94,28 @@ the M37 gate:
    start→channel **5.93 s** (warm-node p50); state any regression honestly.
    The cold-image comparison stays OWED unless a genuinely image-less node
    exists — never fake it by deleting node images.
+
+### The 2026-12-09 row (revision 48, console `dev-0a4f107`)
+
+Two fresh agents (one per harness) were created, started once and stopped,
+then woken five times each through `POST /api/agents/<id>/start` with a
+stop between runs; the agents were deleted with their data after the row.
+The aggregator ran on the filtered console log:
+
+| harness | n | intent→start | start→running | running→channel | p50 request→channel | p90 |
+|---|---|---|---|---|---|---|
+| ocbox | 5 | 0.38 s | — | — | 12.24 s | 12.62 s |
+| hmbox | 5 | 0.37 s | 9.40 s | 0.97 s | 11.16 s | 11.43 s |
+
+`ocbox`'s split is absent because its hello (the channel open) arrived
+before the loop's running observation, so the row's `running_since` was not
+yet this run's at hello time; `requestToChannelMs` is still exact. The
+fix for that ordering is the channel line now emitted at the connected
+supervision tick (see above). Against the M37 gate the warm wake is ~2×
+slower on the current node, and the hmbox split puts the cost in
+start→running (sandbox bring-up), matching the parallel startup lane's
+node-side finding (volume publish 1.3–7.7 s per wake); it is not
+console-side. The cold-image row remains OWED (one warm node).
 
 ## Perceived latency — the transition fast follow (#586)
 
@@ -120,5 +142,6 @@ issue #589 with a design note.
 
 The perceived delta: up to ~250 ms less poll wait while a start or a channel
 connect is in flight, on top of the reconciler's ≤1 s observation. The live
-browser measurement (start → chat-ready vs the channel line) is OWED until
-the console image carrying #585/#586 is deployed.
+browser rows on revision 48 (2026-12-09) saw "Starting the agent…" 48–90 ms
+after the gesture — well inside one follow interval — with the chat ready in
+2.0–5.1 s; the sandbox bring-up dominates, and no poll-side delay is visible.

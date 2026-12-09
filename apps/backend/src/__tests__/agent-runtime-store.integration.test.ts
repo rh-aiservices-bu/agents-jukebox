@@ -8,7 +8,6 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
-import { readStartTiming } from '../agents/start-timing.js';
 import {
   bindAgentRuntimeStore,
   bindIdleStore,
@@ -1123,31 +1122,6 @@ describeWithDatabase('agent runtime store — start timing (#585)', () => {
       await store.markStartAccepted(agentId);
       row = await runtimeRow(pool, agentId);
       expect(row?.start_accepted_at).toBeInstanceOf(Date);
-
-      // finishClaim writes running_since; the hello reads it beside the
-      // stamps (the accept is rearranged to sit between intent and run).
-      const intentAt = new Date(Date.now() - 5_000);
-      await pool.query(
-        `UPDATE agent_runtime
-            SET running_since = now(),
-                start_intent_at = $2,
-                start_accepted_at = $3
-          WHERE agent_id = $1`,
-        [agentId, intentAt, new Date(Date.now() - 3_000)],
-      );
-      const fields = await readStartTiming(pool, agentId);
-      expect(fields).toMatchObject({
-        agentId,
-        harness: 'ccbox',
-        trigger: 'wake',
-        outcome: 'channel',
-      });
-      expect(typeof fields?.requestToChannelMs).toBe('number');
-      expect(typeof fields?.intentToStartMs).toBe('number');
-      expect(typeof fields?.startToRunningMs).toBe('number');
-
-      await store.clearStartIntent(agentId);
-      expect(await readStartTiming(pool, agentId)).toBeUndefined();
     } finally {
       await s.drop();
     }
@@ -1164,11 +1138,6 @@ describeWithDatabase('agent runtime store — start timing (#585)', () => {
       expect(row?.startIntentTrigger).toBe('manual');
       expect(row?.startIntentAt).toBeInstanceOf(Date);
       expect(row?.startAcceptedAt).toBeNull();
-
-      // A row with no intent stamp (a reconciler-only start) emits no
-      // channel line: the loop classifies it instead.
-      await store.clearStartIntent(agentId);
-      expect(await readStartTiming(pool, agentId)).toBeUndefined();
     } finally {
       await s.drop();
     }
