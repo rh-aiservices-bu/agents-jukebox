@@ -175,6 +175,8 @@ textarea {
 
 .switch {
   display: flex;
+  margin: 0;
+  min-inline-size: 0;
   gap: 4px;
   padding: 3px;
   background: var(--aj-surface-alt);
@@ -192,7 +194,7 @@ textarea {
   font-size: 0.82rem;
 }
 
-.switch button[aria-pressed='true'] {
+.switch button[aria-pressed="true"] {
   background: var(--aj-selected-bg);
   box-shadow: inset 0 0 0 1px var(--aj-selected-edge);
   font-weight: 600;
@@ -234,8 +236,8 @@ textarea {
   background: var(--aj-surface-alt);
 }
 
-.nav-item[aria-current='true'],
-.nav-item[aria-current='page'] {
+.nav-item[aria-current="true"],
+.nav-item[aria-current="page"] {
   background: var(--aj-selected-bg);
   border-left-color: var(--aj-selected-edge);
 }
@@ -260,8 +262,8 @@ textarea {
   color: var(--aj-text-muted);
 }
 
-.nav-sub .nav-item[aria-current='true'],
-.nav-sub .nav-item[aria-current='page'] {
+.nav-sub .nav-item[aria-current="true"],
+.nav-sub .nav-item[aria-current="page"] {
   color: var(--aj-text);
 }
 
@@ -273,19 +275,19 @@ textarea {
   background: var(--aj-idle);
 }
 
-.dot[data-state='running'],
+.dot[data-state="running"],
 .dot-running {
   background: var(--aj-ok-text);
 }
 
-.dot[data-state='starting'],
-.dot[data-state='stopping'],
+.dot[data-state="starting"],
+.dot[data-state="stopping"],
 .dot-starting,
 .dot-stopping {
   background: var(--aj-warn-line);
 }
 
-.dot[data-state='error'],
+.dot[data-state="error"],
 .dot-error {
   background: var(--aj-danger-text);
 }
@@ -381,6 +383,8 @@ textarea {
 
 .tabs {
   display: inline-flex;
+  margin: 0;
+  min-inline-size: 0;
   gap: 2px;
   padding: 3px;
   background: var(--aj-surface-alt);
@@ -395,7 +399,7 @@ textarea {
   cursor: pointer;
 }
 
-.tabs button[aria-pressed='true'] {
+.tabs button[aria-pressed="true"] {
   background: var(--aj-raised);
   box-shadow: inset 0 0 0 1px var(--aj-control-line);
   font-weight: 600;
@@ -818,7 +822,7 @@ textarea {
   font-size: 0.84rem;
 }
 
-.dropzone[data-active='true'] {
+.dropzone[data-active="true"] {
   border-color: var(--aj-accent-mark);
   color: var(--aj-text);
 }
@@ -1071,8 +1075,8 @@ textarea {
   font-size: 0.82rem;
 }
 
-.dialog input[type='text'],
-.dialog input[type='file'],
+.dialog input[type="text"],
+.dialog input[type="file"],
 .dialog textarea,
 .dialog select {
   width: 100%;
@@ -1101,7 +1105,7 @@ textarea {
   cursor: pointer;
 }
 
-.example-card[aria-pressed='true'] {
+.example-card[aria-pressed="true"] {
   border-color: var(--aj-selected-edge);
   box-shadow: inset 0 0 0 1px var(--aj-selected-edge);
 }

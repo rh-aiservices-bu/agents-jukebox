@@ -20,8 +20,8 @@ import {
   type DockPanel,
   type Settings,
   type SidebarGrouping,
-  type TerminalMode,
   saveSettings,
+  type TerminalMode,
 } from './store';
 
 export interface UiContextValue {
@@ -116,7 +116,15 @@ export function UiProvider(props: UiProviderProps): ReactNode {
   );
 
   const value = useMemo<UiContextValue>(
-    () => ({ settings, themeIndex: initialThemeIndex, theme, setTheme, setGrouping, setTerminalMode, setDock }),
+    () => ({
+      settings,
+      themeIndex: initialThemeIndex,
+      theme,
+      setTheme,
+      setGrouping,
+      setTerminalMode,
+      setDock,
+    }),
     [settings, initialThemeIndex, theme, setTheme, setGrouping, setTerminalMode, setDock],
   );
 

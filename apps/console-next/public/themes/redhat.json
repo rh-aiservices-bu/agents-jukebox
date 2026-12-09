@@ -3,14 +3,26 @@
   "name": "Red Hat",
   "mode": "dark",
   "color": {
-    "bg": "#151515", "surface": "#151515", "surfaceAlt": "#1f1f1f",
-    "raised": "#292929", "line": "#383838", "controlLine": "#4d4d4d",
-    "text": "#ffffff", "textMuted": "#c7c7c7",
-    "accent": "#c00000", "accentMark": "#ee0000", "onAccent": "#ffffff",
-    "link": "#f89b9b", "selectedBg": "#292929", "selectedEdge": "#ee0000",
-    "okBg": "#1e3a25", "okText": "#afdc8f",
-    "warnBg": "#1f1f1f", "warnLine": "#f5921b",
-    "dangerText": "#f89b9b", "idle": "#c7c7c7"
+    "bg": "#151515",
+    "surface": "#151515",
+    "surfaceAlt": "#1f1f1f",
+    "raised": "#292929",
+    "line": "#383838",
+    "controlLine": "#4d4d4d",
+    "text": "#ffffff",
+    "textMuted": "#c7c7c7",
+    "accent": "#c00000",
+    "accentMark": "#ee0000",
+    "onAccent": "#ffffff",
+    "link": "#f89b9b",
+    "selectedBg": "#292929",
+    "selectedEdge": "#ee0000",
+    "okBg": "#1e3a25",
+    "okText": "#afdc8f",
+    "warnBg": "#1f1f1f",
+    "warnLine": "#f5921b",
+    "dangerText": "#f89b9b",
+    "idle": "#c7c7c7"
   },
   "font": {
     "text": "'Red Hat Text', system-ui, sans-serif",
@@ -19,21 +31,68 @@
     "baseSize": "14px"
   },
   "shape": {
-    "control": "999px", "item": "6px", "card": "0px",
-    "cardShadow": "none", "workspaceInset": "0px"
+    "control": "999px",
+    "item": "6px",
+    "card": "0px",
+    "cardShadow": "none",
+    "workspaceInset": "0px"
   },
   "terminal": {
     "dark": {
-      "background": "#151515", "foreground": "#f2f2f2", "cursor": "#ee0000", "selection": "#4d4d4d",
-      "ansi": ["#151515", "#f0561d", "#7fb35d", "#f5c12e", "#73bcf7", "#b58be0", "#63bdbd", "#e0e0e0",
-               "#707070", "#f89b9b", "#afdc8f", "#ffe072", "#a6d6ff", "#d0b6f2", "#9ad8d8", "#ffffff"]
+      "background": "#151515",
+      "foreground": "#f2f2f2",
+      "cursor": "#ee0000",
+      "selection": "#4d4d4d",
+      "ansi": [
+        "#151515",
+        "#f0561d",
+        "#7fb35d",
+        "#f5c12e",
+        "#73bcf7",
+        "#b58be0",
+        "#63bdbd",
+        "#e0e0e0",
+        "#707070",
+        "#f89b9b",
+        "#afdc8f",
+        "#ffe072",
+        "#a6d6ff",
+        "#d0b6f2",
+        "#9ad8d8",
+        "#ffffff"
+      ]
     },
     "light": {
-      "background": "#ffffff", "foreground": "#151515", "cursor": "#c00000", "selection": "#e0e0e0",
-      "ansi": ["#151515", "#b1380b", "#3d7317", "#96640f", "#0066cc", "#5e40be", "#147878", "#4d4d4d",
-               "#707070", "#c00000", "#63993d", "#b98412", "#4394e5", "#876fd4", "#37a3a3", "#151515"]
+      "background": "#ffffff",
+      "foreground": "#151515",
+      "cursor": "#c00000",
+      "selection": "#e0e0e0",
+      "ansi": [
+        "#151515",
+        "#b1380b",
+        "#3d7317",
+        "#96640f",
+        "#0066cc",
+        "#5e40be",
+        "#147878",
+        "#4d4d4d",
+        "#707070",
+        "#c00000",
+        "#63993d",
+        "#b98412",
+        "#4394e5",
+        "#876fd4",
+        "#37a3a3",
+        "#151515"
+      ]
     }
   },
-  "syntax": { "keyword": "#f89b9b", "string": "#afdc8f", "number": "#ffe072", "comment": "#a3a3a3", "function": "#a6d6ff" },
+  "syntax": {
+    "keyword": "#f89b9b",
+    "string": "#afdc8f",
+    "number": "#ffe072",
+    "comment": "#a3a3a3",
+    "function": "#a6d6ff"
+  },
   "avatar": ["#f89b9b", "#afdc8f", "#a6d6ff", "#ffe072", "#d0b6f2", "#9ad8d8"]
 }

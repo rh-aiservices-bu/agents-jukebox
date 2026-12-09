@@ -31,7 +31,12 @@ async function boot(): Promise<void> {
     return;
   }
   applyTheme(loaded.theme, settings.terminalMode);
-  createRoot(document.getElementById('root')!).render(
+  const root = document.getElementById('root');
+  if (root === null) {
+    document.body.textContent = 'The theme files could not be loaded.';
+    return;
+  }
+  createRoot(root).render(
     <StrictMode>
       <UiProvider
         initialSettings={settings}

@@ -12,31 +12,31 @@
         const out = { origin: self.origin, href: location.origin, cookie: '', fetched: false, status: 0, navigated: false };
         try {
           out.cookie = document.cookie;
-        } catch (error) {
+        } catch {
           out.cookie = '<blocked>';
         }
         try {
           out.parentRead = parent.document.title;
-        } catch (error) {
+        } catch {
           out.parentRead = 'blocked';
         }
         try {
           const response = await fetch('/api/auth/me', { credentials: 'include' });
           out.fetched = true;
           out.status = response.status;
-        } catch (error) {
+        } catch {
           out.fetchError = 'blocked';
         }
         try {
           top.location.href = '/next/top-navigation-happened';
           out.navigated = true;
-        } catch (error) {
+        } catch {
           out.navError = 'blocked';
         }
         try {
           const external = await fetch('https://example.com/', { mode: 'no-cors' });
           out.external = external.type;
-        } catch (error) {
+        } catch {
           out.externalError = 'blocked';
         }
         parent.postMessage({ type: 'preview-probe', out }, '*');

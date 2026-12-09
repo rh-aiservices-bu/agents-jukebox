@@ -1,0 +1,320 @@
+/**
+ * The agent workspace (#522): header with the session title (or agent name),
+ * lifecycle, keep-running, the Chat/Terminal switch and Settings; the main
+ * pane and (later) the Files/Preview dock. The workspace never starts an
+ * agent on render — Start, a message and an explicit file action are the only
+ * wake paths.
+ */
+import {
+  mapLifecycleError,
+  putKeepRunning,
+  startAgent,
+  stopAgent,
+} from '@agents-jukebox/client-logic/agentApi';
+import type { AgentStatus } from '@agents-jukebox/shared';
+import { type ReactElement, useState } from 'react';
+import { Link, useLocation, useNavigate, useParams } from 'react-router';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { StatusDot } from '../components/StatusDot';
+import { useAgentsContext } from '../data/agents';
+import { useSessionsContext } from '../data/sessions';
+import { minutesUntil, statusLabel } from '../lib/format';
+import { sessionTitle, viewsFor } from '../lib/grouping';
+import { useUi } from '../settings/UiProvider';
+
+export interface WorkspaceProps {
+  settingsOpen?: boolean;
+}
+
+export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElement {
+  const { agentId = '' } = useParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { agents, loading, interfaces, refresh } = useAgentsContext();
+  const { byAgent } = useSessionsContext();
+  const { settings, setDock } = useUi();
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [kept, setKept] = useState<string | null>(null);
+
+  const agent = agents.find((candidate) => candidate.id === agentId);
+  const sessionMatch = /^\/agents\/[^/]+\/sessions\/([^/]+)/.exec(location.pathname);
+  const sessionId = sessionMatch?.[1];
+  const session =
+    sessionId === undefined ? undefined : byAgent[agentId]?.find((row) => row.id === sessionId);
+
+  if (loading && agent === undefined) {
+    return (
+      <div className="workspace">
+        <div className="skeleton" role="status" aria-label="Loading the agent" />
+      </div>
+    );
+  }
+  if (agent === undefined) {
+    return (
+      <div className="workspace">
+        <h1 className="workspace-title">Agent not found</h1>
+        <p className="muted">
+          This agent does not exist, or it is not shared with you. <Link to="/">Go home</Link>.
+        </p>
+      </div>
+    );
+  }
+
+  const views = viewsFor(agent, interfaces);
+  const terminalPathActive = location.pathname.endsWith('/terminal');
+  const defaultView =
+    agent.primaryInterface === 'terminal' && views.includes('terminal') ? 'terminal' : 'chat';
+  const view = terminalPathActive ? 'terminal' : settingsOpen ? 'settings' : defaultView;
+  const endsIn = minutesUntil(agent.keepRunningUntil);
+  const canAct = agent.role !== 'shared';
+
+  const setView = (next: 'chat' | 'terminal'): void => {
+    if (next === 'chat') {
+      navigate(
+        sessionId === undefined
+          ? `/agents/${encodeURIComponent(agentId)}`
+          : `/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}`,
+      );
+      return;
+    }
+    navigate(`/agents/${encodeURIComponent(agentId)}/terminal`);
+  };
+
+  const start = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      await startAgent(agentId);
+      await refresh();
+    } catch (err) {
+      setError(mapLifecycleError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stop = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      await stopAgent(agentId);
+      await refresh();
+    } catch (err) {
+      setError(mapLifecycleError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const keepRunning = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      const reply = await putKeepRunning(agentId, 60);
+      setKept(
+        reply.keepRunningUntil === null
+          ? 'Keep running is off.'
+          : 'Keep running extended by an hour.',
+      );
+      await refresh();
+    } catch (err) {
+      setError(mapLifecycleError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openSettings = (): void => {
+    navigate(`/agents/${encodeURIComponent(agentId)}/settings`);
+  };
+
+  const status: AgentStatus = agent.status;
+
+  return (
+    <div className="workspace">
+      <header className="workspace-head">
+        <h1 className="workspace-title">
+          {session === undefined ? agent.name : sessionTitle(session)}
+        </h1>
+        <span className={`state session-state`}>
+          <StatusDot status={status} label={`${agent.name} ${statusLabel(status)}`} />{' '}
+          {statusLabel(status)}
+          {agent.role !== 'owner' ? <span className="role-tag">{agent.role}</span> : null}
+        </span>
+        {endsIn !== null ? <span className="state">stops in {endsIn} min</span> : null}
+        {endsIn !== null && canAct ? (
+          <button
+            type="button"
+            className="btn btn-quiet btn-small"
+            disabled={busy}
+            onClick={() => void keepRunning()}
+          >
+            Keep running
+          </button>
+        ) : null}
+        <span className="head-gap" />
+        {views.includes('chat') && views.includes('terminal') ? (
+          <fieldset className="tabs">
+            <legend className="sr-only">View</legend>
+            <button type="button" aria-pressed={view === 'chat'} onClick={() => setView('chat')}>
+              Chat
+            </button>
+            <button
+              type="button"
+              aria-pressed={view === 'terminal'}
+              onClick={() => setView('terminal')}
+            >
+              Terminal
+            </button>
+          </fieldset>
+        ) : (
+          <span className="tag">{views[0] ?? agent.primaryInterface ?? 'agent'}</span>
+        )}
+        {views.includes('chat') ? (
+          <button
+            type="button"
+            className="btn btn-quiet btn-small"
+            aria-pressed={settings.dock === 'files'}
+            onClick={() => setDock(settings.dock === 'files' ? null : 'files')}
+          >
+            Files
+          </button>
+        ) : null}
+        {agent.primaryInterface === 'web' &&
+        agent.appPath !== null &&
+        agent.appPath !== undefined ? (
+          <a
+            className="btn btn-quiet btn-small"
+            href={agent.appPath}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Open app
+          </a>
+        ) : null}
+        <button type="button" className="btn btn-quiet btn-small" onClick={openSettings}>
+          Settings
+        </button>
+        {canAct ? (
+          status === 'running' || status === 'starting' ? (
+            <button
+              type="button"
+              className="btn btn-quiet btn-small"
+              disabled={busy}
+              onClick={() => void stop()}
+            >
+              Stop
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary btn-small"
+              disabled={busy}
+              onClick={() => void start()}
+            >
+              Start
+            </button>
+          )
+        ) : null}
+      </header>
+      <ErrorBanner message={error} />
+      {kept === null ? null : (
+        <p className="warn-line" role="status">
+          {kept}
+        </p>
+      )}
+      <div className="workspace-body">
+        <section
+          className="main-pane"
+          aria-label={view === 'terminal' ? 'Terminal' : 'Conversation'}
+        >
+          {view === 'settings' ? (
+            <div className="chat">
+              <div className="messages">
+                <h2 className="workspace-title">Settings</h2>
+                <p className="muted">
+                  Sharing, credentials, configuration, save points and deletion stay in the classic
+                  console.
+                </p>
+                <p>
+                  <a className="btn btn-quiet btn-small" href={`/agents/${agentId}`}>
+                    More settings in the classic console
+                  </a>
+                </p>
+              </div>
+            </div>
+          ) : view === 'terminal' && views.includes('terminal') ? (
+            status === 'running' ? (
+              <div className="term-wrap">
+                <div className="term-bar">
+                  <span>Terminal</span>
+                </div>
+                <div
+                  className="term-host"
+                  role="application"
+                  aria-label={`Terminal for ${agent.name}`}
+                />
+              </div>
+            ) : (
+              <div className="term-wrap">
+                <div className="stopped">
+                  <h4>Terminal is unavailable while the agent is stopped</h4>
+                  <p>
+                    The tmux session ends with the pod. Start the agent to open a fresh terminal.
+                  </p>
+                  {canAct ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-small"
+                      disabled={busy}
+                      onClick={() => void start()}
+                    >
+                      Start
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            )
+          ) : views.includes('chat') ? (
+            <div className="chat">
+              <div className="messages">
+                {status === 'running' ? (
+                  <p className="muted">The conversation loads here.</p>
+                ) : (
+                  <div className="stopped">
+                    <h4>Agent is stopped</h4>
+                    <p>Send a message to wake it, or press Start. Nothing starts on render.</p>
+                    {canAct ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-small"
+                        disabled={busy}
+                        onClick={() => void start()}
+                      >
+                        Start
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="chat">
+              <div className="messages">
+                <p className="muted">
+                  This agent declares no chat or terminal interface.{' '}
+                  {agent.appPath !== null && agent.appPath !== undefined ? (
+                    <a href={agent.appPath} target="_blank" rel="noopener noreferrer">
+                      Open its app
+                    </a>
+                  ) : null}
+                </p>
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

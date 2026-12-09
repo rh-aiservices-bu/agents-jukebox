@@ -23,12 +23,11 @@ const THEME_ID = /^[a-z0-9-]{1,32}$/;
 function isEntry(value: unknown): value is ThemeIndexEntry {
   if (typeof value !== 'object' || value === null) return false;
   if (!('id' in value) || typeof value.id !== 'string' || !THEME_ID.test(value.id)) return false;
-  if (!('name' in value) || typeof value.name !== 'string' || value.name.trim() === '') return false;
+  if (!('name' in value) || typeof value.name !== 'string' || value.name.trim() === '')
+    return false;
   if (!('file' in value) || typeof value.file !== 'string') return false;
   return (
-    value.file.startsWith('themes/') &&
-    !value.file.includes('..') &&
-    !value.file.includes('://')
+    value.file.startsWith('themes/') && !value.file.includes('..') && !value.file.includes('://')
   );
 }
 
@@ -42,7 +41,9 @@ async function fetchJson(url: string): Promise<unknown> {
 
 /** Built-in entries first; an extra entry with a built-in id is dropped
  *  (built-in wins), a malformed entry is skipped, never fetched. */
-export async function loadThemeIndex(fetchFn: (url: string) => Promise<unknown> = fetchJson): Promise<ThemeIndexEntry[]> {
+export async function loadThemeIndex(
+  fetchFn: (url: string) => Promise<unknown> = fetchJson,
+): Promise<ThemeIndexEntry[]> {
   const results = await Promise.allSettled([
     fetchFn(themeAssetUrl(BUILTIN_INDEX)),
     fetchFn(themeAssetUrl(EXTRA_INDEX)),
@@ -63,7 +64,10 @@ export async function loadThemeIndex(fetchFn: (url: string) => Promise<unknown> 
   return entries;
 }
 
-export function indexEntry(index: readonly ThemeIndexEntry[], id: string): ThemeIndexEntry | undefined {
+export function indexEntry(
+  index: readonly ThemeIndexEntry[],
+  id: string,
+): ThemeIndexEntry | undefined {
   return index.find((entry) => entry.id === id);
 }
 

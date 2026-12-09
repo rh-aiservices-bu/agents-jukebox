@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { DEFAULT_SETTINGS, loadSettings, saveSettings, SETTINGS_KEY } from './store';
+import { DEFAULT_SETTINGS, loadSettings, SETTINGS_KEY, saveSettings } from './store';
 
 beforeEach(() => {
   localStorage.clear();
@@ -17,7 +17,12 @@ describe('settings store', () => {
   });
 
   it('round-trips the four enum values', () => {
-    saveSettings({ theme: 'daylight', sidebarGrouping: 'recent', terminalMode: 'light', dock: 'preview' });
+    saveSettings({
+      theme: 'daylight',
+      sidebarGrouping: 'recent',
+      terminalMode: 'light',
+      dock: 'preview',
+    });
     expect(loadSettings()).toEqual({
       theme: 'daylight',
       sidebarGrouping: 'recent',
@@ -45,7 +50,12 @@ describe('settings store', () => {
   it('accepts an extra theme id and a null dock', () => {
     localStorage.setItem(
       SETTINGS_KEY,
-      JSON.stringify({ theme: 'my-extra', sidebarGrouping: 'agent', terminalMode: 'follow', dock: null }),
+      JSON.stringify({
+        theme: 'my-extra',
+        sidebarGrouping: 'agent',
+        terminalMode: 'follow',
+        dock: null,
+      }),
     );
     expect(loadSettings()).toEqual({
       theme: 'my-extra',
@@ -56,9 +66,17 @@ describe('settings store', () => {
   });
 
   it('writes exactly one key with the four documented fields (invariant 9)', () => {
-    saveSettings({ theme: 'redhat', sidebarGrouping: 'agent', terminalMode: 'dark', dock: 'files' });
+    saveSettings({
+      theme: 'redhat',
+      sidebarGrouping: 'agent',
+      terminalMode: 'dark',
+      dock: 'files',
+    });
     expect(Object.keys(localStorage)).toEqual([SETTINGS_KEY]);
-    const parsed = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') as Record<string, unknown>;
+    const parsed = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') as Record<
+      string,
+      unknown
+    >;
     expect(Object.keys(parsed)).toEqual(['theme', 'sidebarGrouping', 'terminalMode', 'dock']);
     expect(localStorage.getItem(SETTINGS_KEY)).not.toContain('message');
   });

@@ -13,11 +13,7 @@
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import {
-  findTokenViolations,
-  themeTokens,
-  validateTheme,
-} from '../src/theme/contract.ts';
+import { findTokenViolations, themeTokens, validateTheme } from '../src/theme/contract.ts';
 
 const root = new URL('..', import.meta.url).pathname;
 const srcDir = join(root, 'src');
@@ -37,6 +33,7 @@ const scanned = walk(srcDir).filter((path) => {
   if (!/\.(ts|tsx|css)$/.test(path)) return false;
   const rel = relative(root, path);
   if (/\.test\.tsx?$/.test(path)) return false;
+  if (rel.startsWith('src/test/')) return false;
   if (rel.startsWith('src/theme/')) return false;
   if (rel === 'src/styles/fonts.css') return false;
   return true;

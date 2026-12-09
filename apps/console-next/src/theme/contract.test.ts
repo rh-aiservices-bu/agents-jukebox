@@ -7,8 +7,8 @@ import {
   mergeTheme,
   sanitizeTheme,
   TEXT_PAIRS,
-  themeTokens,
   type Theme,
+  themeTokens,
 } from './contract';
 
 const redhat = JSON.parse(readFileSync('public/themes/redhat.json', 'utf8')) as Theme;
@@ -39,7 +39,15 @@ describe('mergeTheme', () => {
 
   it('falls back to the base palette when only one terminal palette is provided', () => {
     const merged = mergeTheme(redhat, {
-      terminal: { light: { background: '#abcdef', foreground: '#111111', cursor: '#222222', selection: '#333333', ansi: redhat.terminal.light.ansi } },
+      terminal: {
+        light: {
+          background: '#abcdef',
+          foreground: '#111111',
+          cursor: '#222222',
+          selection: '#333333',
+          ansi: redhat.terminal.light.ansi,
+        },
+      },
     });
     expect(merged.terminal.light.background).toBe('#abcdef');
     expect(merged.terminal.dark.background).toBe(redhat.terminal.dark.background);
@@ -64,7 +72,9 @@ describe('themeTokens', () => {
 
   it('provides every --aj token the stylesheet uses, in both themes', () => {
     const css = readFileSync('src/styles/app.css', 'utf8');
-    const used = new Set([...css.matchAll(/var\((--aj-[a-z0-9-]+)/g)].map((match) => match[1] ?? ''));
+    const used = new Set(
+      [...css.matchAll(/var\((--aj-[a-z0-9-]+)/g)].map((match) => match[1] ?? ''),
+    );
     expect(used.size).toBeGreaterThan(25);
     for (const theme of [redhat, daylight]) {
       const provided = themeTokens(theme);
@@ -82,7 +92,10 @@ describe('contrast', () => {
   ])('%s passes every declared text pair at 4.5:1', (_name, theme) => {
     const themeTyped = theme as Theme;
     for (const [foreground, background] of TEXT_PAIRS) {
-      const ratio = contrastRatio(themeTyped.color[foreground]!, themeTyped.color[background]!);
+      const ratio = contrastRatio(
+        themeTyped.color[foreground] ?? '',
+        themeTyped.color[background] ?? '',
+      );
       expect(ratio, `${foreground}/${background}`).toBeGreaterThanOrEqual(4.5);
     }
   });

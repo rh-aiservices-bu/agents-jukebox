@@ -81,59 +81,6 @@ export function kebab(value: string): string {
   return value.replace(/[A-Z]/g, (char) => `-${char.toLowerCase()}`);
 }
 
-/** A neutral fallback used only when both the theme and the base theme lack
- *  a palette (an imposing case: the base is always complete). */
-const NEUTRAL_PALETTE: Record<ThemeMode, TerminalPalette> = {
-  dark: {
-    background: '#151515',
-    foreground: '#f2f2f2',
-    cursor: '#ffffff',
-    selection: '#4d4d4d',
-    ansi: [
-      '#151515',
-      '#f0561d',
-      '#7fb35d',
-      '#f5c12e',
-      '#73bcf7',
-      '#b58be0',
-      '#63bdbd',
-      '#e0e0e0',
-      '#707070',
-      '#f89b9b',
-      '#afdc8f',
-      '#ffe072',
-      '#a6d6ff',
-      '#d0b6f2',
-      '#9ad8d8',
-      '#ffffff',
-    ],
-  },
-  light: {
-    background: '#ffffff',
-    foreground: '#151515',
-    cursor: '#c00000',
-    selection: '#e0e0e0',
-    ansi: [
-      '#151515',
-      '#b1380b',
-      '#3d7317',
-      '#96640f',
-      '#0066cc',
-      '#5e40be',
-      '#147878',
-      '#4d4d4d',
-      '#707070',
-      '#c00000',
-      '#63993d',
-      '#b98412',
-      '#4394e5',
-      '#876fd4',
-      '#37a3a3',
-      '#151515',
-    ],
-  },
-};
-
 function mergeRecord(
   base: Record<string, string>,
   overlay: unknown,
@@ -149,9 +96,7 @@ function mergeRecord(
     const candidate = source[key];
     const baseValue = base[key];
     merged[key] =
-      validate(candidate) && typeof candidate === 'string'
-        ? candidate
-        : (baseValue ?? '');
+      validate(candidate) && typeof candidate === 'string' ? candidate : (baseValue ?? '');
   }
   return merged;
 }
@@ -216,7 +161,9 @@ export function mergeTheme(base: Theme, overlay: unknown): Theme {
 
 /** Validate a complete theme document against the contract. Returns the
  *  contract's token names supplied when valid, else a list of problems. */
-export function validateTheme(theme: unknown): { ok: true; theme: Theme } | { ok: false; errors: string[] } {
+export function validateTheme(
+  theme: unknown,
+): { ok: true; theme: Theme } | { ok: false; errors: string[] } {
   const errors: string[] = [];
   const source = asSource(theme);
   if (!THEME_ID_PATTERN.test(String(source.id ?? ''))) {
@@ -262,7 +209,11 @@ export function validateTheme(theme: unknown): { ok: true; theme: Theme } | { ok
       errors.push(`terminal.${mode}.ansi must be 16 hex colours`);
     }
   }
-  if (!Array.isArray(source.avatar) || source.avatar.length === 0 || !source.avatar.every((entry) => isHexColour(entry))) {
+  if (
+    !Array.isArray(source.avatar) ||
+    source.avatar.length === 0 ||
+    !source.avatar.every((entry) => isHexColour(entry))
+  ) {
     errors.push('avatar must be a non-empty array of hex colours');
   }
   if (errors.length > 0) {
@@ -286,14 +237,18 @@ export function themeTokens(theme: Theme): Set<string> {
   for (const key of Object.keys(theme.font)) tokens.add(`--aj-font-${kebab(key)}`);
   for (const key of Object.keys(theme.shape)) tokens.add(`--aj-shape-${kebab(key)}`);
   for (const key of Object.keys(theme.syntax)) tokens.add(`--aj-syntax-${kebab(key)}`);
-  theme.avatar.forEach((_value, index) => tokens.add(`--aj-avatar-${index}`));
+  theme.avatar.forEach((_value, index) => {
+    tokens.add(`--aj-avatar-${index}`);
+  });
   for (const mode of PALETTE_MODES) {
     const palette = theme.terminal[mode];
     tokens.add('--aj-term-bg');
     tokens.add('--aj-term-fg');
     tokens.add('--aj-term-cursor');
     tokens.add('--aj-term-selection');
-    palette.ansi.forEach((_value, index) => tokens.add(`--aj-term-ansi-${index}`));
+    palette.ansi.forEach((_value, index) => {
+      tokens.add(`--aj-term-ansi-${index}`);
+    });
   }
   return tokens;
 }
@@ -303,7 +258,10 @@ export function paletteModeFor(theme: Theme, terminalMode: 'follow' | 'dark' | '
   return terminalMode === 'follow' ? theme.mode : terminalMode;
 }
 
-export function terminalPalette(theme: Theme, terminalMode: 'follow' | 'dark' | 'light'): TerminalPalette {
+export function terminalPalette(
+  theme: Theme,
+  terminalMode: 'follow' | 'dark' | 'light',
+): TerminalPalette {
   return theme.terminal[paletteModeFor(theme, terminalMode)];
 }
 
@@ -315,7 +273,9 @@ function setPalette(root: HTMLElement, palette: TerminalPalette): void {
   set('term-fg', palette.foreground);
   set('term-cursor', palette.cursor);
   set('term-selection', palette.selection);
-  palette.ansi.forEach((value, index) => set(`term-ansi-${index}`, value));
+  palette.ansi.forEach((value, index) => {
+    set(`term-ansi-${index}`, value);
+  });
 }
 
 export function applyTerminalPalette(
@@ -355,7 +315,9 @@ export function applyTheme(
   for (const [key, value] of Object.entries(theme.font)) set(`font-${kebab(key)}`, value);
   for (const [key, value] of Object.entries(theme.shape)) set(`shape-${kebab(key)}`, value);
   for (const [key, value] of Object.entries(theme.syntax)) set(`syntax-${kebab(key)}`, value);
-  theme.avatar.forEach((value, index) => set(`avatar-${index}`, value));
+  theme.avatar.forEach((value, index) => {
+    set(`avatar-${index}`, value);
+  });
   setPalette(root, terminalPalette(theme, terminalMode));
 
   for (const [foreground, background] of TEXT_PAIRS) {
@@ -417,7 +379,7 @@ function relativeLuminance(hex: string): number {
   const linear = parsed.map((channel) =>
     channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4,
   );
-  return 0.2126 * linear[0]! + 0.7152 * linear[1]! + 0.0722 * linear[2]!;
+  return 0.2126 * (linear[0] ?? 0) + 0.7152 * (linear[1] ?? 0) + 0.0722 * (linear[2] ?? 0);
 }
 
 /** WCAG contrast ratio; 0 when either value is not a hex colour. */
