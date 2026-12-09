@@ -1,0 +1,95 @@
+{{- if .Values.channels.telegram.enabled }}
+{{- /* #390 — the Telegram notifications bot: ONE dial-out Deployment of the
+       SAME image whose entrypoint is `apps/backend/dist/telegram-bot.js`
+       (shipped by the console image's wholesale `COPY apps/backend/dist`).
+       No listener, no Service, no Route, no DB, no gateway, no
+       ServiceAccount token: outbound long polling only. `replicas: 1` and
+       `Recreate` are hard-coded because Telegram's `getUpdates` is
+       exclusive — two pollers must never race. Rendered only when
+       `channels.telegram.enabled=true`: the default object set stays
+       byte-identical (CONTRIBUTING § Quality gate). */}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agents-jukebox.telegramBot.fullname" . }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "telegram-bot") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "telegram-bot") | nindent 8 }}
+      # Same rollout trick as the console (console-deployment.yaml:38-44):
+      # the quay tags are mutable, so an unchanged template would never
+      # reschedule the pod after a same-tag rebuild.
+      annotations:
+        agents-jukebox.io/deploy-rollout: {{ randAlphaNum 8 | quote }}
+    spec:
+      # The bot talks to api.telegram.org and the console Service only — no
+      # Kubernetes API access.
+      automountServiceAccountToken: false
+      # Must exceed SHUTDOWN_GRACE_MS (30 s default) + margin: the kubelet
+      # SIGKILLs the container when the total grace expires.
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: telegram-bot
+          # The console image verbatim (same tag/digest expression).
+          image: "{{ .Values.console.image.repository }}:{{ required "console.image.tag is required" .Values.console.image.tag }}{{- if .Values.console.image.digest }}@{{ .Values.console.image.digest }}{{- end }}"
+          imagePullPolicy: Always
+          command: ["node", "apps/backend/dist/telegram-bot.js"]
+          # Restricted-v2 requirements, identical to the console container
+          # (values.yaml console.containerSecurityContext) plus a read-only
+          # root filesystem: the bot writes nothing to disk. deepCopy so the
+          # merge cannot mutate the console's map for any later template in
+          # the same render.
+          securityContext:
+            {{- toYaml (mergeOverwrite (deepCopy .Values.console.containerSecurityContext) (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
+          env:
+            - name: TELEGRAM_BOT_TOKEN_PATH
+              value: {{ printf "/etc/agents-jukebox-telegram/%s" .Values.channels.telegram.botTokenKey | quote }}
+            - name: TELEGRAM_SERVICE_TOKEN_PATH
+              value: {{ printf "/etc/agents-jukebox-telegram/%s" .Values.channels.telegram.serviceTokenKey | quote }}
+            - name: JUKEBOX_CONSOLE_URL
+              value: {{ printf "http://%s-console:%v" (include "agents-jukebox.fullname" .) .Values.console.port | quote }}
+            - name: TELEGRAM_CHANNEL_MODE
+              value: {{ .Values.channels.telegram.mode | quote }}
+            - name: TELEGRAM_POLL_TIMEOUT_SECONDS
+              value: {{ .Values.channels.telegram.pollTimeoutSeconds | int | quote }}
+            - name: TELEGRAM_FEED_INTERVAL_SECONDS
+              value: {{ .Values.channels.telegram.feedIntervalSeconds | int | quote }}
+            - name: LOG_LEVEL
+              value: {{ .Values.console.logLevel | quote }}
+            # #180: nil-safe like the console's — a release predating this key
+            # renders nothing, so the bot's compiled-in default applies.
+            {{- $shutdown := .Values.shutdown | default dict }}
+            {{- if not (kindIs "invalid" $shutdown.graceMs) }}
+            - name: SHUTDOWN_GRACE_MS
+              value: {{ $shutdown.graceMs | int | quote }}
+            {{- end }}
+          # No ports and no probes: the process has no listener and its loops
+          # are bounded (a crash restarts; a hung loop is not a thing the
+          # kubelet can probe without inventing a second surface).
+          volumeMounts:
+            - name: telegram-channel
+              mountPath: /etc/agents-jukebox-telegram
+              readOnly: true
+          resources:
+            {{- toYaml .Values.channels.telegram.resources | nindent 12 }}
+      volumes:
+        # Both token keys; the console projects only the service key.
+        - name: telegram-channel
+          secret:
+            secretName: {{ .Values.channels.telegram.existingSecret | quote }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.channels.telegram.botTokenKey | quote }}
+                path: {{ .Values.channels.telegram.botTokenKey | quote }}
+              - key: {{ .Values.channels.telegram.serviceTokenKey | quote }}
+                path: {{ .Values.channels.telegram.serviceTokenKey | quote }}
+{{- end }}

@@ -22,8 +22,9 @@ export interface SessionClaims {
   // the console is an exact path match.
   groups: string[];
   // #364 — present only on a delegated bearer principal: the calling client
-  // (`azp`). A signed session JWT never carries it (routes.ts signs
-  // sub/username/email/groups only).
+  // (`azp`). #390 adds the Telegram channel service principal (the literal
+  // `telegram-channel`); a signed session JWT never carries it (routes.ts
+  // signs sub/username/email/groups only).
   via?: string;
 }
 

@@ -417,6 +417,19 @@ spec:
             - name: RECORD_STORE_URL
               value: {{ .Values.console.recordStoreUrl | quote }}
             {{- end }}
+            {{- if .Values.channels.telegram.enabled }}
+            # #390 — the Telegram notifications channel (ADR-019). The service
+            # credential is a mounted-Secret file PATH only; the bot token is
+            # never projected into the console pod.
+            - name: TELEGRAM_CHANNEL_MODE
+              value: {{ .Values.channels.telegram.mode | quote }}
+            - name: TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH
+              value: {{ printf "/etc/agents-jukebox-telegram/%s" .Values.channels.telegram.serviceTokenKey | quote }}
+            - name: TELEGRAM_BOT_USERNAME
+              value: {{ .Values.channels.telegram.botUsername | quote }}
+            - name: TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS
+              value: {{ .Values.channels.telegram.notificationsRetentionDays | int | quote }}
+            {{- end }}
             # Database (issue #73): the target as a non-secret value, the
             # secret material as a mounted-Secret file PATH only (the
             # OPENSHELL_CLIENT_* / OIDC_CLIENT_SECRET_PATH pattern above).
@@ -493,6 +506,13 @@ spec:
             - name: auth
               mountPath: {{ .Values.console.auth.mountPath }}
               readOnly: true
+            {{- if .Values.channels.telegram.enabled }}
+            # #390 — only the service credential key is projected (see the
+            # volume's `items`); the bot token never reaches this pod.
+            - name: telegram-channel-service
+              mountPath: /etc/agents-jukebox-telegram
+              readOnly: true
+            {{- end }}
             {{- if $sourceToken.secretName }}
             # #365 — the private-source token, an existing Secret mounted by
             # name only (no credential material in the chart).
@@ -611,4 +631,15 @@ spec:
             items:
               - key: {{ $ca.key | quote }}
                 path: {{ $ca.key | quote }}
+        {{- end }}
+        {{- if .Values.channels.telegram.enabled }}
+        # #390 — the service credential only: `items` projects exactly the
+        # service key, so the bot token is never in the console pod.
+        - name: telegram-channel-service
+          secret:
+            secretName: {{ .Values.channels.telegram.existingSecret | quote }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.channels.telegram.serviceTokenKey | quote }}
+                path: {{ .Values.channels.telegram.serviceTokenKey | quote }}
         {{- end }}

@@ -256,6 +256,24 @@ export {
   recordAgentSkillInstall,
 } from './skill-install-store.js';
 export {
+  claimTelegramLinkCode,
+  confirmTelegramClaim,
+  denyTelegramClaim,
+  getTelegramChannelState,
+  getTelegramLinkStatus,
+  insertChannelNotification,
+  listTelegramFeed,
+  mintTelegramLinkCode,
+  peekTelegramLinkCode,
+  purgeExpiredChannelNotifications,
+  type TelegramClaimRow,
+  type TelegramFeedNotification,
+  type TelegramFeedRow,
+  type TelegramLinkCodeRow,
+  type TelegramLinkRow,
+  unlinkTelegramChannel,
+} from './telegram-channel-store.js';
+export {
   consumeTermTicket,
   deleteExpiredTermTickets,
   insertTermTicket,

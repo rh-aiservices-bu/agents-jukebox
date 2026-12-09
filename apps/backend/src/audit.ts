@@ -32,9 +32,10 @@
 // on the console app instance maps to exactly one event or an exemption.
 import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 
-/** One member per auditable unsafe route — 33 today; `ROUTE_EVENTS` in
- *  `__tests__/audit-coverage.test.ts` maps each to exactly one route and the
- *  test asserts the sets are equal in both directions. TWO members have
+/** One member per auditable unsafe route — 43 route-mapped events today;
+ *  `ROUTE_EVENTS` in `__tests__/audit-coverage.test.ts` maps each to exactly
+ *  one route and the test asserts the sets are equal in both directions.
+ *  TWO members have
  *  DOCUMENTED non-route emitters beside their routes: `session.permission`
  *  (the permission timeout sweeper writes one line per expiry,
  *  `option: 'expired'`) and `agent.stop` (#374's idle stop writes one
@@ -86,6 +87,14 @@ export const AUDIT_EVENTS = {
   savePointTag: 'save_point.tag',
   memoryRemoteSet: 'memory.remote.set',
   memoryRemotePush: 'memory.remote.push',
+  // #390 — the Telegram notifications channel. The five unsafe routes; the
+  // three service GETs are reads. Ids and booleans only; the code, the bot
+  // token, the service token and the Telegram username never enter a line.
+  channelLinkCode: 'channel.link_code',
+  channelLinkClaim: 'channel.link_claim',
+  channelLinkConfirm: 'channel.link_confirm',
+  channelLinkDeny: 'channel.link_deny',
+  channelUnlink: 'channel.unlink',
 } as const;
 
 export type AuditEvent = (typeof AUDIT_EVENTS)[keyof typeof AUDIT_EVENTS];

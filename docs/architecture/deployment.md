@@ -9,6 +9,10 @@ Deployment topology](overview.md) section for the conceptual picture.
 
 ## Console topology
 
+The optional Telegram bot is one more dial-out Deployment, not part of the
+console Service (#390): nothing connects to it, it polls `api.telegram.org`
+and calls the console Service. See § Telegram notifications channel below.
+
 One namespace `$NS` holds:
 
 - the gateway release `openshell` (StatefulSet/Service `openshell`, gRPC
@@ -1125,6 +1129,52 @@ constants (a slow consumer is disconnected and resumes from
 `Last-Event-ID`). Revocation and shutdown end a stream with the final
 `event: revoked` frame and FIN, so a draining pod never waits on a
 keep-alive SSE connection.
+
+### Telegram notifications channel (channels.telegram.*) (#390)
+
+The channel is OFF by default: with `channels.telegram.enabled=false` the
+render is byte-identical to the pre-#390 set (no object, no `TELEGRAM_`
+env, no new mount). Enabling it adds ONE dial-out Deployment of the console
+image (`<release>-telegram-bot`, entrypoint
+`apps/backend/dist/telegram-bot.js`) — no Service, no Route, no probes, no
+database, no gateway and no ServiceAccount token — plus the console's
+channel env and service-credential mount.
+
+| Value | Env | Default | Notes |
+| --- | --- | --- | --- |
+| `channels.telegram.enabled` | — | `false` | The switch; off renders nothing. |
+| `channels.telegram.mode` | `TELEGRAM_CHANNEL_MODE` | `notifications` | The only implemented mode; `full` fails the render and the backend/bot refuse to boot. |
+| `channels.telegram.existingSecret` | — | `agents-jukebox-telegram` | A Secret NAME; the chart never templates a value. |
+| `channels.telegram.botTokenKey` | `TELEGRAM_BOT_TOKEN_PATH` (bot) | `bot-token` | The bot token's key; the console never mounts it. |
+| `channels.telegram.serviceTokenKey` | `TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH` (console) / `TELEGRAM_SERVICE_TOKEN_PATH` (bot) | `service-token` | The shared service credential (>=43 chars); both pods mount it. |
+| `channels.telegram.botUsername` | `TELEGRAM_BOT_USERNAME` | `""` | Non-secret; shown in the console; empty = no t.me link. |
+| `channels.telegram.pollTimeoutSeconds` | `TELEGRAM_POLL_TIMEOUT_SECONDS` | `25` | getUpdates long poll, 1..50. |
+| `channels.telegram.feedIntervalSeconds` | `TELEGRAM_FEED_INTERVAL_SECONDS` | `3` | Feed read cadence, 1..60. |
+| `channels.telegram.notificationsRetentionDays` | `TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS` | `7` | The notification retention bound, 1..365: the console's hourly retention sweep purges `channel_notifications` past it (independent of the bot and of session retention), and every feed read purges too. With the channel off the sweep uses this default. |
+| `channels.telegram.resources` | — | `{}` | The bot container's requests/limits. |
+
+Create the Secret before the upgrade (never echoed to a log):
+
+```sh
+oc create secret generic agents-jukebox-telegram \
+  --from-literal=bot-token=<the BotFather token> \
+  --from-literal=service-token="$(openssl rand -base64 48)"
+```
+
+The console's volume projects exactly `serviceTokenKey`; the bot's volume
+projects both keys. Both files are read at boot; a rotation needs both pods
+restarted. The bot is a hard-coded singleton (`replicas: 1`,
+`strategy: Recreate`) because Telegram's `getUpdates` is exclusive — two
+pollers on one token must never race. egress: the bot needs
+`api.telegram.org:443` outbound plus the console Service in-cluster; the
+console itself needs no new egress (it never calls Telegram). Setting
+`enabled=false` and upgrading removes the bot Deployment and the console
+env/mount; the Secret and the database rows stay (an inert pair of tokens
+and four tables nothing reads). The console's hourly retention sweep still
+purges `channel_notifications` past the retention bound (the default 7 days
+while the channel is off), so a switch-off cannot grow the table while the
+links — now unremovable — remain. The `mode: full` conversation channel is a
+separately reviewed follow-up, not a value this chart accepts.
 
 ### `storageQuota.*` (#139)
 

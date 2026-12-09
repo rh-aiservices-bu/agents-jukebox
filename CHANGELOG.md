@@ -59,6 +59,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   of its start control until the channel is connected, so the S23 cold-start
   grace (~20 s) is visible instead of an offer to start.
 
+- feat(channels): a Telegram notifications channel for an agent's owner
+  (#390, M28 28.5; migration 046, ADR-019) — the owner mints a one-time
+  code on the agent page and sends it to the bot in a direct message; the
+  bot claims it with a service credential, the console shows the exact
+  Telegram account and the owner confirms or denies, binding
+  (telegram_user_id, user_sub, agent_id). Only `permission_requested` and
+  `turn_finished` are posted — ids, the agent name and a console URL, never
+  conversation content: the console writes a content-free projection in the
+  same transaction as the event and the bot reads it from a reviewed
+  service route (`Authorization: Jukebox-Channel`, a route-level allow-list
+  flag matched by route identity — percent-encoded aliases included, HEAD
+  refused — never admin). Off by default
+  (`channels.telegram.enabled`, `mode: notifications` only); the bot is a
+  second entrypoint of the console image, a singleton with no Service, no
+  DB and no ServiceAccount token; both tokens live in one existing Secret.
+
 - feat(scale): the console runs with more than one replica (#271, M28 28.2;
   migrations 042 and 043) — the last per-pod facts are shared: session events
   travel `LISTEN`/`NOTIFY` on `jukebox_session_events` (the ids and the pod

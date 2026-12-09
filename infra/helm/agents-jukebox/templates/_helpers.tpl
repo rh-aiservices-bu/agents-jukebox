@@ -12,6 +12,12 @@
 {{- printf "%s-maas-proxy" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- /* #390 — the bot's object name (the maasProxy truncation rule: a
+       63-char release name + suffix must stay a DNS label). */}}
+{{- define "agents-jukebox.telegramBot.fullname" -}}
+{{- printf "%s-telegram-bot" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- /* #509 — the pre-pull DaemonSet's name. `fullname` can already be 53
        characters (Helm's release-name limit); "-prepull" adds 8, still inside
        the 63-character DNS label, but the trunc keeps it inside by

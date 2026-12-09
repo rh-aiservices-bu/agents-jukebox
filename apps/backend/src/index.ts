@@ -5,6 +5,7 @@ import {
   bindQuotasStore,
   bindSharedRegistryStore,
 } from './admin/index.js';
+import { decideAgentAccess } from './agents/access.js';
 import { deriveDeleteBudgetMs } from './agents/delete-budget.js';
 import {
   bindAgentStore,
@@ -29,6 +30,12 @@ import {
   createTicketStore,
   loadAuthConfig,
 } from './auth/index.js';
+import {
+  bindTelegramChannelStore,
+  loadTelegramChannelConfig,
+  purgeExpiredChannelNotifications,
+  TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT,
+} from './channels/telegram/index.js';
 import {
   DEFAULT_HARNESS_CATALOG,
   loadConfig,
@@ -56,7 +63,9 @@ import {
   createPool,
   getAgent,
   getAgentStatus,
+  getAgentWithShares,
   getProvisionRequest,
+  getUser,
   holdsProvisionAttempt,
   insertProvisionRequestIfAbsent,
   listAgentSkillInstalls,
@@ -123,6 +132,9 @@ async function run(): Promise<void> {
   // Load the auth config BEFORE connecting the pool so a misconfigured
   // AUTH_* leg fails fast, before any network I/O.
   const authConfig = loadAuthConfig(process.env);
+  // #390 — fail-fast, before any network I/O: undefined = the channel is off
+  // and no channel route registers.
+  const telegramChannel = loadTelegramChannelConfig(process.env);
   const agentVolumeConfig = loadAgentVolumeConfig(process.env);
   const agentLimits = loadAgentLimits(process.env);
   const agentRuntimeConfig = loadAgentRuntimeConfig(process.env);
@@ -611,6 +623,34 @@ async function run(): Promise<void> {
         maxPerUser: config.sessionMaxStreamsPerUser ?? SESSION_MAX_STREAMS_PER_USER_DEFAULT,
       },
     },
+    // #390 — the Telegram notifications channel. Undefined (the default)
+    // registers nothing; the chart's `channels.telegram.enabled=false` keeps
+    // TELEGRAM_CHANNEL_MODE unset. The service claim re-decides the code's
+    // agent owner through the SAME `decideAgentAccess` table the cookie
+    // routes use, with `admin: false` and `requireOwner: true` (ADR-019).
+    ...(telegramChannel === undefined
+      ? {}
+      : {
+          channels: {
+            telegram: {
+              store: bindTelegramChannelStore(db, telegramChannel.notificationsRetentionDays),
+              consoleBaseUrl: authConfig.publicUrl,
+              authorizeAgentOwner: async (agentId: string, userSub: string) =>
+                decideAgentAccess(
+                  await getAgentWithShares(db, agentId),
+                  {
+                    sub: userSub,
+                    groups: (await getUser(db, userSub))?.groups ?? [],
+                    admin: false,
+                  },
+                  { requireOwner: true },
+                ),
+              ...(telegramChannel.botUsername === undefined
+                ? {}
+                : { botUsername: telegramChannel.botUsername }),
+            },
+          },
+        }),
     // #388 — the two read routes and the internal MaaS-proxy ingest. The
     // ingest secret is the boot-read file CONTENT (never logged); absent =
     // the route answers 404 and the proxy's flusher never starts.
@@ -716,6 +756,18 @@ async function run(): Promise<void> {
   const retentionSweeper = createRetentionSweeper({
     ...bindSessionRetention(db),
     retentionDays: config.sessionRetentionDays,
+    // #390 — the Telegram notification projection's bound rides this tick.
+    // The bot's feed read purges too, but it stops running when the channel
+    // is switched off (no bot Deployment, no unlink route) while linked
+    // agents keep writing rows; this purge is the guarantee. Its own days
+    // (the channel's setting, default 7 when the channel has never been
+    // enabled), independent of the session-retention setting.
+    notifications: {
+      retentionDays:
+        telegramChannel?.notificationsRetentionDays ??
+        TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT,
+      purge: (days) => purgeExpiredChannelNotifications(db, days),
+    },
     log: app.log,
   });
   retentionSweeper.start();

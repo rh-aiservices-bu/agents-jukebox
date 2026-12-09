@@ -212,6 +212,29 @@ maasProxy:
   requestTimeoutMs: 120000
   maxInflight: 32
   resources: {}
+# Telegram notifications channel (#390, M28 28.5; spike S24, ADR-019). Off by
+# default: the rendered object set is byte-identical. `enabled=true` adds ONE
+# dial-out bot Deployment (same console image, entrypoint
+# `apps/backend/dist/telegram-bot.js`, no Service, no Route, no DB, no
+# ServiceAccount token) plus the console's channel env and service-token
+# mount. `mode` accepts only `notifications` in this release; full
+# conversation is a separately reviewed follow-up. Both tokens live in ONE
+# existing Secret in the release namespace; the chart never templates a value
+# (invariant 3). The console mounts ONLY `serviceTokenKey`; the bot mounts
+# both keys.
+channels:
+  telegram:
+    enabled: false
+    mode: notifications
+    existingSecret: agents-jukebox-telegram   # Secret NAME only
+    botTokenKey: bot-token
+    serviceTokenKey: service-token
+    botUsername: ""            # non-secret, shown in the console; empty = no t.me link
+    pollTimeoutSeconds: 25     # getUpdates long poll, 1..50
+    feedIntervalSeconds: 3     # 1..60
+    notificationsRetentionDays: 7  # 1..365; the feed's purge bound
+    resources: {}
+
 # #509 — OPT-IN pre-pull of the harness catalog pins on EVERY sandbox node.
 # A new pin, or a fresh node, otherwise pays the image pull inside the user's
 # start; the warm path never touches it (spike S23). When enabled, one

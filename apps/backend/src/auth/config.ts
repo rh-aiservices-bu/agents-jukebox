@@ -19,6 +19,11 @@ export interface AuthConfig {
   // #380 — the public Record Store address the SPA links "New agent" to.
   // Non-secret operator configuration; absent = no link.
   recordStoreUrl?: string;
+  // #390 — the Telegram channel service credential: the token the bot sends
+  // as `Authorization: Jukebox-Channel …`. Material read from
+  // TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH at boot (never logged); absent = the
+  // scheme is not recognized. At least 43 characters (base64 of 32 bytes).
+  channelServiceToken?: string;
 }
 
 const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
@@ -157,6 +162,21 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
     throw new Error('AUTH_SESSION_SECRET_PATH must contain at least 32 characters');
   }
 
+  // #390 — the Telegram channel service credential. Present only when the
+  // chart enables the channel (the console Deployment's env gate), so an
+  // install that never enables it keeps today's behavior: the
+  // `Jukebox-Channel` scheme is not recognized and every request without a
+  // cookie answers 401.
+  let channelServiceToken: string | undefined;
+  if (env.TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH?.trim()) {
+    channelServiceToken = readSecretFile(env, 'TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH');
+    if (channelServiceToken.length < 43) {
+      throw new Error(
+        'TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH must contain at least 43 characters (32 random bytes in base64)',
+      );
+    }
+  }
+
   const sessionHours = positiveIntEnv(env, 'AUTH_SESSION_HOURS', 8);
   if (sessionHours > 24) {
     throw new Error('AUTH_SESSION_HOURS value must be between 1 and 24');
@@ -180,6 +200,9 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
   };
   if (clientSecret !== undefined) {
     config.clientSecret = clientSecret;
+  }
+  if (channelServiceToken !== undefined) {
+    config.channelServiceToken = channelServiceToken;
   }
   if (delegated !== undefined) {
     config.delegatedAudience = delegated.audience;

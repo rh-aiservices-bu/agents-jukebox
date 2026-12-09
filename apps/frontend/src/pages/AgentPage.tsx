@@ -58,6 +58,7 @@ import { AgentPresenceLabel, PRESENCE_KIND_TEXT } from '../components/AgentPrese
 import { AgentSavePointsSection } from '../components/AgentSavePointsSection';
 import { AgentSharingTab } from '../components/AgentSharingTab';
 import { AgentStatusLabel, SLEEPING_COPY } from '../components/AgentStatusLabel';
+import { AgentTelegramChannelSection } from '../components/AgentTelegramChannelSection';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
@@ -834,6 +835,11 @@ export function AgentPage() {
                     setView({ kind: 'ready', agent: { ...agent, keepRunningUntil: until } })
                   }
                 />
+                {/* #390 — the Telegram notifications channel: owner-only by
+                    presentation (the backend's requireOwner routes are the
+                    gate). The section hides itself when the channel is off
+                    (404). */}
+                {agent.role === 'owner' && <AgentTelegramChannelSection agentId={agent.id} />}
                 {(agent.role === 'owner' || agent.role === 'shared') && (
                   <AgentSavePointsSection agentId={agent.id} role={agent.role} />
                 )}

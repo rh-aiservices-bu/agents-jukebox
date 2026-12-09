@@ -14,6 +14,17 @@ Try it:
   console.auth.publicUrl to equal the browser origin the console is
   actually loaded from, which the port-forward's localhost URL is not.
   Use the Route (oc get route {{ .Values.route.name }}) for the SPA and login.
+{{- if .Values.channels.telegram.enabled }}
+
+Telegram notifications channel (#390):
+  Deployment {{ include "agents-jukebox.telegramBot.fullname" . }} (a singleton
+  dial-out bot; no Service, no Route, no ServiceAccount token).
+  It expects the existing Secret {{ .Values.channels.telegram.existingSecret }} with
+  keys {{ .Values.channels.telegram.botTokenKey }} (the bot token) and
+  {{ .Values.channels.telegram.serviceTokenKey }} (the service credential shared with the
+  console); the console pod mounts ONLY the service key. The console UI shows the
+  Telegram section on an agent's Configuration tab for its owner.
+{{- end }}
 
 Upgrading a release that still rendered repos-pvc (charts before #83):
   The retired shared claim repos-pvc is no longer rendered. It carried
