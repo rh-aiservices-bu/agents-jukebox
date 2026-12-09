@@ -2683,3 +2683,15 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   providers (it reported `updated 0`). A sandbox's policy is fixed at
   create, so the visible proof is a FRESH agent after the refresh; an
   existing sandbox keeps the old allowlist forever.
+- **qwen is its own ACP server, and its file writes go through the client.**
+  (2026-12-09, #386) `qwen --acp` (qwen-code 0.29.6) speaks ACP directly:
+  `initialize` reports one authMethod `openai` (an env-var method — no
+  `authenticate` call), `session/new` answers `{sessionId,
+  _meta.generatedUi}`, `session/prompt` streams `agent_message_chunk` with
+  usage under `_meta`, `tool_call`/`tool_call_update` with the standard
+  kinds, a CLIENT `fs/write_text_file` request for file writes (so no
+  `session/request_permission` for them; shell tools may still ask) and
+  `stopReason` `end_turn`/`cancelled`; `session/load` answers modes. Its
+  egress set is already node (`/usr/bin/node-24`, `/usr/local/bin/node`)
+  plus `/usr/local/lib/node_modules/@qwen-code/**`, so the allowlist needs
+  no change. Record: `logs/m28/386-wire/`.

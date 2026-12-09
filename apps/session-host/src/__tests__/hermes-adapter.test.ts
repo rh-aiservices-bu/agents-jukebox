@@ -6,6 +6,7 @@ import { CodexAdapter } from '../adapters/codex.js';
 import { selectAdapter } from '../adapters/factory.js';
 import { HermesAdapter } from '../adapters/hermes.js';
 import { OpenCodeAdapter } from '../adapters/opencode.js';
+import { QwenAdapter } from '../adapters/qwen.js';
 
 const SESSION = 'console-session-1';
 
@@ -173,14 +174,15 @@ describe('HermesAdapter (#378)', () => {
     }
   });
 
-  it('selectAdapter picks Hermes for hmbox, Codex for cxbox and OpenCode for the rest', () => {
+  it('selectAdapter picks Hermes for hmbox, Codex for cxbox, Qwen for qcbox and OpenCode for the rest', () => {
     const options = {
       nextHostEventId: () => 'host-1',
       emit: (_events: SessionEventDraft[]) => undefined,
     };
     expect(selectAdapter('hmbox', options)).toBeInstanceOf(HermesAdapter);
     expect(selectAdapter('cxbox', options)).toBeInstanceOf(CodexAdapter);
-    for (const key of ['ccbox', 'ocbox', 'qcbox', 'ompbox'] as const) {
+    expect(selectAdapter('qcbox', options)).toBeInstanceOf(QwenAdapter);
+    for (const key of ['ccbox', 'ocbox', 'ompbox'] as const) {
       expect(selectAdapter(key, options), key).toBeInstanceOf(OpenCodeAdapter);
     }
   });
