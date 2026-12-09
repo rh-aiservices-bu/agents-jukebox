@@ -10,6 +10,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(ompbox): the ompbox image carries the ACP session layer (#387,
+  M28 28.1d) — omp is its own ACP server (`omp acp`), and a new
+  `ompbox-session` wrapper execs `omp --allow-home --model
+  "aiand/$JUKEBOX_LLM_MODEL" acp` because a bare `omp acp` selects no model
+  and answers `end_turn` with no frames (wire record `logs/m28/387-wire/`).
+  The image also carries the shared digest-pinned session host and the
+  entry-16 main wrapper, and the session host selects a new `OmpAdapter` for
+  `ompbox` (the OpenCode dialect, no ACP `authenticate` — the only method is
+  `agent`, "Use existing local credentials" — and no initial mode: `default`
+  is "Standard ACP headless mode"). The catalog chat row follows the image
+  build; the egress allowlist is unchanged (`HARNESS_BINARIES.ompbox`
+  already lists `/usr/local/bin/omp`).
 - fix(session-host): a present-but-null `rawOutput.error` is not a tool
   failure, and a harness may declare an initial ACP mode (#386) — qwen
   always carries `error` (`null` on success), which made successful shell

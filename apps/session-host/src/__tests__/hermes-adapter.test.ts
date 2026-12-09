@@ -6,6 +6,7 @@ import { ClaudeCodeAdapter } from '../adapters/claude.js';
 import { CodexAdapter } from '../adapters/codex.js';
 import { selectAdapter } from '../adapters/factory.js';
 import { HermesAdapter } from '../adapters/hermes.js';
+import { OmpAdapter } from '../adapters/omp.js';
 import { OpenCodeAdapter } from '../adapters/opencode.js';
 import { QwenAdapter } from '../adapters/qwen.js';
 
@@ -175,7 +176,7 @@ describe('HermesAdapter (#378)', () => {
     }
   });
 
-  it('selectAdapter picks Hermes for hmbox, Codex for cxbox, Claude Code for ccbox, Qwen for qcbox and OpenCode for the rest', () => {
+  it('selectAdapter picks Hermes for hmbox, Codex for cxbox, Claude Code for ccbox, Qwen for qcbox, OMP for ompbox and OpenCode for the rest', () => {
     const options = {
       nextHostEventId: () => 'host-1',
       emit: (_events: SessionEventDraft[]) => undefined,
@@ -184,8 +185,7 @@ describe('HermesAdapter (#378)', () => {
     expect(selectAdapter('cxbox', options)).toBeInstanceOf(CodexAdapter);
     expect(selectAdapter('ccbox', options)).toBeInstanceOf(ClaudeCodeAdapter);
     expect(selectAdapter('qcbox', options)).toBeInstanceOf(QwenAdapter);
-    for (const key of ['ocbox', 'ompbox'] as const) {
-      expect(selectAdapter(key, options), key).toBeInstanceOf(OpenCodeAdapter);
-    }
+    expect(selectAdapter('ompbox', options)).toBeInstanceOf(OmpAdapter);
+    expect(selectAdapter('ocbox', options)).toBeInstanceOf(OpenCodeAdapter);
   });
 });

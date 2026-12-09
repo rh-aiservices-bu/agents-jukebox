@@ -2158,6 +2158,16 @@ describe('ACP authenticate (#384)', () => {
     }
   });
 
+  it('sends no authenticate or set_mode for ompbox (omp uses the existing credentials)', async () => {
+    const harness = await startHost('full', { harness: 'ompbox' });
+    try {
+      await createSession(harness);
+      expect(await handshake(harness.home)).toEqual(['initialize', 'session/new']);
+    } finally {
+      await harness.stop();
+    }
+  });
+
   it('sends no set_mode for a harness that does not declare one', async () => {
     const harness = await startHost('full', { harness: 'ocbox' });
     try {
