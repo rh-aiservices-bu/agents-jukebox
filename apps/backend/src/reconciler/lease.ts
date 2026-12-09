@@ -287,6 +287,16 @@ export interface ClaimedRuntime {
    *  supervision pass clears it and drains; every branch that leaves the
    *  token in place preserves the hint for the next claim. */
   stopIntentPending: boolean;
+  /** #585 — the current start intent's stamp and closed trigger word (NULL
+   *  = a reconciler-only start since the last stop/completion). */
+  startIntentAt: Date | null;
+  startIntentTrigger: string | null;
+  /** #585 — the gateway accept of the create/recreate (or the StartSandbox
+   *  RPC for an existing sandbox). */
+  startAcceptedAt: Date | null;
+  /** #585 — the observed -> running stamp (migration 031); the reconcile
+   *  classification compares the intent against it. */
+  runningSince: Date | null;
 }
 
 interface ClaimRow {
@@ -302,6 +312,10 @@ interface ClaimRow {
   desired_state: string;
   generation: number;
   prior_stop_intent: string | null;
+  start_intent_at: Date | null;
+  start_intent_trigger: string | null;
+  start_accepted_at: Date | null;
+  running_since: Date | null;
 }
 
 /** Claims up to `limit` due rows: `next_attempt_at` due, no live lease.
@@ -338,7 +352,9 @@ export async function claimDueAgents(
       WHERE ar.agent_id = c.agent_id
      RETURNING ar.agent_id, ar.observed_state, ar.applied_generation, ar.attempts,
                ar.last_error, ar.chat_composed, ar.host_start, ar.channel_state,
-               ar.intent_version, a.desired_state, a.generation, c.prior_stop_intent`,
+               ar.intent_version, a.desired_state, a.generation, c.prior_stop_intent,
+               ar.start_intent_at, ar.start_intent_trigger, ar.start_accepted_at,
+               ar.running_since`,
     [limit, opts.holder, Math.ceil(ttlMs / 1000)],
   );
   return result.rows.map((row) => ({
@@ -358,6 +374,10 @@ export async function claimDueAgents(
     // counter, so Number() is exact.
     intentVersion: Number(row.intent_version),
     stopIntentPending: row.prior_stop_intent !== null,
+    startIntentAt: row.start_intent_at,
+    startIntentTrigger: row.start_intent_trigger,
+    startAcceptedAt: row.start_accepted_at,
+    runningSince: row.running_since,
   }));
 }
 

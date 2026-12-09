@@ -59,6 +59,10 @@ export type LifecycleDesiredState = 'running' | 'stopped';
  *  hand-inserted row — is `'exec'`. */
 export type SessionHostStart = 'image' | 'exec';
 
+/** #585 — the closed start-intent trigger vocabulary (migration 047). The
+ *  wire/log word only; no content and no actor id. */
+export type StartTimingTrigger = 'manual' | 'wake' | 'reconcile';
+
 /** #374/#375 reuse the system form for the audit line (ADR-015 system-actor
  *  amendment is #374's); #372 persists nothing from it. */
 export type LifecycleActor =
@@ -247,8 +251,28 @@ export interface AgentRuntimeStore {
       readonly chatComposed: boolean;
       readonly hostStart: SessionHostStart;
       readonly channelState: string | null;
+      /** #585 — when the gateway ACCEPTED this create/recreate (the
+       *  `createSandboxWaitingForPodReap` return). Written only by this
+       *  record, so a failed or replay-collided create leaves the column
+       *  untouched (fail-closed telemetry). Absent = no accept recorded
+       *  (direct store callers/tests). */
+      readonly acceptedAt?: Date;
     },
   ): Promise<void>;
+  /** #585 — the current start's intent stamp: `start_intent_at = now()`,
+   *  the closed trigger word, and a cleared accept (a new intent starts a
+   *  new run). Written by the intent paths only (Start = 'manual', a
+   *  message wake = 'wake'); a reconciler-only start leaves it NULL and the
+   *  loop classifies that start as 'reconcile'. Not part of the intent
+   *  transaction: telemetry, never a lifecycle gate. */
+  stampStartIntent(agentId: string, trigger: StartTimingTrigger): Promise<void>;
+  /** #585 — the StartSandbox RPC accept for an EXISTING sandbox (the create
+   *  accept rides `setComposition`). Telemetry only. */
+  markStartAccepted(agentId: string): Promise<void>;
+  /** #585 — the start's lifecycle ended (completed, failed at the attempt
+   *  bound, or the channel bound): drop the stamps so a later
+   *  reconciler-only start classifies as 'reconcile'. */
+  clearStartIntent(agentId: string): Promise<void>;
   discard(agentId: string): Promise<LifecycleState | undefined>;
   restore(state: LifecycleState): Promise<void>;
   seed(
@@ -1058,13 +1082,63 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                 host_start = $4,
                 channel_state = $3,
                 observed_state = 'starting',
+                -- #585 — the gateway accept of THIS create/recreate, written
+                -- only by an accepted record (a replay collision leaves it
+                -- untouched). The start-timing line reads it.
+                start_accepted_at = $5,
                 -- #374 fix r2 — the run's clock starts only at the observed
                 -- running transition (finishClaim); a create/recreate is not
                 -- a running run yet.
                 running_since = NULL,
                 updated_at = now()
           WHERE agent_id = $1`,
-        [agentId, composition.chatComposed, composition.channelState, composition.hostStart],
+        [
+          agentId,
+          composition.chatComposed,
+          composition.channelState,
+          composition.hostStart,
+          composition.acceptedAt ?? null,
+        ],
+      );
+    },
+
+    // #585 — start-timing telemetry. These writes are additive metadata for
+    // one log line; no lifecycle decision reads them, and a failure is the
+    // caller's to warn about (it must never fail a start).
+    async stampStartIntent(agentId, trigger) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return;
+      }
+      await db.query(
+        `UPDATE agent_runtime
+            SET start_intent_at = now(),
+                start_intent_trigger = $2,
+                start_accepted_at = NULL
+          WHERE agent_id = $1`,
+        [agentId, trigger],
+      );
+    },
+
+    async markStartAccepted(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return;
+      }
+      await db.query(`UPDATE agent_runtime SET start_accepted_at = now() WHERE agent_id = $1`, [
+        agentId,
+      ]);
+    },
+
+    async clearStartIntent(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return;
+      }
+      await db.query(
+        `UPDATE agent_runtime
+            SET start_intent_at = NULL,
+                start_intent_trigger = NULL,
+                start_accepted_at = NULL
+          WHERE agent_id = $1`,
+        [agentId],
       );
     },
 

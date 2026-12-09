@@ -855,6 +855,10 @@ export function createAgentRuntime(deps: {
     // rule); the lifecycle intents never write the composition.
     | 'markCompositionUnknown'
     | 'setComposition'
+    // #585 — start-timing stamps (telemetry only; never a lifecycle gate).
+    | 'stampStartIntent'
+    | 'markStartAccepted'
+    | 'clearStartIntent'
   >;
   // #372 — the loop's wake signal, late-bound in index.ts (the #148
   // `runtimeWarn` late-binding pattern: the runtime exists before the loop).
@@ -1487,6 +1491,10 @@ export function createAgentRuntime(deps: {
     // marker's fail-closed (non-chat/unsupervised) record stands until the
     // next create/recreate records one.
     let acceptedSandboxId: string | null = null;
+    // #585 — the accepted create's time (the start-timing line's 'start'
+    // phase). Set beside every accepted id; NULL when no create was
+    // attributable.
+    let acceptedAt: Date | undefined;
     // #224 — the create legs' one classification + observability point: the
     // leftover-workload-Pod class is warned (sandbox name + fixed class only,
     // never the gateway's text) and then mapped like any other error.
@@ -1526,6 +1534,7 @@ export function createAgentRuntime(deps: {
     }
     try {
       acceptedSandboxId = (await createSandboxWaitingForPodReap(req, agent.sandboxName)).sandboxId;
+      acceptedAt = new Date();
     } catch (err) {
       if (errorCode(err) !== 'already_exists') {
         throw mapCreateError(err);
@@ -1547,6 +1556,7 @@ export function createAgentRuntime(deps: {
             agent.sandboxName,
           )
         ).sandboxId;
+        acceptedAt = new Date();
       } catch (err) {
         if (errorCode(err) !== 'already_exists') {
           throw mapCreateError(err);
@@ -1613,6 +1623,9 @@ export function createAgentRuntime(deps: {
           chatComposed: session !== undefined,
           hostStart,
           channelState: session !== undefined ? null : 'none',
+          // #585 — the accept captured beside the accepted id (never a
+          // wall-clock guess at record time).
+          acceptedAt: acceptedAt ?? new Date(),
         });
       } catch (err) {
         throw new AgentRuntimeError('agent_runtime_failed', err);
@@ -1716,6 +1729,13 @@ export function createAgentRuntime(deps: {
         } catch (err) {
           throw mapError(err);
         }
+        // #585 — the accepted start RPC is the 'start' phase for an existing
+        // sandbox; telemetry only, never a start failure.
+        await runtimeStore.markStartAccepted(fresh.agent.id).catch((err: unknown) => {
+          warn(
+            `agent start: accept stamp failed for ${fresh.agent.id} (${errorCode(err) ?? 'unknown'})`,
+          );
+        });
         return 'starting';
       }
       case 'provisioning':
@@ -2014,6 +2034,12 @@ export function createAgentRuntime(deps: {
     if (state === undefined) {
       return undefined;
     }
+    // #585 — start-timing only: the intent's clock. A failed stamp must not
+    // fail a committed intent; the line still emits with the accept/run
+    // phases when it can.
+    await runtimeStore.stampStartIntent(agent.id, 'manual').catch((err: unknown) => {
+      warn(`agent start: intent stamp failed for ${agent.id} (${errorCode(err) ?? 'unknown'})`);
+    });
     notify();
     return projectAgentStatus(state);
   }
@@ -2028,6 +2054,13 @@ export function createAgentRuntime(deps: {
     });
     if (intent === undefined) {
       return undefined;
+    }
+    // #585 — only a wake that actually WROTE the intent starts a new clock;
+    // a burst's no-write keeps the existing stamp.
+    if (intent.wrote) {
+      await runtimeStore.stampStartIntent(agent.id, 'wake').catch((err: unknown) => {
+        warn(`agent start: intent stamp failed for ${agent.id} (${errorCode(err) ?? 'unknown'})`);
+      });
     }
     notify();
     return {
@@ -2045,6 +2078,11 @@ export function createAgentRuntime(deps: {
     if (state === undefined) {
       return undefined;
     }
+    // #585 — a stop ends the start's clock: a later reconciler-only start
+    // must classify as 'reconcile', not inherit this intent.
+    await runtimeStore.clearStartIntent(agent.id).catch((err: unknown) => {
+      warn(`agent start: intent clear failed for ${agent.id} (${errorCode(err) ?? 'unknown'})`);
+    });
     notify();
     return projectAgentStatus(state);
   }

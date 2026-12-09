@@ -8,6 +8,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- perf(backend): one content-free start-timing line per agent start/wake at
+  completion (`agentId`, `harness`, `trigger`, `outcome`, phase deltas in ms)
+  plus `scripts/start-latency.mjs` (p50/p90 per harness) and
+  [`docs/development/start-latency.md`](docs/development/start-latency.md)
+  (#585). Migration 047 adds three nullable telemetry columns to
+  `agent_runtime`; no route and no UI change.
+
 ## [0.10.0] — 2026-12-09
 
 ### Added
