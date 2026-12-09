@@ -529,6 +529,46 @@ describe('session host (#352)', () => {
     }
   });
 
+  it('does not claim a running turn when a decision answers an ended turn', async () => {
+    const harness = await startHost('permission-abandon');
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      const requested = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'permission' && payload<{ state: string }>(event).state === 'requested',
+      );
+      await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      const workingBefore = harness.console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'status' && payload<{ state: string }>(event).state === 'working',
+        ).length;
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'permission_decision',
+        sessionId: SESSION,
+        requestId: payload<{ requestId: string }>(requested).requestId,
+        decision: 'allow_once',
+      });
+      await delay(150);
+      const workingAfter = harness.console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'status' && payload<{ state: string }>(event).state === 'working',
+        ).length;
+      // The ACP reply still goes out; the console simply gets no new
+      // `working` status (which would leave the composer stuck).
+      expect(workingAfter).toBe(workingBefore);
+    } finally {
+      await harness.stop();
+    }
+  });
+
   it('the backstop is the setting + 30 s (non-default values move it in lockstep)', () => {
     expect(permissionBackstopMs(2)).toBe(32_000);
     expect(permissionBackstopMs(1)).toBe(31_000);

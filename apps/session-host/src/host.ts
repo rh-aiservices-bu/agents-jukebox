@@ -931,7 +931,13 @@ export class SessionHost {
       return;
     }
     this.resolvePermission(pending, this.adapter.fromDecision(pending.request, decision), decision);
-    this.emitStatus(sessionId, 'working', 'permission_decided');
+    // A harness can end its turn while a request is still open (hermes does
+    // after its own wait). The decision then answers nobody: claiming
+    // `working` leaves both frontends showing a running turn that never ends
+    // (live finding on console-next, 2026-12-09).
+    if (this.openTurns.has(sessionId)) {
+      this.emitStatus(sessionId, 'working', 'permission_decided');
+    }
   }
 
   private resolvePermission(
@@ -1286,7 +1292,9 @@ export class SessionHost {
         this.adapter.fromDecision(request, 'deny'),
         undefined,
       );
-      this.emitStatus(sessionId, 'working', 'permission_timeout');
+      if (this.openTurns.has(sessionId)) {
+        this.emitStatus(sessionId, 'working', 'permission_timeout');
+      }
     }, this.backstopMs);
     this.pendingPermissions.set(requestId, {
       requestId,

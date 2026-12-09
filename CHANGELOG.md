@@ -278,6 +278,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   it, so its CSP listener never fired. The notice is now decided from the
   document source (an absolute `http(s)` reference cannot load under the
   frame's `default-src 'none'`), and the dead shell listener is gone.
+- fix(session-host): a permission decided after its turn ended no longer
+  claims a running turn (#522 live finding) — a harness can end its turn
+  while a console permission request is still open (hermes does after its own
+  wait). The decision then answered nobody, but the host still emitted
+  `status working`, leaving both frontends showing a turn that would never
+  end. The `working` status (decision and auto-timeout backstop) is now
+  emitted only while the host holds an open turn.
 - fix(reconciler): the idle sweep stops a past-due agent again (#510) — the
   guarded stop compared the raw microsecond `agent_status.last_activity_at`
   and `agent_runtime.running_since` columns against the sweep's
