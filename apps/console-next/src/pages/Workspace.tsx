@@ -11,16 +11,19 @@ import {
   startAgent,
   stopAgent,
 } from '@agents-jukebox/client-logic/agentApi';
-import type { AgentStatus } from '@agents-jukebox/shared';
+import type { AgentStatus, SessionFileDir } from '@agents-jukebox/shared';
 import { type ReactElement, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { ChatView } from '../chat/ChatView';
+import { Dock } from '../components/Dock';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StatusDot } from '../components/StatusDot';
 import { useAgentsContext } from '../data/agents';
 import { useSessionsContext } from '../data/sessions';
+import { FilesPane } from '../files/FilesPane';
 import { minutesUntil, statusLabel } from '../lib/format';
 import { sessionTitle, viewsFor } from '../lib/grouping';
+import { type PreviewFile, PreviewPane } from '../preview/PreviewPane';
 import { useUi } from '../settings/UiProvider';
 import { TerminalView } from '../term/TerminalView';
 
@@ -33,11 +36,14 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
   const location = useLocation();
   const navigate = useNavigate();
   const { agents, loading, interfaces, refresh } = useAgentsContext();
-  const { byAgent } = useSessionsContext();
+  const { byAgent, refreshAgent } = useSessionsContext();
   const { settings, setDock } = useUi();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [kept, setKept] = useState<string | null>(null);
+  const [file, setFile] = useState<PreviewFile | null>(null);
+  const [filesRefreshKey, setFilesRefreshKey] = useState(0);
+  const [filesUnsupported, setFilesUnsupported] = useState(false);
 
   const agent = agents.find((candidate) => candidate.id === agentId);
   const sessionMatch = /^\/agents\/[^/]+\/sessions\/([^/]+)/.exec(location.pathname);
@@ -131,6 +137,22 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
     navigate(`/agents/${encodeURIComponent(agentId)}/settings`);
   };
 
+  const openFile = (dir: SessionFileDir, name: string): void => {
+    setFile({ dir, name });
+    setDock('preview');
+  };
+
+  // A chat file chip carries the home-relative path (`uploads/x`, `outputs/y`).
+  const openPath = (path: string): void => {
+    const slash = path.indexOf('/');
+    if (slash <= 0) return;
+    const dir = path.slice(0, slash);
+    const name = path.slice(slash + 1);
+    if (name === '' || (dir !== 'uploads' && dir !== 'outputs')) return;
+    setFile({ dir, name });
+    setDock('preview');
+  };
+
   const status: AgentStatus = agent.status;
 
   return (
@@ -173,7 +195,7 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
         ) : (
           <span className="tag">{views[0] ?? agent.primaryInterface ?? 'agent'}</span>
         )}
-        {views.includes('chat') ? (
+        {filesUnsupported ? null : (
           <button
             type="button"
             className="btn btn-quiet btn-small"
@@ -182,7 +204,15 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
           >
             Files
           </button>
-        ) : null}
+        )}
+        <button
+          type="button"
+          className="btn btn-quiet btn-small"
+          aria-pressed={settings.dock === 'preview'}
+          onClick={() => setDock(settings.dock === 'preview' ? null : 'preview')}
+        >
+          Preview
+        </button>
         {agent.primaryInterface === 'web' &&
         agent.appPath !== null &&
         agent.appPath !== undefined ? (
@@ -249,7 +279,14 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
           ) : view === 'terminal' && views.includes('terminal') ? (
             <TerminalView agent={agent} />
           ) : views.includes('chat') ? (
-            <ChatView agent={agent} agentId={agentId} sessionId={sessionId} session={session} />
+            <ChatView
+              agent={agent}
+              agentId={agentId}
+              sessionId={sessionId}
+              session={session}
+              onFileActivity={() => setFilesRefreshKey((value) => value + 1)}
+              onOpenFile={openPath}
+            />
           ) : (
             <div className="chat">
               <div className="messages">
@@ -265,6 +302,27 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
             </div>
           )}
         </section>
+        {settings.dock === null ? null : (
+          <Dock panel={settings.dock} onPanel={setDock} onClose={() => setDock(null)}>
+            {settings.dock === 'files' ? (
+              <FilesPane
+                agent={agent}
+                sessionId={sessionId}
+                refreshKey={filesRefreshKey}
+                onOpenFile={openFile}
+                onUploaded={() => {
+                  setFilesRefreshKey((value) => value + 1);
+                  if (sessionId !== undefined) {
+                    void refreshAgent(agentId);
+                  }
+                }}
+                onFilesUnsupported={() => setFilesUnsupported(true)}
+              />
+            ) : (
+              <PreviewPane agent={agent} file={file} refreshKey={filesRefreshKey} onStart={start} />
+            )}
+          </Dock>
+        )}
       </div>
     </div>
   );
