@@ -55,7 +55,8 @@ also pre-bakes its tree-sitter grammars (entry 10); ocbox, hmbox and
 cxbox carry the session host (entry 15), copied from the
 digest-pinned #352 image, and the same three install the session-host
 main wrapper (entry 16, #505). The cxbox image also carries the pinned Codex ACP
-adapter (#384), which is not a contract entry. Nothing else from the desktop-integration world (clipboard, audio,
+adapter and its `cxbox-session` launch wrapper (#384); neither is a contract
+entry. Nothing else from the desktop-integration world (clipboard, audio,
 display, firewall scripts, Podman launcher). The base never creates `/sandbox/home` — that
 is the agent-volume mount the driver creates — and never creates
 `/home/coder`.

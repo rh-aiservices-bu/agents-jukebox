@@ -1,0 +1,40 @@
+#!/bin/bash
+# images/cxbox/cxbox-session — the catalog session command (#384, M28 28.1a).
+#
+# The agent volume mount at /sandbox/home hides anything baked into the
+# image, and codex-acp needs $HOME/.codex/config.toml to reach the MaaS
+# provider (live ACP wire record, logs/m28/384-wire2). This wrapper writes
+# the same references-only wiring the codex() term shim passes as `-c` flags
+# — but only on first start, so a user or agent edit survives every restart
+# (hmbox-init precedent). It NEVER writes a credential value: `env_key`
+# names CODEX_API_KEY and the adapter reads the value from the sandbox
+# environment (the host's `codex-api-key` authenticate requires it).
+#
+# Failure prints only a NAME, never a value: exit 78 when a required name is
+# empty, whether or not a config already exists. Finally execs the pinned
+# adapter at its fixed image path.
+set -euo pipefail
+: "${HOME:?HOME is required}"
+base="${JUKEBOX_ANTHROPIC_BASE_URL:-${JUKEBOX_LLM_BASE_URL:-}}"
+if [ -z "${JUKEBOX_LLM_MODEL:-}" ]; then
+  printf 'cxbox-session: %s is not set\n' JUKEBOX_LLM_MODEL >&2
+  exit 78
+fi
+if [ -z "$base" ]; then
+  printf 'cxbox-session: %s is not set\n' 'JUKEBOX_ANTHROPIC_BASE_URL or JUKEBOX_LLM_BASE_URL' >&2
+  exit 78
+fi
+if [ ! -f "$HOME/.codex/config.toml" ]; then
+  mkdir -p "$HOME/.codex"
+  umask 077
+  {
+    echo 'model_provider = "maas"'
+    printf 'model = "%s"\n' "$JUKEBOX_LLM_MODEL"
+    echo '[model_providers.maas]'
+    echo 'name = "MaaS"'
+    printf 'base_url = "%s"\n' "$base"
+    echo 'env_key = "CODEX_API_KEY"'
+    echo 'wire_api = "responses"'
+  } >"$HOME/.codex/config.toml"
+fi
+exec /usr/local/bin/codex-acp
