@@ -6,7 +6,7 @@
  * `contentWindow` and accepts messages only from it. The agent is started by
  * an explicit action, never by opening the pane.
  */
-import { errorFromJson } from '@agents-jukebox/client-logic/api';
+import { ApiError, errorFromJson } from '@agents-jukebox/client-logic/api';
 import { downloadFileUrl, mapSessionError } from '@agents-jukebox/client-logic/sessionApi';
 import type { AgentSummary } from '@agents-jukebox/shared';
 import { type ReactElement, useEffect, useRef, useState } from 'react';
@@ -92,7 +92,12 @@ export function PreviewPane(props: PreviewPaneProps): ReactElement {
         });
       } catch {
         if (!cancelled && !controller.signal.aborted) {
-          setState({ phase: 'error', message: mapSessionError(new Error('network_error')) });
+          setState({
+            phase: 'error',
+            message: mapSessionError(
+              new ApiError(0, 'network_error', 'The server could not be reached.'),
+            ),
+          });
         }
         return;
       }
@@ -224,6 +229,9 @@ export function PreviewPane(props: PreviewPaneProps): ReactElement {
   }
   if (state.phase === 'image') {
     return <img className="preview-image" src={state.url} alt={file?.name ?? 'Preview'} />;
+  }
+  if (state.phase === 'text') {
+    return <pre className="preview-text">{state.text}</pre>;
   }
   if (state.phase === 'markdown') {
     return (
