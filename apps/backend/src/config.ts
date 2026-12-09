@@ -217,10 +217,11 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Five rows declare chat: ocbox and hmbox natively, cxbox through the pinned
-// Codex ACP adapter its image carries (#384), qcbox through Qwen Code's own
-// `--acp` server (#386) and ompbox through omp's ACP server (#387); ccbox is
-// terminal-only while its Agent SDK turn is blocked upstream (#385). ccbox's image carries the pinned Claude Code ACP adapter
+// Four rows declare chat: ocbox and hmbox natively, cxbox through the pinned
+// Codex ACP adapter its image carries (#384) and qcbox through Qwen Code's
+// own `--acp` server (#386); ccbox (#385) and ompbox (#387) are terminal-only
+// while their model turns are blocked (upstream SDK stall and MaaS model-id
+// resolution respectively). ccbox's image carries the pinned Claude Code ACP adapter
 // (#385), but its Agent SDK turn hangs under the MaaS proxy (system init, no
 // turn), so the chat row stays undeclared until that clears.
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
@@ -278,16 +279,19 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     memoryDir: null,
   },
   ompbox: {
-    // #387 — chat through omp's own ACP server; the `ompbox-session` wrapper
-    // adds the model flag omp requires (`omp acp` alone yields an empty
-    // turn). Wire record: logs/m28/387-wire/README.md.
+    // #387 — the image carries the `ompbox-session` wrapper (omp speaks ACP)
+    // and the session host, but the row stays terminal-only: omp's `aiand`
+    // provider cannot resolve this deployment's MaaS publisher model id
+    // (publishers/prelude-maas/models/gemma4 is not in its discovered
+    // catalog), so every chat turn fails `prompt_failed` before a request.
+    // Declaring chat resumes when the model mapping is fixed.
     image:
       'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-48@sha256:193f112a80191e76e4b37b23de101f4783b501707614704601f51b2fc7c8dad6',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal', 'chat'],
-    sessionCommand: ['/usr/local/bin/ompbox-session'],
-    sessionResume: true,
+    interfaces: ['terminal'],
+    sessionCommand: [],
+    sessionResume: false,
     memoryDir: null,
   },
   hmbox: {
