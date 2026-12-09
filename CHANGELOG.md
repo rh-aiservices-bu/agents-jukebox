@@ -34,7 +34,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   placeholder; removing the connection ends access at the token's own expiry
   (≤1 h). Owner-gated live rows OWED.
 
-
 - feat(cxbox): cxbox is chat-declared (#384, M28 28.1a) — the catalog row
   carries the pinned adapter image `0.163.0-44`, `interfaces: ['terminal',
   'chat']`, the `cxbox-session` wrapper as the session command and
