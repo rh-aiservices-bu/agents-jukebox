@@ -406,11 +406,13 @@ The three candidate surfaces:
   path (`CHANNEL_SERVICE_TOKEN_PATH`), never a chart value or DB row.
   The gate hashes both sides and compares with `timingSafeEqual`, like a
   password check, so length cannot leak. A request with this scheme
-  reaches only the `CHANNEL_SERVICE_ROUTES` allow-list — a new
-  exact-match table beside `BEARER_API_ROUTES` in
-  `apps/backend/src/auth/plugin.ts:42-50`, checked on the same
-  raw/decoded/matched-route triple as the bearer branch
-  (`:252-300`). Any other route answers `403 route_not_delegable`.
+  reaches only the service routes — as shipped, the routes whose own
+  registration carries `config: { channelService: true }` (the design
+  first described here as an exact-match `CHANNEL_SERVICE_ROUTES` table
+  beside `BEARER_API_ROUTES` in
+  `apps/backend/src/auth/plugin.ts:42-50`; the table was replaced by the
+  matched-route flag at acceptance, and no such table exists in the
+  tree). Any other route answers `403 route_not_delegable`.
   [Implementation note 2026-12-08 (acceptance gate-1): shipped as the
   matched route's own `config.channelService` flag instead of the
   path-text triple, and the gate refuses HEAD 405 by that flag — see
