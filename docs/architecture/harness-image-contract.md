@@ -56,12 +56,15 @@ ccbox, qcbox and ompbox carry the session host (entry 15), copied from the
 digest-pinned #352 image, and the same six install the session-host
 main wrapper (entry 16, #505). The cxbox image also carries the pinned Codex ACP
 adapter and its `cxbox-session` launch wrapper (#384); the ccbox image carries
-the pinned Claude Code ACP adapter (#385) but its catalog row does not declare
-chat yet (the adapter's Agent SDK turn hangs under the MaaS proxy); the qcbox
+the pinned Claude Code ACP adapter (#385) with `CLAUDE_CODE_EXECUTABLE` pinned
+to its own CLI — the adapter's Agent SDK bundled `cli.js` stalls under the MaaS
+proxy while the CLI answers — and declares chat with
+`sessionCommand: ['/usr/local/bin/claude-code-acp']`; the qcbox
 image carries no separate adapter because qwen itself is the ACP server
 (`qwen --acp`, #386); the ompbox image carries no adapter either — omp is its
-own ACP server (`omp acp`), and its `ompbox-session` wrapper supplies the
-model flag a bare `omp acp` lacks (#387). No adapter is a contract entry. Nothing else from the
+own ACP server (`omp acp`), its `ompbox-session` wrapper supplies the
+model flag a bare `omp acp` lacks, and the row declares chat behind that
+wrapper (#387). No adapter is a contract entry. Nothing else from the
 desktop-integration world (clipboard, audio,
 display, firewall scripts, Podman launcher). The base never creates `/sandbox/home` — that
 is the agent-volume mount the driver creates — and never creates

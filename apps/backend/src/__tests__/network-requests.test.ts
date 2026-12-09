@@ -215,7 +215,8 @@ async function setup(opts?: {
   logger?: boolean;
   logStream?: Writable;
   // #354 — a chat-declared ccbox row, so the compose budget counts the
-  // platform rule (the seeded rows are terminal-only).
+  // platform rule (the seeded ccbox row declares chat since #385; a fixture
+  // may still force it for a terminal-only variation).
   chatHarness?: boolean;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();

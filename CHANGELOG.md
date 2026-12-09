@@ -10,13 +10,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
-- feat(ompbox): the image carries an ACP session wrapper (#387, M28 28.1d) —
-  `ompbox-session` execs `omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL"
-  acp` (omp needs the model flag; `omp acp` alone answers an empty turn),
-  plus the session host and the entry-16 wrapper. Chat is **not** declared:
-  omp's `aiand` provider cannot resolve this deployment's MaaS publisher
-  model id, so every live chat turn fails `prompt_failed` before a request;
-  the catalog row stays terminal-only until the mapping is fixed.
+- build(images): ocbox `1.19.3-50` and hmbox `0.19.0-53` rebuilt on session
+  host `0.1.0-33` (#522) — the first host carrying #566's ended-turn
+  permission guard (a permission decided after its turn ended no longer emits
+  `status working`). The catalog rows pin the new digests; chat and terminal
+  smoke rows per harness follow on the deployed console.
 
 - feat(console-next): the second frontend (#522, M36/S25) — a React 19 +
   Vite workspace served beside the console at `/next/` (no PatternFly; the
@@ -33,18 +31,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   one same-host `/next` Route) and
   `.github/workflows/console-next-image.yml` builds and verifies the static
   image. No backend or session-host change.
-- feat(ompbox): the ompbox image carries the ACP session layer (#387,
-  M28 28.1d) — omp is its own ACP server (`omp acp`), and a new
-  `ompbox-session` wrapper execs `omp --allow-home --model
-  "aiand/$JUKEBOX_LLM_MODEL" acp` because a bare `omp acp` selects no model
-  and answers `end_turn` with no frames (wire record `logs/m28/387-wire/`).
-  The image also carries the shared digest-pinned session host and the
-  entry-16 main wrapper, and the session host selects a new `OmpAdapter` for
-  `ompbox` (the OpenCode dialect, no ACP `authenticate` — the only method is
-  `agent`, "Use existing local credentials" — and no initial mode: `default`
-  is "Standard ACP headless mode"). The catalog chat row follows the image
-  build; the egress allowlist is unchanged (`HARNESS_BINARIES.ompbox`
-  already lists `/usr/local/bin/omp`).
+- feat(ompbox): ompbox is chat-declared (#387, M28 28.1d) — omp is its own
+  ACP server, and the `ompbox-session` wrapper execs `omp --allow-home
+  --model "aiand/$JUKEBOX_LLM_MODEL" acp` because a bare `omp acp` selects no
+  model and answers `end_turn` with no frames. The image carries the shared
+  digest-pinned session host (now `0.1.0-33`) and the entry-16 main wrapper,
+  and the session host selects a new `OmpAdapter` for `ompbox` (the OpenCode
+  dialect, no ACP `authenticate` — the only method is `agent`, "Use existing
+  local credentials" — and no initial mode: `default` is "Standard ACP
+  headless mode"). The catalog row declares
+  `['/usr/local/bin/ompbox-session']` with `sessionResume: true`; the MaaS
+  proxy now serves publisher-form model ids, so omp's discovered `aiand`
+  catalog resolves the deployment model and turns complete (wire record
+  `logs/m28/387-wire/`, live rows on the 18.12.2-48 image). The egress
+  allowlist is unchanged (`HARNESS_BINARIES.ompbox` lists `/usr/local/bin/omp`).
 - fix(session-host): a present-but-null `rawOutput.error` is not a tool
   failure, and a harness may declare an initial ACP mode (#386) — qwen
   always carries `error` (`null` on success), which made successful shell
@@ -57,17 +57,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `sessionResume: true`), the image carries session host `0.1.0-31`, and the
   catalog row pins `qcbox:0.29.6-46`. Wire record `logs/m28/386-wire/`;
   live rows on the deployed image.
-- feat(ccbox): the ccbox image carries the pinned Claude Code ACP adapter
-  (#385, M28 28.1b) — `@zed-industries/claude-code-acp@0.16.2` is installed
-  globally at `/usr/local/lib/node_modules/@zed-industries` (the npm registry
-  SRI is the provenance; the exact pin and the image digest are the control),
-  the image also carries the shared digest-pinned session host and the
-  entry-16 main wrapper, and the session host selects a new `ClaudeCodeAdapter`
-  for `ccbox` (no ACP `authenticate`: the adapter offers only `claude-login`).
-  Chat is **not** declared: the adapter's Agent SDK turn yields `system init`
-  and then no turn under the MaaS proxy while the image's own CLI answers, so
-  the catalog row stays terminal-only until that clears. The egress binaries
-  are unchanged (`HARNESS_BINARIES.ccbox` keeps the CLI-only list).
+- feat(ccbox): ccbox is chat-declared (#385, M28 28.1b) — the image carries
+  the pinned Claude Code ACP adapter (`@zed-industries/claude-code-acp@0.16.2`
+  at `/usr/local/lib/node_modules/@zed-industries`, npm registry SRI as
+  provenance), the shared digest-pinned session host and the entry-16 main
+  wrapper, and the session host selects a new `ClaudeCodeAdapter` for
+  `ccbox` (no ACP `authenticate`: the adapter offers only `claude-login`).
+  `CLAUDE_CODE_EXECUTABLE=/usr/local/bin/claude` pins the adapter's Agent SDK
+  child to the image CLI: the SDK's bundled `cli.js` yields `system init` and
+  then no turn under the MaaS proxy, while the CLI answers in seconds. The
+  catalog row declares `['/usr/local/bin/claude-code-acp']` with
+  `sessionResume: true`; the wire record is `logs/m28/385-wire2/`. The egress
+  binaries are unchanged: the TLS client is the CLI, already listed.
 - feat(qcbox): the qcbox image carries Qwen Code 0.29.6 (ACP-capable) and
   the shared digest-pinned session host plus the entry-16 main wrapper
   (#386, M28 28.1c). qwen is the ACP server itself (`qwen --acp`, checked at

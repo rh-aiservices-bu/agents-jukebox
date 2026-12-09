@@ -217,33 +217,32 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Four rows declare chat: ocbox and hmbox natively, cxbox through the pinned
-// Codex ACP adapter its image carries (#384) and qcbox through Qwen Code's
-// own `--acp` server (#386); ccbox (#385) and ompbox (#387) are terminal-only
-// while their model turns are blocked (upstream SDK stall and MaaS model-id
-// resolution respectively). ccbox's image carries the pinned Claude Code ACP adapter
-// (#385), but its Agent SDK turn hangs under the MaaS proxy (system init, no
-// turn), so the chat row stays undeclared until that clears.
+// Six rows declare chat: ocbox and hmbox natively, cxbox through the pinned
+// Codex ACP adapter its image carries (#384), qcbox through Qwen Code's own
+// `--acp` server (#386), ccbox through the pinned Claude Code ACP adapter
+// with its Agent SDK child pinned to the image CLI (#385) and ompbox through
+// omp's own `acp` server behind the model-flag wrapper (#387).
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   ccbox: {
-    // #385 — the image carries the pinned Claude Code ACP adapter
-    // (@zed-industries/claude-code-acp 0.16.2) and the session host, but the
-    // row stays terminal-only: the adapter's Agent SDK turn yields `system
-    // init` and then no turn under the MaaS proxy (the image's own CLI
-    // answers), so declaring chat would hang the console. The tag@digest
-    // moves to the rebuilt image once the blocker clears.
+    // #385 — chat through the pinned Claude Code ACP adapter
+    // (@zed-industries/claude-code-acp 0.16.2). The image pins the adapter's
+    // Agent SDK child to the image CLI (CLAUDE_CODE_EXECUTABLE); the SDK's
+    // bundled cli.js stalls under the MaaS proxy while the CLI answers. Wire
+    // record: logs/m28/385-wire2.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-49@sha256:ad3edea6c3c61d617eb895aab583fd46ca3f0f6f6ebb2d0ce6fc224eec04046a',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/claude-code-acp'],
+    sessionResume: true,
     memoryDir: null,
   },
   ocbox: {
+    // #522 — rebuilt on session host 0.1.0-33 (the first carrying the
+    // ended-turn permission guard); harness-images run 48341053308.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-37@sha256:9340b33740e9f0799269045880376266c270329b7dade6bfbb05fa12cd09dba9',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-50@sha256:12ae8e3e4d2388426eb5d139b2fcde0ad56a93358a0632e09e5f01c610b9ed5d',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
@@ -279,27 +278,28 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     memoryDir: null,
   },
   ompbox: {
-    // #387 — the image carries the `ompbox-session` wrapper (omp speaks ACP)
-    // and the session host, but the row stays terminal-only: omp's `aiand`
-    // provider cannot resolve this deployment's MaaS publisher model id
-    // (publishers/prelude-maas/models/gemma4 is not in its discovered
-    // catalog), so every chat turn fails `prompt_failed` before a request.
-    // Declaring chat resumes when the model mapping is fixed.
+    // #387 — chat through omp's own ACP server: the image carries the
+    // `ompbox-session` wrapper, which expands JUKEBOX_LLM_MODEL into the
+    // `aiand/<model>` flag a bare `omp acp` lacks. The MaaS proxy's
+    // `/v1/models` lists publisher-style ids (`publishers/prelude-maas/...`),
+    // so omp's discovered `aiand` catalog resolves them and turns complete
+    // (wire record logs/m28/387-wire/; live rows on 18.12.2-48).
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-48@sha256:193f112a80191e76e4b37b23de101f4783b501707614704601f51b2fc7c8dad6',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-52@sha256:16764d7f36c708745486a0e608646dd74cb0a130c731f80d8720186d90a3b072',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/ompbox-session'],
+    sessionResume: true,
     memoryDir: null,
   },
   hmbox: {
-    // #378: the CI build of this branch (harness-images run 48101352723,
-    // Pinned ref; rebuilt on session host 0.1.0-28 for #488). A catalog
-    // image change is audited (#194).
+    // #378: built in this repository; #522 rebuilt it on session host
+    // 0.1.0-33 (the first carrying the ended-turn permission guard),
+    // harness-images run 48343043328. A catalog image change is audited
+    // (#194).
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-38@sha256:de70c3c2606eee2d23b4128b4c282d80a9b51f0b770874d16991c10227c471c4',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-53@sha256:57f53a4f046c04fb9e3ac429ac9445f734b0ecb9f8777dd70e52034ecbc5fe0e',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],

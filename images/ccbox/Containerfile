@@ -24,13 +24,13 @@
 # the claude install, and the exact pin below plus the image digest are the
 # control. The adapter reads ANTHROPIC_AUTH_TOKEN/ANTHROPIC_BASE_URL from the
 # sandbox environment (verified live on ccbox agent 4d3e71b8), so the image
-# installs no config wrapper. The catalog row does NOT declare chat yet: the
-# adapter's Agent SDK turn yields `system init` and then no turn under the
-# MaaS proxy while the image's own CLI answers, so the row stays terminal-only
-# until that blocker clears. The session host is copied from the
-# digest-pinned #352 OCI image; the pin is images/ocbox/session-host.pin
-# (shared by every chat carrier) and the build verifies its published
-# SHA-256.
+# installs no config wrapper. `CLAUDE_CODE_EXECUTABLE` points the adapter's
+# Agent SDK at the image CLI (below): the SDK's own bundled `cli.js` yields
+# only `system init` and then no turn under the MaaS proxy, while the image
+# CLI answers the same proxy — the wire record is logs/m28/385-wire2. The
+# session host is copied from the digest-pinned #352 OCI image; the pin is
+# images/ocbox/session-host.pin (shared by every chat carrier) and the build
+# verifies its published SHA-256.
 ARG BASE_IMAGE
 ARG SESSION_HOST_IMAGE
 # BuildKit cannot expand a variable in COPY --from; define the pinned
@@ -79,15 +79,26 @@ RUN set -e; \
 # `claude-code-acp` bin at /usr/local/bin/claude-code-acp
 # (NPM_CONFIG_PREFIX=/usr/local is inherited from the base). No config
 # wrapper is installed: the adapter reads ANTHROPIC_AUTH_TOKEN and
-# ANTHROPIC_BASE_URL from the sandbox environment. Chat is not declared yet
-# (the Agent SDK turn hangs under the MaaS proxy; see the header). The guard
-# turns a missing bin into a build failure, not a session failure.
+# ANTHROPIC_BASE_URL from the sandbox environment. The guard turns a missing
+# bin into a build failure, not a session failure.
 RUN set -e; \
     npm install -g --no-audit --no-fund "@zed-industries/claude-code-acp@0.16.2"; \
     npm cache clean --force; \
     rm -rf /root/.npm /root/.cache; \
     chmod -R a+rX /usr/local/lib/node_modules/@zed-industries; \
     test -x /usr/local/bin/claude-code-acp
+
+# #385 — the adapter's Agent SDK spawns its own bundled `cli.js` with
+# `executable: process.execPath` by default, and that child stalls under the
+# MaaS proxy (one `system init` frame, no turn) while the image CLI answers
+# the same proxy in seconds. The adapter honours CLAUDE_CODE_EXECUTABLE as
+# `pathToClaudeCodeExecutable` (dist/acp-agent.js), so the image pins the
+# child to the CLI it already ships. With this set the whole turn works —
+# permission (`allow_always`/`allow`/`reject` kinds), tool frames, client
+# `fs/write_text_file`, `end_turn` and `cancelled` — on the same sandbox
+# policy; the TLS client is /usr/local/bin/claude, already in
+# HARNESS_BINARIES. Wire record: logs/m28/385-wire2.
+ENV CLAUDE_CODE_EXECUTABLE=/usr/local/bin/claude
 
 # Session host (D-G): copied from the digest-pinned #352 OCI image, never
 # built here. The published checksum must match the installed bytes; the
