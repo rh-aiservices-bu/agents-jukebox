@@ -631,6 +631,135 @@ describe('#87 provider instances', () => {
     expect(caught).toBeInstanceOf(SdkError);
     expect(errorCode(caught)).toBe('rpc');
   });
+
+  // #389 — the per-credential expiry rides the provider map as proto
+  // Timestamps (seconds bigint); absent = the empty map (today's relay).
+  it('createProvider carries the per-credential expiry timestamps', async () => {
+    const createProvider = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { createProvider },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.createProvider({
+      name: 'github-app-pilot',
+      type: 'github-https',
+      credentials: { GIT_TOKEN: 'ghs-sentinel' },
+      profileWorkspace: '',
+      credentialExpirationTimes: { GIT_TOKEN: 1_700_000_000_123 },
+    });
+    const body = createProvider.mock.calls[0]?.[0] as {
+      provider: { credentialExpirationTimes: Record<string, unknown> };
+    };
+    expect(body.provider.credentialExpirationTimes).toEqual({
+      GIT_TOKEN: { seconds: 1_700_000_000n, nanos: 123_000_000 },
+    });
+
+    createProvider.mockClear();
+    await gateway.createProvider({
+      name: 'plain',
+      type: 'github-https',
+      credentials: { GIT_TOKEN: 'ghs-sentinel' },
+      profileWorkspace: '',
+    });
+    const plain = createProvider.mock.calls[0]?.[0] as {
+      provider: { credentialExpirationTimes: Record<string, unknown> };
+    };
+    expect(plain.provider.credentialExpirationTimes).toEqual({});
+  });
+
+  // #389 — updateProvider sends only what the token service owns (no
+  // config, no credential handles) with a fresh UUID requestId, and returns
+  // the mutation id + selected target count. `not_found` propagates
+  // unchanged — the renewal loop's create-vs-update classification reads it.
+  it('updateProvider sends the named scope, the instance type and the mutation result', async () => {
+    const updateProvider = vi.fn().mockResolvedValue({
+      mutationId: 'mutation-1',
+      targetReceipts: [{}, {}],
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { updateProvider },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.updateProvider({
+      name: 'github-app-pilot',
+      type: 'github-https',
+      credentials: { GIT_TOKEN: 'ghs-sentinel' },
+      profileWorkspace: '',
+      credentialExpirationTimes: { GIT_TOKEN: 1_700_000_000_123 },
+    });
+    expect(result).toEqual({ mutationId: 'mutation-1', targets: 2 });
+    const body = updateProvider.mock.calls[0]?.[0] as {
+      provider: {
+        metadata: { name: string };
+        type: string;
+        credentials: Record<string, string>;
+        profileWorkspace: string;
+        credentialExpirationTimes: Record<string, unknown>;
+        config?: unknown;
+        credentialHandles?: unknown;
+      };
+      workspaceScope: { selection: { case: string; value: string } };
+      requestId: string;
+    };
+    expect(body.provider.metadata.name).toBe('github-app-pilot');
+    expect(body.provider.type).toBe('github-https');
+    expect(body.provider.credentials).toEqual({ GIT_TOKEN: 'ghs-sentinel' });
+    expect(body.provider.profileWorkspace).toBe('');
+    expect(body.provider.credentialExpirationTimes).toEqual({
+      GIT_TOKEN: { seconds: 1_700_000_000n, nanos: 123_000_000 },
+    });
+    expect('config' in body.provider).toBe(false);
+    expect('credentialHandles' in body.provider).toBe(false);
+    expect(body.workspaceScope).toEqual({
+      selection: { case: 'workspace', value: 'default' },
+    });
+    expect(body.requestId).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('an SdkError from updateProvider propagates unchanged', async () => {
+    const updateProvider = vi
+      .fn()
+      .mockRejectedValue(new SdkError('not_found', 'provider not found'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { updateProvider },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .updateProvider({
+        name: 'github-app-pilot',
+        type: 'github-https',
+        credentials: { GIT_TOKEN: 'ghs-sentinel' },
+        profileWorkspace: '',
+      })
+      .catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(SdkError);
+    expect(errorCode(caught)).toBe('not_found');
+  });
+
+  it('a local deadline abort from updateProvider is marked outcome-uncertain', async () => {
+    const updateProvider = vi
+      .fn()
+      .mockRejectedValue(new SdkError('canceled', 'the operation timed out'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { updateProvider },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .updateProvider({
+        name: 'github-app-pilot',
+        type: 'github-https',
+        credentials: { GIT_TOKEN: 'ghs-sentinel' },
+        profileWorkspace: '',
+      })
+      .catch((err: unknown) => err);
+    expect(caught).toMatchObject({ code: 'aborted' });
+    expect((caught as Error).message).toContain(MUTATING_ABORT_MESSAGE);
+    expect(isMutatingOutcomeUncertain(caught)).toBe(true);
+  });
 });
 
 // #248 — the workspace-scoped `DetachSandboxProvider` facade: the request
