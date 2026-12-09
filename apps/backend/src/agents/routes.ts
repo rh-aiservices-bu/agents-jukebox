@@ -2288,10 +2288,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 13. Terminal ticket — owner / admin / shared (requireOwner: false,
-  // ADR-011 #78 amendment). Authorization happens before anything
-  // agent-dependent (D2): a stranger or malformed id never reaches the
-  // runtime status call. The body is ignored (the SPA sends `{}`).
+  // 13. Terminal ticket — owner or shared (requireOwner: false, ADR-011 #78
+  // amendment); a non-owner administrator is refused as content access
+  // (#581, ADR-011 amendment 2026-12-09). Authorization happens before
+  // anything agent-dependent (D2): a stranger or malformed id never reaches
+  // the runtime status call. The body is ignored (the SPA sends `{}`).
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/term/ticket',
     // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator);

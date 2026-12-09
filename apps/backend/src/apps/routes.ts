@@ -136,15 +136,19 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
     }
   }
 
-  function reserveSocketSlot(agentId: string, sub: string): () => void {
+  function reserveSocketSlot(agentId: string, sub: string, admin: boolean): () => void {
     pendingByAgent.set(agentId, (pendingByAgent.get(agentId) ?? 0) + 1);
-    pendingBySub.set(sub, (pendingBySub.get(sub) ?? 0) + 1);
+    if (!admin) {
+      pendingBySub.set(sub, (pendingBySub.get(sub) ?? 0) + 1);
+    }
     let released = false;
     return () => {
       if (released) return;
       released = true;
       unreserve(pendingByAgent, agentId);
-      unreserve(pendingBySub, sub);
+      if (!admin) {
+        unreserve(pendingBySub, sub);
+      }
     };
   }
 
@@ -361,9 +365,9 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         rejectUpgrade(socket, 503, APP_LIMIT_REACHED.error.code);
         return;
       }
-      // #581 — an administrator never reaches this point (refused above), so
-      // the per-user app-socket bound applies to every attach.
-      {
+      // #581 refuses a NON-OWNER admin above, so the admin exemption from
+      // the per-user bound now reaches only an admin who owns the agent.
+      if (!principal.admin) {
         const subSet = socketsBySub.get(principal.sub);
         const subPending = pendingBySub.get(principal.sub) ?? 0;
         if ((subSet?.size ?? 0) + subPending >= appProxy.maxSocketsPerUser) {
@@ -371,7 +375,7 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
           return;
         }
       }
-      releaseSlot = reserveSocketSlot(lookup.agent.id, principal.sub);
+      releaseSlot = reserveSocketSlot(lookup.agent.id, principal.sub, principal.admin);
       socket.once('close', releaseSlot);
       // 5. The same exposure decision as the HTTP path (raw rejection: a
       // stopped agent reconnecting an open tab sees the console's 409, not

@@ -204,9 +204,25 @@ async function makeUpgradeApp(opts: {
   configOverrides?: Partial<BackendConfig>;
   statusMap?: Map<string, SandboxSummary>;
   statusMapThrows?: boolean;
+  /** Seed agent A owned by this sub (no shares) — an owner-admin probe. */
+  ownerSub?: string;
 }): Promise<UpgradeApp> {
   const store = createMemoryAgentStore();
-  const { agentA } = await seedAgentFixture(store);
+  const { agentA } =
+    opts.ownerSub === undefined
+      ? await seedAgentFixture(store)
+      : {
+          agentA: await store.createAgent({
+            id: AGENT_ID,
+            name: 'agent-a',
+            description: '',
+            ownerSub: opts.ownerSub,
+            harness: 'ccbox',
+            storageMode: 'private',
+            volumeName: `agent-${AGENT_ID}`,
+            sharedVolumeName: null,
+          }),
+        };
   const harnessStore = createMemoryHarnessStore();
   if (opts.row !== null) {
     await harnessStore.updateHarness('ccbox', {
@@ -733,6 +749,25 @@ describe('#113 app upgrade — socket caps', () => {
     const next = await connect(port, { cookie: cookieFor(app, SHARED_USER) });
     expect(next.readyState).toBe(WebSocket.OPEN);
     next.close();
+  });
+
+  it('an owner-admin keeps the per-user cap exemption (#581)', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({
+      upstreamPort: upstream.port,
+      ownerSub: TEST_ADMIN.sub,
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, maxSocketsPerUser: 1, maxSocketsPerAgent: 24 },
+      },
+    });
+    const first = await connect(port, { cookie: cookieFor(app, TEST_ADMIN) });
+    // The admin flag is exempt from the per-user bound; #581 refuses only the
+    // NON-OWNER admin, so the owner path keeps the exemption.
+    const second = await connect(port, { cookie: cookieFor(app, TEST_ADMIN) });
+    expect(second.readyState).toBe(WebSocket.OPEN);
+    first.close();
+    second.close();
   });
 
   it('the per-user cap binds every admitted attach', async () => {
