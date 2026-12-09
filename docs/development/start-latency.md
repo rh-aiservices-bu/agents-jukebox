@@ -64,8 +64,11 @@ forces one completion kind. Its unit tests are
   tick and its leases bound the stamp (M37 measured 0–3 s of jitter under the
   pre-#507 3 s tick).
 - **A reconciler-only start** (no route intent — e.g. after a console crash)
-  has no intent time; the loop times it from its claim and says
-  `trigger: reconcile`. That is the earliest moment the loop can know it.
+  has no intent time; the running line times it from the claim and says
+  `trigger: reconcile`. A **chat** reconciler-only start emits no channel
+  line today: the connected-tick line keys on a durable intent so a later
+  reconnect cannot be mistaken for a start. #596 proposes the phase-NULL
+  variant; the normal request path is unaffected.
 - **A same-state Start on an already running agent is not stamped**
   (`stampStartIntent` skips `observed_state = 'running'`), so a later
   reconciler-only restart cannot inherit an old intent.
