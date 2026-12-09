@@ -87,7 +87,7 @@ provider on an upgraded gateway is harmless and may be deleted with
 
 This manual PAT provider stays the path for **human** one-off use. The
 coding orchestra's agents do not use a PAT: they use the GitHub App token
-service (#389, ADR-019) — a singleton Deployment that mints ≤1 h installation
+service (#389, ADR-020) — a singleton Deployment that mints ≤1 h installation
 tokens from an App key in one mounted Secret and renews them into a provider
 instance; see `docs/architecture/deployment.md` § GitHub App token service.
 Never paste a PAT into a chart value, a sandbox env or a command line.

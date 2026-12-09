@@ -494,7 +494,7 @@ matters for anything that *does* have Unix write permission under it
 | `usage/` | #388 — usage metering: the route-facing store seam, the date/body validation and the two read routes plus the internal ingest route; SQL in `db/stores/usage-store.ts`. Counts only (invariant 9). |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
 | `maas-proxy/` | The translating proxy's own entrypoint (#230, #125): `maas-proxy.ts` boots a second Fastify instance (no DB, gateway, auth plugin or SPA) that serves `GET /health`, `POST /maas/v1/messages` and `POST /maas/v1/responses` only. `transform.ts` hoists inline `role:"system"` entries into the top-level `system` field (original bytes when nothing is hoisted); `responses-request.ts` translates a Responses request into one chat request; `responses-stream.ts` translates chat SSE into Responses SSE with exactly one terminal event; `server.ts` owns both routes' gates, the shared in-flight counter and the responses path's 60 s stream-idle bound, and #388's counts-only usage sniffing (messages JSON/SSE, the translator's captured usage) with a bounded in-memory day/model aggregate flushed every 15 s to the console's internal route. Bearer pass-through, no credential persisted; see § Inference wiring and deployment.md § MaaS translating proxy |
-| `token-service/` | #389 — the GitHub App token service (ADR-019): a second entrypoint of the console image (`token-service.ts`) that mints installation tokens from an App key mounted in one Kubernetes Secret and delivers them into one provider instance (`createProvider`/`updateProvider` + `credentialExpirationTimes`), renewing before expiry; no DB, no console API; the sandbox only ever holds the provider placeholder. |
+| `token-service/` | #389 — the GitHub App token service (ADR-020): a second entrypoint of the console image (`token-service.ts`) that mints installation tokens from an App key mounted in one Kubernetes Secret and delivers them into one provider instance (`createProvider`/`updateProvider` + `credentialExpirationTimes`), renewing before expiry; no DB, no console API; the sandbox only ever holds the provider placeholder. |
 
 Implemented today (M7 + M6 onward; the current phase lives in
 `docs/project/status.md`): `gateway/`, `db/`
@@ -722,7 +722,7 @@ through the verified target descriptor. There are no storage snapshots, no
 
 An agent that works around the clock cannot use a static token whose owner
 must rotate it: a GitHub App installation token expires within an hour by
-GitHub's own rule. The token service (`token-service/`, ADR-019) is the
+GitHub's own rule. The token service (`token-service/`, ADR-020) is the
 **only** holder of the Apps' private keys: a second Deployment of the console
 image, one replica, no database, no Kubernetes API access, no Service, no
 Route, whose one existing Secret is mounted at `tokenService.keyDir` and read

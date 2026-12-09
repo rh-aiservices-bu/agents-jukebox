@@ -493,7 +493,7 @@ GitHub App **installation token** lives ≤60 min and is minted from the App's
 private key. The token service is a second Deployment of the **same console
 image** (`node apps/backend/dist/token-service.js`) that owns the minting
 loop, so the console never sees the key and no sandbox ever holds the token
-(ADR-019, ADR-012).
+(ADR-020, ADR-012).
 
 It is opt-in and off by default (`tokenService.enabled=false` renders
 nothing new). When enabled it runs **one replica** (`strategy: Recreate`) in

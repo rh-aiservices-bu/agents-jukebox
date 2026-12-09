@@ -1,4 +1,4 @@
-# ADR-019 — Short-lived GitHub App installation tokens: a singleton token service beside the console
+# ADR-020 — Short-lived GitHub App installation tokens: a singleton token service beside the console
 
 Status: decided (2026-12-08, M29 28.4) · implements #389 · builds on
 ADR-012 (relay, never persist), ADR-015 (structured audit lines) and the
