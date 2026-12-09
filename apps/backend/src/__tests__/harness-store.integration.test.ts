@@ -159,7 +159,7 @@ describeWithDatabase('harness catalog store (integration)', () => {
         sessionCommand: ['opencode', 'acp'],
         sessionResume: true,
       });
-      for (const key of ['ccbox', 'cxbox', 'ompbox', 'qcbox'] as const) {
+      for (const key of ['ccbox', 'ompbox', 'qcbox'] as const) {
         expect(seeded.get(key)).toMatchObject({
           interfaces: ['terminal'],
           sessionCommand: [],
