@@ -4,9 +4,10 @@
 //
 // Log contract: fixed messages with `{connection, provider, expiresAt,
 // targets}` (success), `{connection, provider, code, status?}` (failure) and
-// `{connections}` (skip). Never a token, a JWT, a PEM, a response body, a
-// GitHub message or a credential key's value (invariant 3) — and every
-// minted token is additionally registered with the log scrubber.
+// `{connection, provider}` (a renewal skipped because the previous one for
+// that connection is still running). Never a token, a JWT, a PEM, a response
+// body, a GitHub message or a credential key's value (invariant 3) — and
+// every minted token is additionally registered with the log scrubber.
 
 import { registerSecret } from '../credentials/scrub.js';
 import {
@@ -41,8 +42,9 @@ export interface TokenRenewerDeps {
   gateway: TokenServiceGateway;
   log: TokenServiceLog;
   renewBeforeMs: number;
-  /** The MAXIMUM wait between passes; the loop shortens it so a wake-up
-   *  lands on the next renewal point (`expiresAt - renewBeforeMs`). */
+  /** The MAXIMUM wait between renewals of one connection; that connection's
+   *  own wake-up is shortened so it lands on its renewal point
+   *  (`expiresAt - renewBeforeMs`). */
   pollMs: number;
   now?: () => number; // default Date.now
   stopWaitMs?: number; // default 10_000
@@ -55,37 +57,50 @@ export interface RenewalReport {
 }
 
 export interface TokenRenewer {
-  /** One pass over every connection; never rejects (each is caught). A
-   *  call made while a pass is running is all-skipped and never stands in
-   *  for the real pass (the tracked in-flight promise stays the real one). */
+  /** One pass over every connection: every due connection starts its own
+   *  renewal at once and the pass awaits them together, so a slow delivery
+   *  for one never delays another. Never rejects; a connection whose
+   *  previous renewal is still in flight is skipped, never duplicated. */
   tick(): Promise<RenewalReport>;
-  /** Immediate first tick, then an unref'd chained wake-up: never more
-   *  than `pollMs` later and shortened to land on the next renewal point,
-   *  so a tick fires no later than the instant `renewBeforeMs` remains. */
+  /** Starts one independent, unref'd wake-up per connection: renew now,
+   *  then no later than `pollMs` later and shortened to land on that
+   *  connection's renewal point, so its renewal starts no later than the
+   *  instant `renewBeforeMs` remains. */
   start(): void;
-  /** Cancels the pending wake-up and awaits the REAL in-flight tick,
-   *  bounded by `stopWaitMs` (a skipped overlapping poll never stands in
-   *  for it); the bounded wait is unref'd and cancelled when the tick
-   *  finishes first, so a clean stop leaves no timer behind. */
+  /** Cancels every connection's wake-up and drains all in-flight renewals,
+   *  bounded by `stopWaitMs`; the bounded wait is unref'd and cancelled when
+   *  the renewals finish first, so a clean stop leaves no timer behind. */
   stop(): Promise<void>;
 }
 
 const STOP_WAIT_MS_DEFAULT = 10_000;
 
+type RenewalOutcome = 'delivered' | 'failed';
+
 interface ConnectionState {
   expiresAt?: number;
   releaseScrub?: () => void;
+  /** Exactly one renewal per connection may be in flight at a time. */
+  renewal?: Promise<RenewalOutcome>;
+  /** This connection's own next wake-up; its timer is unref'd. */
+  timer?: NodeJS.Timeout;
 }
 
 export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
   const now = deps.now ?? Date.now;
   const stopWaitMs = deps.stopWaitMs ?? STOP_WAIT_MS_DEFAULT;
   const states = new Map<string, ConnectionState>();
-  let running = false;
   let started = false;
   let generation = 0;
-  let timer: NodeJS.Timeout | undefined;
-  let inflight: Promise<RenewalReport> | undefined;
+
+  const stateFor = (connection: GitHubAppConnection): ConnectionState => {
+    let state = states.get(connection.name);
+    if (state === undefined) {
+      state = {};
+      states.set(connection.name, state);
+    }
+    return state;
+  };
 
   const privateKeyFor = (name: string): string => {
     const pem = deps.privateKeys.get(name);
@@ -101,7 +116,7 @@ export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
       installationId: connection.installationId,
       privateKeyPem: privateKeyFor(connection.name),
     });
-    const state = states.get(connection.name) as ConnectionState;
+    const state = stateFor(connection);
     // The belt beside the braces: the previous token's registration is
     // released before the new one registers, so an accidental log line
     // still renders `[redacted-credential]`.
@@ -141,125 +156,161 @@ export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
     return targets;
   };
 
-  // The pass itself: the re-entrancy guard lives in `kick`, so ONLY a real
-  // pass is ever assigned to `inflight`.
-  const tick = async (): Promise<RenewalReport> => {
-    const report: RenewalReport = { delivered: 0, failed: 0, skipped: 0 };
-    try {
-      for (const connection of deps.connections) {
-        let state = states.get(connection.name);
-        if (state === undefined) {
-          state = {};
-          states.set(connection.name, state);
-        }
-        if (state.expiresAt !== undefined && state.expiresAt - now() > deps.renewBeforeMs) {
-          report.skipped += 1;
-          continue;
-        }
-        try {
-          const targets = await deliver(connection);
-          report.delivered += 1;
-          deps.log.info(
-            {
-              connection: connection.name,
-              provider: connection.provider,
-              expiresAt: new Date(state.expiresAt as number).toISOString(),
-              targets,
-            },
-            'token-service: installation token delivered',
-          );
-        } catch (err) {
-          report.failed += 1;
-          // state.expiresAt is unchanged: the next tick retries.
-          const code = err instanceof GitHubAppError ? err.code : (errorCode(err) ?? 'internal');
-          const fields: Record<string, unknown> = {
+  /**
+   * Starts one connection's renewal unless its previous one is still in
+   * flight or its token is not due. The returned promise never rejects (the
+   * delivery error is logged and reported as `failed`); `undefined` means
+   * the connection was skipped. One in-flight renewal per connection is the
+   * whole re-entrancy contract: renewals of DIFFERENT connections never wait
+   * for each other.
+   */
+  const begin = (
+    connection: GitHubAppConnection,
+    state: ConnectionState,
+  ): Promise<RenewalOutcome> | undefined => {
+    if (state.renewal !== undefined) {
+      deps.log.info(
+        { connection: connection.name, provider: connection.provider },
+        'token-service: renewal skipped (previous renewal still running)',
+      );
+      return undefined;
+    }
+    if (state.expiresAt !== undefined && state.expiresAt - now() > deps.renewBeforeMs) {
+      return undefined;
+    }
+    const promise = (async (): Promise<RenewalOutcome> => {
+      try {
+        const targets = await deliver(connection);
+        deps.log.info(
+          {
             connection: connection.name,
             provider: connection.provider,
-            code,
-          };
-          if (err instanceof GitHubAppError && err.status !== undefined) {
-            fields.status = err.status;
-          }
-          deps.log.warn(fields, 'token-service: installation token not delivered');
+            expiresAt: new Date(state.expiresAt as number).toISOString(),
+            targets,
+          },
+          'token-service: installation token delivered',
+        );
+        return 'delivered';
+      } catch (err) {
+        // state.expiresAt is unchanged: the next wake-up retries.
+        const code = err instanceof GitHubAppError ? err.code : (errorCode(err) ?? 'internal');
+        const fields: Record<string, unknown> = {
+          connection: connection.name,
+          provider: connection.provider,
+          code,
+        };
+        if (err instanceof GitHubAppError && err.status !== undefined) {
+          fields.status = err.status;
         }
+        deps.log.warn(fields, 'token-service: installation token not delivered');
+        return 'failed';
       }
-    } finally {
-      running = false;
-    }
-    return report;
-  };
-
-  const kick = (): Promise<RenewalReport> => {
-    if (running) {
-      deps.log.info(
-        { connections: deps.connections.length },
-        'token-service: tick skipped (previous tick still running)',
-      );
-      // Deliberately never touches `inflight`: this pass did no work, so
-      // `stop()` must keep draining the real pending one.
-      return Promise.resolve<RenewalReport>({
-        delivered: 0,
-        failed: 0,
-        skipped: deps.connections.length,
-      });
-    }
-    running = true;
-    const promise = tick();
-    inflight = promise;
+    })();
+    state.renewal = promise;
     const clear = (): void => {
-      if (inflight === promise) {
-        inflight = undefined;
+      if (state.renewal === promise) {
+        state.renewal = undefined;
       }
     };
     void promise.then(clear, clear);
     return promise;
   };
 
-  /**
-   * The next wake-up, in ms: never more than `pollMs` (the documented poll
-   * cadence, and the retry cadence after a failed delivery) and shortened to
-   * land on the earliest renewal point — `expiresAt - renewBeforeMs` —
-   * whenever that point is nearer. Without the shortening a pass could step
-   * over the point and find the token at (or past) expiry; with it a tick
-   * fires no later than the instant `renewBeforeMs` remains. A connection
-   * that is already due or overdue (a failed delivery keeps its old expiry)
-   * is left to the full `pollMs` retry, never a busy loop.
-   */
-  const nextWaitMs = (): number => {
-    let wait = deps.pollMs;
-    const nowMs = now();
+  // One pass: start every due connection's renewal before awaiting any of
+  // them, so the slowest delivery cannot serialize the others behind it.
+  const tick = async (): Promise<RenewalReport> => {
+    const report: RenewalReport = { delivered: 0, failed: 0, skipped: 0 };
+    const renewals: Array<Promise<RenewalOutcome>> = [];
     for (const connection of deps.connections) {
-      const expiresAt = states.get(connection.name)?.expiresAt;
-      if (expiresAt === undefined) {
-        continue;
+      const renewal = begin(connection, stateFor(connection));
+      if (renewal === undefined) {
+        report.skipped += 1;
+      } else {
+        renewals.push(renewal);
       }
-      const dueIn = expiresAt - deps.renewBeforeMs - nowMs;
+    }
+    for (const outcome of await Promise.all(renewals)) {
+      if (outcome === 'delivered') {
+        report.delivered += 1;
+      } else {
+        report.failed += 1;
+      }
+    }
+    return report;
+  };
+
+  /**
+   * Arms one connection's own unref'd wake-up: never more than `pollMs` (the
+   * documented poll cadence, and the retry cadence after a failed delivery)
+   * and shortened to land on that connection's renewal point. A connection
+   * that is already due or overdue (a failed delivery keeps its old expiry)
+   * is left to the full `pollMs` retry, never a busy loop. Re-arming replaces
+   * the previous wake-up, so concurrent settle paths cannot leave a second
+   * timer behind.
+   */
+  const schedule = (
+    connection: GitHubAppConnection,
+    state: ConnectionState,
+    thisGeneration: number,
+  ): void => {
+    if (!started || generation !== thisGeneration) {
+      return;
+    }
+    if (state.timer !== undefined) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
+    let wait = deps.pollMs;
+    if (state.expiresAt !== undefined) {
+      const dueIn = state.expiresAt - deps.renewBeforeMs - now();
       if (dueIn > 0 && dueIn < wait) {
         wait = dueIn;
       }
     }
-    return wait;
+    const timer = setTimeout(() => {
+      if (state.timer !== timer) {
+        return; // superseded by a newer wake-up
+      }
+      state.timer = undefined;
+      if (!started || generation !== thisGeneration) {
+        return;
+      }
+      const renewal = begin(connection, state);
+      const settled = (): void => {
+        schedule(connection, state, thisGeneration);
+      };
+      // `begin` never rejects; both settlement paths re-arm the loop. A busy
+      // connection still re-arms here: its in-flight renewal was not started
+      // by this timer (a manual tick, or an earlier wake-up), so it may have
+      // no settle path left that re-arms this loop.
+      if (renewal === undefined) {
+        settled();
+      } else {
+        void renewal.then(settled, settled);
+      }
+    }, wait);
+    timer.unref();
+    state.timer = timer;
   };
 
-  /** One chained, unref'd wake-up per running generation. */
-  const schedule = (thisGeneration: number): void => {
-    if (!started || generation !== thisGeneration || timer !== undefined) {
-      return;
+  const startConnection = (
+    connection: GitHubAppConnection,
+    state: ConnectionState,
+    thisGeneration: number,
+  ): void => {
+    const renewal = begin(connection, state);
+    const settled = (): void => {
+      schedule(connection, state, thisGeneration);
+    };
+    if (renewal === undefined) {
+      settled();
+    } else {
+      void renewal.then(settled, settled);
     }
-    timer = setTimeout(() => {
-      timer = undefined;
-      // `tick` never rejects (each connection is caught); rescheduling on
-      // both settlement paths keeps the loop alive even if one ever did.
-      const settled = (): void => {
-        schedule(thisGeneration);
-      };
-      void kick().then(settled, settled);
-    }, nextWaitMs());
-    timer.unref();
   };
 
   return {
-    tick: kick,
+    tick,
     start() {
       if (started) {
         return;
@@ -267,32 +318,36 @@ export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
       started = true;
       generation += 1;
       const thisGeneration = generation;
-      const settled = (): void => {
-        schedule(thisGeneration);
-      };
-      void kick().then(settled, settled);
+      for (const connection of deps.connections) {
+        startConnection(connection, stateFor(connection), thisGeneration);
+      }
     },
     async stop() {
       started = false;
       generation += 1;
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
+      const pending: Array<Promise<RenewalOutcome>> = [];
+      for (const state of states.values()) {
+        if (state.timer !== undefined) {
+          clearTimeout(state.timer);
+          state.timer = undefined;
+        }
+        if (state.renewal !== undefined) {
+          pending.push(state.renewal);
+        }
       }
-      const pending = inflight;
-      if (pending === undefined) {
+      if (pending.length === 0) {
         return;
       }
-      // Bounded wait, unref'd so it cannot hold the process open, and
-      // cleared the moment the in-flight tick wins the race — a clean stop
-      // leaves no dangling timer.
+      // One bounded wait for ALL in-flight renewals, unref'd so it cannot
+      // hold the process open, and cleared the moment they win the race — a
+      // clean stop leaves no dangling timer.
       let waitTimer: NodeJS.Timeout | undefined;
       const wait = new Promise<void>((resolve) => {
         waitTimer = setTimeout(resolve, stopWaitMs);
         waitTimer.unref();
       });
       try {
-        await Promise.race([pending, wait]);
+        await Promise.race([Promise.allSettled(pending), wait]);
       } finally {
         clearTimeout(waitTimer);
       }

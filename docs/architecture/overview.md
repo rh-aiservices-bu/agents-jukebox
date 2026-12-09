@@ -737,10 +737,11 @@ App JWT, exchange it at `POST /app/installations/{id}/access_tokens`, deliver
 the ≤1 h token into one OpenShell provider instance under the configured
 credential-key names with `credentialExpirationTimes` = GitHub's `expires_at`
 (`createProvider` the first time, `updateProvider` in place afterwards), then
-re-mint when at most `tokenService.renewBeforeMs` remain; the wake-up is
-shortened to that renewal point and the loader refuses a lead below twice
-the poll. Each connection is isolated: one failure is logged with its fixed
-code and retried on the next poll without touching the others.
+re-mint when at most `tokenService.renewBeforeMs` remain; each connection has
+its own wake-up shortened to its renewal point and the loader refuses a lead
+below twice the poll. Each connection is isolated: one failure is logged with
+its fixed code and retried on the next poll without touching the others, and a
+slow delivery for one never delays another.
 
 Ownership is split by design (ADR-012): the token service owns the credential
 value, the console owns the **binding** — an admin registers the instance

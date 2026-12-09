@@ -1,8 +1,9 @@
 // #389 — the mint/deliver/renew loop: create-once/update-in-place, the
-// due rule, failure retention, per-connection isolation, the boot-fixed
-// revoke boundary, the scrubber registration, non-reentrancy and the
-// start/stop lifecycle. A fake GitHub API, a fake gateway and an injected
-// clock; no network, no DB, no cluster.
+// due rule, failure retention, per-connection isolation, independent
+// per-connection scheduling (a slow delivery never ages another), the
+// boot-fixed revoke boundary, the scrubber registration, one in-flight
+// renewal per connection and the start/stop lifecycle. A fake GitHub API, a
+// fake gateway and an injected clock; no network, no DB, no cluster.
 
 import { SdkError } from '@ai-openshell/sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -488,7 +489,7 @@ describe('createTokenRenewer', () => {
     expect(scrubSecrets(`x ${token2}`)).toBe('[redacted-credential]');
   });
 
-  it('is non-reentrant: a concurrent tick is all-skipped and logs it', async () => {
+  it('keeps one renewal in flight per connection: an overlapping tick skips the busy one and logs it', async () => {
     const gate = deferred<void>();
     const ctx = setup({
       gateway: {
@@ -509,15 +510,73 @@ describe('createTokenRenewer', () => {
     const second = await renewer.tick();
     expect(second).toStrictEqual<RenewalReport>({ delivered: 0, failed: 0, skipped: 1 });
     expect(ctx.github.calls).toHaveLength(1);
-    expect(
-      ctx.log.info.filter(
-        (entry) => entry.msg === 'token-service: tick skipped (previous tick still running)',
-      ),
-    ).toHaveLength(1);
+    const skipped = ctx.log.info.filter(
+      (entry) => entry.msg === 'token-service: renewal skipped (previous renewal still running)',
+    );
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]?.obj).toStrictEqual({
+      connection: 'pilot',
+      provider: 'github-app-pilot',
+    });
 
     gate.resolve(undefined);
     const firstReport = await first;
     expect(firstReport).toStrictEqual<RenewalReport>({ delivered: 1, failed: 0, skipped: 0 });
+  });
+
+  it('starts every due connection before awaiting any, so a slow delivery cannot serialize the pass', async () => {
+    const pilotGate = deferred<void>();
+    const implementersDelivered = deferred<void>();
+    const ctx = setup({
+      connections: [
+        connection(),
+        connection({ name: 'implementers', appId: '9', provider: 'github-app-implementers' }),
+      ],
+      gateway: {
+        getProvider: async (name) => ({ name, type: 'github-https' }),
+        createProvider: async () => {},
+        updateProvider: async (update) => {
+          if (update.name === 'github-app-pilot') {
+            await pilotGate.promise;
+          }
+          return { mutationId: `mutation-${update.name}`, targets: 0 };
+        },
+      },
+    });
+    const baseLog = ctx.deps.log;
+    ctx.deps.log = {
+      info(obj, msg) {
+        baseLog.info(obj, msg);
+        if (
+          msg === 'token-service: installation token delivered' &&
+          obj.connection === 'implementers'
+        ) {
+          implementersDelivered.resolve(undefined);
+        }
+      },
+      warn(obj, msg) {
+        baseLog.warn(obj, msg);
+      },
+    };
+    const renewer = createTokenRenewer(ctx.deps);
+
+    const pass = renewer.tick();
+    await implementersDelivered.promise;
+    // The pilot delivery is still parked in `updateProvider`, yet the
+    // implementers renewal already completed: the pass did not await one
+    // connection before starting the next.
+    expect(ctx.github.calls).toHaveLength(2);
+    expect(
+      ctx.log.info.some(
+        (entry) =>
+          entry.msg === 'token-service: installation token delivered' &&
+          entry.obj.connection === 'pilot',
+      ),
+    ).toBe(false);
+
+    pilotGate.resolve(undefined);
+    const report = await pass;
+    expect(report).toStrictEqual<RenewalReport>({ delivered: 2, failed: 0, skipped: 0 });
   });
 
   it('start ticks immediately and on the poll interval; stop ends the loop', async () => {
@@ -575,6 +634,79 @@ describe('createTokenRenewer', () => {
     }
   });
 
+  it('renews two providers due 10 s apart independently so a slow delivery cannot age one past expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      // Boot 10 s before the first renewal point. The two mints carry
+      // expiries 10 s apart, so with the allowed 30 s poll / 60 s lead the
+      // renewal points are T and T+10 s.
+      vi.setSystemTime(T - 10_000);
+      const oldExpiry: Record<string, number> = {
+        '123': T + 60_000,
+        '9': T + 70_000,
+      };
+      const deliveryMs: Record<string, number> = { '123': 48_000, '9': 26_000 };
+      const calls: Record<string, number> = {};
+      const finishedAt: Record<string, number> = {};
+      const handler: Handler = async (request) => {
+        const appId = request.appId;
+        const attempt = (calls[appId] ?? 0) + 1;
+        calls[appId] = attempt;
+        if (attempt === 1) {
+          return { token: `ghs-${appId}-1`, expiresAt: oldExpiry[appId] as number };
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, deliveryMs[appId] as number));
+        finishedAt[appId] = Date.now();
+        return { token: `ghs-${appId}-${attempt}`, expiresAt: Date.now() + HOUR };
+      };
+      const ctx = setup({
+        connections: [
+          connection(),
+          connection({ name: 'implementers', appId: '9', provider: 'github-app-implementers' }),
+        ],
+        handler,
+        renewBeforeMs: 60_000,
+        pollMs: 30_000,
+        now: () => Date.now(),
+      });
+      const renewer = createTokenRenewer(ctx.deps);
+
+      renewer.start();
+      await vi.advanceTimersByTimeAsync(0);
+      // Boot delivered both without either waiting for the other.
+      expect(ctx.github.calls).toHaveLength(2);
+
+      // Pilot starts at T with a 48 s delivery; implementers starts 10 s
+      // later with a 26 s delivery. Serialized, implementers would start
+      // only at T+48 s and finish at T+74 s — 4 s past its old expiry.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(26_000);
+      expect(finishedAt['9']).toBe(T + 36_000);
+      expect(finishedAt['9'] as number).toBeLessThan(oldExpiry['9'] as number);
+
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(finishedAt['123']).toBe(T + 48_000);
+      expect(finishedAt['123'] as number).toBeLessThan(oldExpiry['123'] as number);
+
+      // Both providers got a fresh token with the new expiry: neither old
+      // token was allowed to lapse.
+      expect(ctx.github.calls).toHaveLength(4);
+      expect(
+        ctx.gateway.updateCalls.map((call) => [
+          call.name,
+          call.credentialExpirationTimes?.GIT_TOKEN,
+        ]),
+      ).toStrictEqual([
+        ['github-app-implementers', T + 36_000 + HOUR],
+        ['github-app-pilot', T + 48_000 + HOUR],
+      ]);
+      await renewer.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('stop drains the real renewal after a skipped overlapping poll', async () => {
     vi.useFakeTimers();
     try {
@@ -616,6 +748,40 @@ describe('createTokenRenewer', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('stop drains every in-flight renewal, not only the last one', async () => {
+    const names = ['github-app-pilot', 'github-app-implementers'];
+    const entered = new Map(names.map((name) => [name, deferred<void>()]));
+    const gates = new Map(names.map((name) => [name, deferred<void>()]));
+    let completed = 0;
+    const ctx = setup({
+      connections: [
+        connection(),
+        connection({ name: 'implementers', appId: '9', provider: 'github-app-implementers' }),
+      ],
+      gateway: {
+        getProvider: async (name) => ({ name, type: 'github-https' }),
+        createProvider: async () => {},
+        updateProvider: async (update) => {
+          entered.get(update.name)?.resolve(undefined);
+          await gates.get(update.name)?.promise;
+          completed += 1;
+          return { mutationId: `mutation-${update.name}`, targets: 0 };
+        },
+      },
+    });
+    const renewer = createTokenRenewer(ctx.deps);
+
+    const pass = renewer.tick();
+    await Promise.all([...entered.values()].map((gate) => gate.promise));
+    const stopped = renewer.stop();
+    for (const gate of gates.values()) {
+      gate.resolve(undefined);
+    }
+    await stopped;
+    await pass;
+    expect(completed).toBe(2);
   });
 
   it('stop resolves after stopWaitMs even when a tick hangs', async () => {

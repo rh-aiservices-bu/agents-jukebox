@@ -573,10 +573,12 @@ token with the log scrubber, mints an RS256 App JWT, exchanges it at
 token into one OpenShell **provider instance** per connection
 (`createProvider` the first time, `updateProvider` in place afterwards) with
 `credentialExpirationTimes` = GitHub's `expires_at`. It re-mints when at most
-`tokenService.renewBeforeMs` remain; the loop wakes at most
-`tokenService.pollMs` apart and is shortened to land on that renewal point, so
-the pass that re-mints fires no later than the instant the lead remains (the
-service refuses to boot when the lead is shorter than two polls).
+`tokenService.renewBeforeMs` remain; each connection has its own wake-up, at
+most `tokenService.pollMs` apart and shortened to land on its renewal point,
+so its renewal starts no later than the instant the lead remains and a slow
+delivery for one connection never delays another (the service refuses to boot
+when the lead is shorter than two polls, and at most one renewal per
+connection is in flight).
 
 Values (`tokenService.*`):
 
