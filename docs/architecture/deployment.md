@@ -56,10 +56,11 @@ to `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` only after the
 contract check passes; ocbox, hmbox, cxbox (#384), ccbox (#385), qcbox
 (#386) and ompbox (#387) additionally carry the session host from #352's
 digest-pinned image and the entry-16 main-process wrapper; cxbox and ccbox
-also carry their pinned ACP adapters (Codex and Claude Code respectively —
-ccbox's catalog row does not declare chat yet), qcbox's qwen is its own ACP
-server, and ompbox's omp is its own ACP server behind the `ompbox-session`
-wrapper that carries the required model flag. The console consumes them
+also carry their pinned ACP adapters (Codex and Claude Code respectively;
+ccbox's adapter runs the image CLI as its SDK child via
+`CLAUDE_CODE_EXECUTABLE`), qcbox's qwen is its own ACP server, and ompbox's
+omp is its own ACP server behind the `ompbox-session` wrapper that carries
+the required model flag. All six catalog rows declare chat. The console consumes them
 through the full
 `tag@sha256:<digest>` pin, and a deploy does not re-seed catalog rows (the
 seed is `ON CONFLICT DO NOTHING`), so an existing install switches a row

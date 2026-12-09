@@ -92,8 +92,8 @@ provider profiles — is
 
 ## Status
 
-`0.8.1` is the released version and `0.9.0` is the stable step for M27
-(Everyone — the Hermes harness, Files, the My agents home, save points and the
-data-analysis offering); its live gate rows and tag are owed by the deployment
-owner. [`docs/project/status.md`](docs/project/status.md)
-records what is merged, deployed and pending.
+`0.9.0` is the released version; `0.10.0` is the stable step for M28
+(Scale out — chat on the coding harnesses, more than one console replica,
+usage metering, short-lived GitHub App tokens and a Telegram channel), cut
+from `dev` as this phase closes. [`docs/project/status.md`](docs/project/status.md)
+records what is merged, deployed and owed.

@@ -8,6 +8,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-09
+
 ### Added
 
 - build(images): ocbox `1.19.3-50` and hmbox `0.19.0-53` rebuilt on session
