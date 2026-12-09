@@ -1,0 +1,226 @@
+{{- if .Values.tokenService.enabled }}
+{{- /* #389 (M29 28.4) — the opt-in GitHub App token service: a second
+       Deployment of the SAME image whose entrypoint is
+       `apps/backend/dist/token-service.js`. It mints ≤1 h installation
+       tokens from the Apps' private keys (one existing Secret, mounted by
+       this pod only), delivers them into one OpenShell provider instance
+       per connection and renews before expiry. No DB, no ServiceAccount
+       token, no Service, no Route, no console API: its only surface is
+       the kubelet's `GET /health` probe. Rendered only when
+       `tokenService.enabled=true`: the default object set stays
+       byte-identical (CONTRIBUTING § Quality gate). */}}
+{{- if not .Values.tokenService.githubAppSecretName }}
+{{- fail "tokenService.githubAppSecretName is required when tokenService.enabled=true (the existing Secret holding the Apps' private keys)" }}
+{{- end }}
+{{- if not (hasPrefix "https://" (toString .Values.tokenService.apiBaseUrl)) }}
+{{- fail "tokenService.apiBaseUrl must start with https:// (the token service refuses a plaintext API base at boot)" }}
+{{- end }}
+{{- $rawConnections := .Values.tokenService.connections | default list }}
+{{- if eq (len $rawConnections) 0 }}
+{{- fail "tokenService.connections must contain at least one connection when tokenService.enabled=true" }}
+{{- end }}
+{{- /* Normalize each connection once: required fields fail the render, the
+       keyFile default (`<name>.pem`) rides the env JSON and the Secret
+       items so the pod and the loader can never disagree. */}}
+{{- $connections := list }}
+{{- $keyFiles := list }}
+{{- $names := dict }}
+{{- $providers := dict }}
+{{- range $index, $connection := $rawConnections }}
+{{- if not $connection.name }}
+{{- fail (printf "tokenService.connections[%d].name is required when tokenService.enabled=true" $index) }}
+{{- end }}
+{{- if not $connection.appId }}
+{{- fail (printf "tokenService.connections[%d].appId is required when tokenService.enabled=true" $index) }}
+{{- end }}
+{{- if not $connection.installationId }}
+{{- fail (printf "tokenService.connections[%d].installationId is required when tokenService.enabled=true" $index) }}
+{{- end }}
+{{- if not $connection.provider }}
+{{- fail (printf "tokenService.connections[%d].provider is required when tokenService.enabled=true" $index) }}
+{{- end }}
+{{- if hasKey $names $connection.name }}
+{{- fail (printf "tokenService.connections[%d].name duplicates another connection" $index) }}
+{{- end }}
+{{- if hasKey $providers $connection.provider }}
+{{- fail (printf "tokenService.connections[%d].provider duplicates another connection" $index) }}
+{{- end }}
+{{- $_ := set $names $connection.name true }}
+{{- $_ := set $providers $connection.provider true }}
+{{- $keyFile := default (printf "%s.pem" $connection.name) $connection.keyFile }}
+{{- $normalized := dict "name" $connection.name "appId" (toString $connection.appId) "installationId" (toString $connection.installationId) "provider" $connection.provider "keyFile" $keyFile }}
+{{- if $connection.credentialKeys }}
+{{- $_ := set $normalized "credentialKeys" $connection.credentialKeys }}
+{{- end }}
+{{- $connections = append $connections $normalized }}
+{{- $keyFiles = append $keyFiles $keyFile }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agents-jukebox.tokenService.fullname" . }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  # Singleton by construction: one writer of these provider instances, no
+  # leader election, no shared state. Recreate avoids a brief two-writer
+  # overlap on rollout.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "token-service") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "token-service") | nindent 8 }}
+      # Same rollout trick as the console (console-deployment.yaml:38-44):
+      # the quay tags are mutable, so an unchanged template would never
+      # reschedule the pods after a same-tag rebuild.
+      annotations:
+        agents-jukebox.io/deploy-rollout: {{ randAlphaNum 8 | quote }}
+    spec:
+      # The token service talks to GitHub and the gateway only — no
+      # Kubernetes API access.
+      automountServiceAccountToken: false
+      # Must exceed SHUTDOWN_GRACE_MS (30 s default) + margin: the kubelet
+      # SIGKILLs the container when the total grace expires
+      # (console-deployment.yaml:50-53).
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        {{- toYaml .Values.console.podSecurityContext | nindent 8 }}
+      containers:
+        - name: token-service
+          # The console image verbatim (same tag/digest expression).
+          image: "{{ .Values.console.image.repository }}:{{ required "console.image.tag is required" .Values.console.image.tag }}{{- if .Values.console.image.digest }}@{{ .Values.console.image.digest }}{{- end }}"
+          imagePullPolicy: Always
+          command: ["node", "apps/backend/dist/token-service.js"]
+          # Restricted-v2 requirements, identical to the console container
+          # plus a read-only root filesystem: the service writes nothing to
+          # disk — logs go to stdout and there is no DB, cache or SPA dir.
+          # deepCopy so the merge cannot mutate the console's map for any
+          # later template in the same render.
+          securityContext:
+            {{- toYaml (mergeOverwrite (deepCopy .Values.console.containerSecurityContext) (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
+          env:
+            - name: PORT
+              value: {{ .Values.tokenService.port | quote }}
+            - name: LOG_LEVEL
+              value: {{ .Values.console.logLevel | quote }}
+            # File PATHS only — the service reads each path to a Buffer;
+            # secret material never transits env (invariant 6).
+            - name: OPENSHELL_CLIENT_CERT
+              value: /etc/openshell-client/{{ .Values.console.openshell.clientTlsCrtPath }}
+            - name: OPENSHELL_CLIENT_KEY
+              value: /etc/openshell-client/{{ .Values.console.openshell.clientTlsKeyPath }}
+            {{- if .Values.console.openshell.caCrtPath }}
+            - name: OPENSHELL_CA_CERT
+              value: /etc/openshell-client/{{ .Values.console.openshell.caCrtPath }}
+            {{- end }}
+            - name: OPENSHELL_GATEWAY
+              value: {{ .Values.console.openshell.gatewayUrl | quote }}
+            - name: OPENSHELL_WORKSPACE
+              value: {{ .Values.console.openshell.workspace | quote }}
+            {{- if .Values.console.openshell.oidc.secretName }}
+            # Non-secret OIDC config + the secret PATH only (invariant 6).
+            {{- if .Values.console.openshell.oidc.issuer }}
+            - name: OIDC_ISSUER
+              value: {{ .Values.console.openshell.oidc.issuer | quote }}
+            {{- end }}
+            {{- if .Values.console.openshell.oidc.clientId }}
+            - name: OIDC_CLIENT_ID
+              value: {{ .Values.console.openshell.oidc.clientId | quote }}
+            {{- end }}
+            {{- if .Values.console.openshell.oidc.audience }}
+            - name: OIDC_AUDIENCE
+              value: {{ .Values.console.openshell.oidc.audience | quote }}
+            {{- end }}
+            {{- if .Values.console.openshell.oidc.secretKey }}
+            - name: OIDC_CLIENT_SECRET_PATH
+              value: {{ .Values.console.openshell.oidc.mountPath }}/{{ .Values.console.openshell.oidc.secretKey }}
+            {{- end }}
+            {{- end }}
+            # Nil-safe like the console's: a release predating agentGateway
+            # renders nothing and the compiled defaults apply (15000/30000).
+            {{- $gateway := .Values.agentGateway | default dict }}
+            {{- if not (kindIs "invalid" $gateway.rpcTimeoutMs) }}
+            - name: GATEWAY_RPC_TIMEOUT_MS
+              value: {{ $gateway.rpcTimeoutMs | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $gateway.rpcCreateTimeoutMs) }}
+            - name: GATEWAY_RPC_CREATE_TIMEOUT_MS
+              value: {{ $gateway.rpcCreateTimeoutMs | int | quote }}
+            {{- end }}
+            # Non-secret ids/names only: the key material stays in the
+            # mounted Secret and the App key is read from GITHUB_APP_KEY_DIR.
+            - name: GITHUB_APP_CONNECTIONS
+              value: {{ $connections | toJson | quote }}
+            - name: GITHUB_APP_KEY_DIR
+              value: {{ .Values.tokenService.keyDir | quote }}
+            - name: GITHUB_API_BASE_URL
+              value: {{ .Values.tokenService.apiBaseUrl | quote }}
+            - name: TOKEN_SERVICE_PROVIDER_PROFILE
+              value: {{ .Values.tokenService.profile | quote }}
+            - name: TOKEN_SERVICE_POLL_MS
+              value: {{ .Values.tokenService.pollMs | int | quote }}
+            - name: TOKEN_SERVICE_RENEW_BEFORE_MS
+              value: {{ .Values.tokenService.renewBeforeMs | int | quote }}
+            - name: TOKEN_SERVICE_MINT_TIMEOUT_MS
+              value: {{ .Values.tokenService.mintTimeoutMs | int | quote }}
+          volumeMounts:
+            # mTLS client certs — the chart's own secret, mounted by name
+            # only (no credential material in the chart).
+            - name: openshell-client
+              mountPath: /etc/openshell-client
+              readOnly: true
+            {{- if .Values.console.openshell.oidc.secretName }}
+            # OIDC client secret — an existing Secret mounted by name only.
+            - name: openshell-oidc
+              mountPath: {{ .Values.console.openshell.oidc.mountPath }}
+              readOnly: true
+            {{- end }}
+            # The ONE mounted Secret holding the Apps' private keys: the
+            # pod reads it into memory at boot and never writes it back.
+            - name: github-apps
+              mountPath: {{ .Values.tokenService.keyDir | quote }}
+              readOnly: true
+          ports:
+            - name: http
+              containerPort: {{ .Values.tokenService.port }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            timeoutSeconds: 5
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.tokenService.resources | nindent 12 }}
+      volumes:
+        - name: openshell-client
+          secret:
+            secretName: {{ .Values.console.openshell.clientTlsSecretName }}
+        {{- if .Values.console.openshell.oidc.secretName }}
+        - name: openshell-oidc
+          secret:
+            secretName: {{ .Values.console.openshell.oidc.secretName }}
+        {{- end }}
+        - name: github-apps
+          secret:
+            secretName: {{ .Values.tokenService.githubAppSecretName | quote }}
+            defaultMode: 0400
+            # Exactly the configured key files: no unlisted key from the
+            # Secret is projected into the pod.
+            items:
+              {{- range $keyFile := $keyFiles }}
+              - key: {{ $keyFile | quote }}
+                path: {{ $keyFile | quote }}
+              {{- end }}
+{{- end }}
