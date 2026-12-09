@@ -338,8 +338,18 @@ else
   fail=1
 fi
 
+# A GHES path stays accepted (the schema must not over-tighten past the
+# loader, which preserves `/api/v3`).
+if render_on "$TMPD/ghes-api.yaml" --set tokenService.apiBaseUrl=https://ghe.example/api/v3; then
+  echo "ok: a GHES apiBaseUrl path renders"
+else
+  echo "FAIL: a GHES apiBaseUrl path was rejected" >&2
+  fail=1
+fi
+
 # 6. the schema rejects the documented boot bounds, naming the key.
-for pair in 'tokenService.renewBeforeMs=3600000' 'tokenService.port=8090s' 'tokenService.pollMs=500'; do
+for pair in 'tokenService.renewBeforeMs=3600000' 'tokenService.port=8090s' 'tokenService.pollMs=500' \
+  'tokenService.apiBaseUrl=https://api.github.com?x=1' 'tokenService.apiBaseUrl=https://api.github.com#x'; do
   status=0
   out=$(render_on "$TMPD/schema.yaml" --set "$pair" 2>&1) || status=$?
   key=${pair%%=*}

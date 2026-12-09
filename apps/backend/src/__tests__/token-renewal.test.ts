@@ -563,4 +563,47 @@ describe('createTokenRenewer', () => {
     }
     await expect(renewer.stop()).resolves.toBeUndefined();
   });
+
+  it('stop with no in-flight tick leaves no timer behind', async () => {
+    vi.useFakeTimers();
+    try {
+      const renewer = createTokenRenewer(setup().deps);
+      await renewer.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stop cancels its bounded wait when the in-flight tick finishes first', async () => {
+    vi.useFakeTimers();
+    try {
+      const entered = deferred<void>();
+      const gate = deferred<void>();
+      const ctx = setup({
+        gateway: {
+          getProvider: async (name) => ({ name, type: 'github-https' }),
+          createProvider: async () => {},
+          updateProvider: async () => {
+            entered.resolve(undefined);
+            await gate.promise;
+            return { mutationId: 'mutation-1', targets: 0 };
+          },
+        },
+      });
+      const renewer = createTokenRenewer(ctx.deps);
+
+      const inflight = renewer.tick();
+      // The tick is parked inside updateProvider: `stop()` now races the
+      // bounded wait against it.
+      await entered.promise;
+      const stopped = renewer.stop();
+      gate.resolve(undefined);
+      await stopped;
+      await inflight;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

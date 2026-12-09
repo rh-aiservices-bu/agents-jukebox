@@ -738,6 +738,28 @@ describe('#87 provider instances', () => {
     expect(caught).toBeInstanceOf(SdkError);
     expect(errorCode(caught)).toBe('not_found');
   });
+
+  it('a local deadline abort from updateProvider is marked outcome-uncertain', async () => {
+    const updateProvider = vi
+      .fn()
+      .mockRejectedValue(new SdkError('canceled', 'the operation timed out'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { updateProvider },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .updateProvider({
+        name: 'github-app-pilot',
+        type: 'github-https',
+        credentials: { GIT_TOKEN: 'ghs-sentinel' },
+        profileWorkspace: '',
+      })
+      .catch((err: unknown) => err);
+    expect(caught).toMatchObject({ code: 'aborted' });
+    expect((caught as Error).message).toContain(MUTATING_ABORT_MESSAGE);
+    expect(isMutatingOutcomeUncertain(caught)).toBe(true);
+  });
 });
 
 // #248 — the workspace-scoped `DetachSandboxProvider` facade: the request

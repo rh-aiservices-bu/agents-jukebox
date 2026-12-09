@@ -917,8 +917,9 @@ export interface ProviderInit {
  * #389 — an in-place provider value update (`UpdateProviderRequest`,
  * openshell_pb.d.ts:3621-3655): the only way to replace a credential while
  * keeping the instance (and its attachments) in place. NOT a lifecycle
- * transition: the caller retries the same values, so a deadline is never
- * marked outcome-uncertain.
+ * transition, and the retry is value-idempotent: the caller re-sends the
+ * same values, so a deadline abort — marked outcome-uncertain like every
+ * mutating write (`markDeadlineUncertain`, #181) — can be retried safely.
  */
 export interface ProviderUpdate {
   name: string;
@@ -1085,7 +1086,10 @@ export interface GatewayClient {
    * fields this console owns are sent (no `config`, no credential handles —
    * server-side state). Returns the mutation id and the selected target
    * count; `NOT_FOUND` propagates as `SdkError('not_found')` (the
-   * `getProvider` precedent).
+   * `getProvider` precedent). A deadline abort is marked outcome-uncertain
+   * (`markDeadlineUncertain`, #181) like every mutating write: only values
+   * that are safe to re-send may be retried (the token service re-sends
+   * the same set).
    */
   updateProvider(update: ProviderUpdate): Promise<ProviderUpdateResult>;
   /**
@@ -1733,8 +1737,11 @@ export async function createGatewayClient(config: GatewayConnectionConfig): Prom
     /**
      * #389 — see the interface member's doc. No `config` and no
      * `credentialHandles` are sent (server-side state; the update carries
-     * only what the token service owns). No `markDeadlineUncertain`: the
-     * retry is value-idempotent by construction.
+     * only what the token service owns). A deadline abort is marked
+     * outcome-uncertain exactly like every other mutating write (review r1
+     * boundary MEDIUM): the token service re-sends the same values, so the
+     * marker costs it nothing, while any future caller can no longer
+     * mistake "the gateway may have applied it" for a clean failure.
      */
     async updateProvider(update) {
       let resp: ProviderResponse;
@@ -1756,7 +1763,7 @@ export async function createGatewayClient(config: GatewayConnectionConfig): Prom
           { timeoutMs: rpcCreateTimeoutMs },
         );
       } catch (err) {
-        throw fromConnect(err);
+        throw markDeadlineUncertain(fromConnect(err));
       }
       return { mutationId: resp.mutationId, targets: resp.targetReceipts.length };
     },

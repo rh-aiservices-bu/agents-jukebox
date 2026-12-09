@@ -345,7 +345,7 @@
         },
         "apiBaseUrl": {
           "type": "string",
-          "pattern": "^https://",
+          "pattern": "^https://[^?#]+$",
           "description": "GITHUB_API_BASE_URL: the GitHub (or GHES) API base (default `https://api.github.com`). The service refuses to boot on a non-https URL, a query or a fragment; a GHES path such as `/api/v3` is preserved."
         },
         "pollMs": {

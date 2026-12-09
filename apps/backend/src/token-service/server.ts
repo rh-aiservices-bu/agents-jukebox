@@ -6,6 +6,7 @@
 
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 
+import { registerSecret } from '../credentials/scrub.js';
 import { createGatewayClient } from '../gateway/client.js';
 import type { TokenServiceConfig } from './config.js';
 import { createGitHubAppClient } from './github-app.js';
@@ -24,6 +25,13 @@ export async function createTokenServiceApp(
   options: TokenServiceServerOptions,
 ): Promise<FastifyInstance> {
   const { config } = options;
+  // The braces are the absence of any log path that renders a key; the
+  // scrubber is the belt (ADR-012, ADR-020 ¶ Custody). Every loaded App
+  // private key is registered for the process lifetime — never released,
+  // exactly like each minted token's registration (renewal.ts).
+  for (const pem of config.privateKeys.values()) {
+    registerSecret(pem);
+  }
   const app = Fastify({
     logger: options.logger,
     exposeHeadRoutes: false,

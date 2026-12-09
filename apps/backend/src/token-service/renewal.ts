@@ -57,7 +57,9 @@ export interface TokenRenewer {
   tick(): Promise<RenewalReport>;
   /** Immediate first tick + `setInterval(pollMs).unref()`. */
   start(): void;
-  /** Clears the interval and awaits the in-flight tick, bounded by stopWaitMs. */
+  /** Clears the interval and awaits the in-flight tick, bounded by
+   *  `stopWaitMs`; the bounded wait is unref'd and cancelled when the tick
+   *  finishes first, so a clean stop leaves no timer behind. */
   stop(): Promise<void>;
 }
 
@@ -66,12 +68,6 @@ const STOP_WAIT_MS_DEFAULT = 10_000;
 interface ConnectionState {
   expiresAt?: number;
   releaseScrub?: () => void;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
 }
 
 export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
@@ -218,7 +214,23 @@ export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
         clearInterval(timer);
         timer = undefined;
       }
-      await Promise.race([inflight ?? Promise.resolve(), sleep(stopWaitMs)]);
+      const pending = inflight;
+      if (pending === undefined) {
+        return;
+      }
+      // Bounded wait, unref'd so it cannot hold the process open, and
+      // cleared the moment the in-flight tick wins the race — a clean stop
+      // leaves no dangling timer.
+      let waitTimer: NodeJS.Timeout | undefined;
+      const wait = new Promise<void>((resolve) => {
+        waitTimer = setTimeout(resolve, stopWaitMs);
+        waitTimer.unref();
+      });
+      try {
+        await Promise.race([pending, wait]);
+      } finally {
+        clearTimeout(waitTimer);
+      }
     },
   };
 }

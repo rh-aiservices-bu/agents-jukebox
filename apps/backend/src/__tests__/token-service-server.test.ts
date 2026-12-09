@@ -3,8 +3,12 @@
 // auth, no SPA), and the injected renewer's start/stop follow the app
 // lifecycle.
 
+import { Writable } from 'node:stream';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { resetSecretsForTests } from '../credentials/scrub.js';
+import { buildLoggerOptions } from '../logging.js';
 import type { TokenServiceConfig } from '../token-service/config.js';
 import { createTokenServiceApp } from '../token-service/server.js';
 
@@ -12,7 +16,19 @@ const apps: Array<{ close(): Promise<void> }> = [];
 
 afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
+  resetSecretsForTests();
 });
+
+function captureStream(): { stream: Writable; text: () => string } {
+  const chunks: string[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  return { stream, text: () => chunks.join('') };
+}
 
 function configFixture(): TokenServiceConfig {
   return {
@@ -88,5 +104,26 @@ describe('createTokenServiceApp', () => {
     expect(renewer.start).toHaveBeenCalledTimes(1);
     await app.close();
     expect(renewer.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('registers the loaded App private keys with the log scrubber', async () => {
+    const pem = [
+      '-----BEGIN PRIVATE KEY-----',
+      'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ-scrub-sentinel',
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const { stream, text } = captureStream();
+    const app = await createTokenServiceApp({
+      config: { ...configFixture(), privateKeys: new Map([['pilot', pem]]) },
+      logger: buildLoggerOptions('info', stream),
+      renewer: fakeRenewer(),
+    });
+    apps.push(app);
+
+    app.log.info({ key: pem }, 'token-service: scrub sentinel');
+
+    const captured = text();
+    expect(captured).not.toContain('scrub-sentinel');
+    expect(captured).toContain('[redacted-credential]');
   });
 });

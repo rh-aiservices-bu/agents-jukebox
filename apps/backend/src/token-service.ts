@@ -54,7 +54,10 @@ async function run(): Promise<void> {
   process.on('SIGINT', onShutdown);
 }
 
-run().catch((err: unknown) => {
-  console.error(`ERR: ${err instanceof Error ? err.message : String(err)}`);
+run().catch(() => {
+  // A fixed sentence, never the error's message: this line writes to raw
+  // stderr, outside the pino scrubber hook, so no dynamic text may ride it
+  // (review r1 security LOW; the loaders already throw fixed sentences).
+  console.error('ERR: token service failed to start');
   process.exit(1);
 });

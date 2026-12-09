@@ -546,8 +546,10 @@ oc -n "$NS" create secret generic agents-jukebox-github-apps \
 Prerequisites (operator):
 
 - the chosen profile (`github-https` by default) is imported
-  **platform-scoped** (`./install.sh profiles`, § 11 of
-  [`infra/dev-install/providers.md`](../../infra/dev-install/providers.md));
+  **platform-scoped** (`.install.sh profiles`,
+  [§ 11. Provider profiles](#11-provider-profiles--profiles)); provider
+  creation itself stays the user-only step § 10 points at
+  ([`infra/dev-install/providers.md`](../../infra/dev-install/providers.md));
 - the gateway admits the App's credentialed host — for github.com that is
   the [#212 amendment](#credentialed-hosts-and-l4-only-rules-212): without
   it every start that attaches the provider answers
