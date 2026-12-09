@@ -239,8 +239,10 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     memoryDir: null,
   },
   ocbox: {
+    // #522 — rebuilt on session host 0.1.0-33 (the first carrying the
+    // ended-turn permission guard); harness-images run 48341053308.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-37@sha256:9340b33740e9f0799269045880376266c270329b7dade6bfbb05fa12cd09dba9',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-50@sha256:12ae8e3e4d2388426eb5d139b2fcde0ad56a93358a0632e09e5f01c610b9ed5d',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
@@ -292,11 +294,12 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     memoryDir: null,
   },
   hmbox: {
-    // #378: the CI build of this branch (harness-images run 48101352723,
-    // Pinned ref; rebuilt on session host 0.1.0-28 for #488). A catalog
-    // image change is audited (#194).
+    // #378: built in this repository; #522 rebuilt it on session host
+    // 0.1.0-33 (the first carrying the ended-turn permission guard),
+    // harness-images run 48343043328. A catalog image change is audited
+    // (#194).
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-38@sha256:de70c3c2606eee2d23b4128b4c282d80a9b51f0b770874d16991c10227c471c4',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-53@sha256:57f53a4f046c04fb9e3ac429ac9445f734b0ecb9f8777dd70e52034ecbc5fe0e',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
