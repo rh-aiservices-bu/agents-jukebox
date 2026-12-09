@@ -2683,3 +2683,17 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   providers (it reported `updated 0`). A sandbox's policy is fixed at
   create, so the visible proof is a FRESH agent after the refresh; an
   existing sandbox keeps the old allowlist forever.
+- **The Claude Agent SDK's interactive CLI can stall where the CLI itself
+  answers.** (2026-12-09, #385) `claude-code-acp@0.16.2` (Agent SDK 0.2.44,
+  bundled `cli.js` 2.1.44, spawned as `node … cli.js` via
+  `executable: process.execPath`) yields only `system init` and no model turn
+  for 60 s under the MaaS proxy, while the image's own `claude` answers the
+  same env in ~10 s (`-p` text and `--output-format stream-json`). The
+  adapter's only auth method is `claude-login` (no env-var method, so no
+  `authenticate` step), `session/new` returns models/modes and no
+  `configOptions`, and its permission kinds are standard
+  (`allow_always`/`allow_once`/`reject_once`). A chat row must not be
+  declared until that mismatch is resolved; the egress list for it needs
+  node (`/usr/bin/node-24`, `/usr/local/bin/node`) plus
+  `/usr/local/lib/node_modules/@zed-industries/**`. Evidence:
+  `logs/m28/385-wire/`.

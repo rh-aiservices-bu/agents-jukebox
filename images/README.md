@@ -22,7 +22,8 @@ images/
   base/Containerfile   shared CentOS Stream 10 base — published as .../base
   contract-check.sh    stage-aware contract check, copied into every image
   session-host-main    canonical main-process wrapper for chat sandboxes
-                       (#505, contract entry 16), copied into ocbox and hmbox
+                       (#505, contract entry 16), copied into every
+                       session-host carrier (ocbox, hmbox, cxbox, ccbox)
   README.md            this file
   <key>/Containerfile  one per harness image: ccbox, ocbox, qcbox, cxbox,
                        ompbox and hmbox today (#398, #357, #378)
@@ -42,21 +43,21 @@ images/
 
 | Key | CLI (`HARNESS_CLI`) | Version (`version`) | Install source / integrity | State dir (`HARNESS_STATE_DIRS`) |
 |---|---|---|---|---|
-| ccbox | `claude` | 2.1.303 | Claude Code release; the versioned `manifest.json` SHA-256 and size are verified before install | `/sandbox/.claude` |
+| ccbox | `claude` | 2.1.303 | Claude Code release; the versioned `manifest.json` SHA-256 and size are verified before install; the pinned Claude Code ACP adapter `@zed-industries/claude-code-acp@0.16.2` (npm registry SRI) is installed globally, and the session host is copied from the shared pin and checksum-verified (#385). Chat is not declared yet: the adapter's Agent SDK turn hangs under the MaaS proxy | `/sandbox/.claude` |
 | ocbox | `opencode` | 1.19.3 | npm registry SRI — `opencode-ai@<version>`; the session host is copied from the digest-pinned #352 OCI image (`images/ocbox/session-host.pin`) and checksum-verified (#357) | `/sandbox/.config/opencode`, `/sandbox/.local/share/opencode`, `/sandbox/.local/state/opencode`, `/sandbox/.cache/opencode` |
 | qcbox | `qwen` | 0.25.3 | npm registry SRI — `@qwen-code/qwen-code@<version>` | `/sandbox/.qwen` |
-| cxbox | `codex` | 0.163.0 | npm registry SRI — `@openai/codex@<version>` | `/sandbox/.codex` |
+| cxbox | `codex` | 0.163.0 | npm registry SRI — `@openai/codex@<version>`; the pinned Codex ACP adapter and its linux-x64 platform package (`@zed-industries/codex-acp@0.16.0`, npm registry SRI) plus the shared session host and carrier wrapper (#384) | `/sandbox/.codex` |
 | ompbox | `omp` | 18.12.2 | GitHub release; `SHA256SUMS.txt` is verified before install; 39 tree-sitter grammars pre-baked from the addon-pinned release (#117) | `/sandbox/.omp` |
 | hmbox | `hermes` | 0.19.0 | PyPI wheel `hermes-agent[acp]` (pip index hash + `--only-binary=:all:` in a Python 3.12 `--copies` venv); the session host is copied from the same digest-pinned pin as ocbox and checksum-verified (#378); a data-analysis venv at `/usr/local/bin/data-python` carries pandas 3.1.2, NumPy 2.5.5, Matplotlib 3.11.2 and openpyxl 3.1.5 (inventory `images/hmbox/software.lock.yaml`, #382) | `/sandbox/home/.hermes` (under the agent volume) |
 
-ocbox and hmbox carry the same digest-pinned session host
+ocbox, hmbox, cxbox and ccbox carry the same digest-pinned session host
 (`/usr/local/bin/jukebox-session-host`): `COPY --from` the #352 OCI image
 recorded in `images/ocbox/session-host.pin` (the shared pin), with the
 published SHA-256 verified in the build. It is deliberately absent from
 `HARNESS_BINARIES` and the MaaS profile; #353's channel provider profile is
 the only allow-list.
 
-Both images also install `images/session-host-main` as
+All four also install `images/session-host-main` as
 `/usr/local/bin/jukebox-session-host-main` (contract entry 16, #505): the
 canonical main process a chat-composed sandbox's create spec runs
 (`SandboxSpec.command`). It starts the same tmux host as the reconciler's
@@ -93,7 +94,8 @@ docker build -f images/<key>/Containerfile \
   --build-arg HARNESS_VERSION=$(cat images/<key>/version) \
   -t agents-jukebox-<key> .
 
-# ocbox and hmbox additionally require the shared session-host pin:
+# ocbox, hmbox, cxbox and ccbox additionally require the shared
+# session-host pin:
 #   --build-arg SESSION_HOST_IMAGE=$(cat images/ocbox/session-host.pin)
 
 # browser variant: the plain image above is the base, by digest in CI

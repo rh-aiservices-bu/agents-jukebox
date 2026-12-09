@@ -51,12 +51,14 @@ so a one-sided harness edit fails CI instead of shipping a lying image.
 The published base (`agents-jukebox-images/base`) satisfies entries 1, 2,
 4, 6, 7, 8 and 9 for every harness. A harness image adds its CLI, its
 state directories and the manifest (entries 3 and 5); the ompbox image
-also pre-bakes its tree-sitter grammars (entry 10); ocbox, hmbox and
-cxbox carry the session host (entry 15), copied from the
-digest-pinned #352 image, and the same three install the session-host
+also pre-bakes its tree-sitter grammars (entry 10); ocbox, hmbox, cxbox
+and ccbox carry the session host (entry 15), copied from the
+digest-pinned #352 image, and the same four install the session-host
 main wrapper (entry 16, #505). The cxbox image also carries the pinned Codex ACP
-adapter and its `cxbox-session` launch wrapper (#384); neither is a contract
-entry. Nothing else from the desktop-integration world (clipboard, audio,
+adapter and its `cxbox-session` launch wrapper (#384); the ccbox image carries
+the pinned Claude Code ACP adapter (#385) but its catalog row does not declare
+chat yet (the adapter's Agent SDK turn hangs under the MaaS proxy). Neither
+adapter is a contract entry. Nothing else from the desktop-integration world (clipboard, audio,
 display, firewall scripts, Podman launcher). The base never creates `/sandbox/home` — that
 is the agent-volume mount the driver creates — and never creates
 `/home/coder`.
@@ -66,7 +68,7 @@ Stage map (one line per entry, in `images/contract-check.sh`):
 | Stage | Entries |
 |---|---|
 | `base` | 1, 2, 4, 6, 7, 8, 9 |
-| `harness` | base + 3, 5 + 10 (ompbox only) + 15, 16 (ocbox, hmbox, cxbox) + the negative browser check |
+| `harness` | base + 3, 5 + 10 (ompbox only) + 15, 16 (ocbox, hmbox, cxbox, ccbox) + the negative browser check |
 | `browser` | base + 3, 5 + 10 (ompbox only) + 11, 12, 13, 14 |
 
 ## Browser variant (#415)
@@ -130,8 +132,8 @@ key's chat/session declaration. The compiled default stays the plain pin.
 | 12 | Browser: pinned Playwright under the image prefix | `playwright` and `playwright-core` 1.65.2 are installed under `/usr/local/lib/jukebox-browser/node_modules`, and `require.resolve('playwright', {paths:['/usr/local/lib/jukebox-browser']})` stays under that prefix, so an arbitrary uid loads the image's pinned driver and never installs one from the network. | `images/browser/playwright-smoke.cjs`; the browser rows above | `check_browser_playwright`: both `package.json` versions are exactly 1.65.2; `require.resolve` starts with the prefix; the versions are printed as evidence. |
 | 13 | Browser: executable-path env | The image config carries `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` and `CHROMIUM_PATH=/usr/bin/chromium-browser`, and that path is executable. Playwright does not read `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, so a script must pass `executablePath` explicitly. | `images/browser/Containerfile`, `images/browser/playwright-smoke.cjs` | `check_browser_env`: both values compared exactly, `/usr/bin/chromium-browser` executable; the values are printed as evidence. |
 | 14 | Browser: real headless launch and screenshot | Playwright drives the packaged Chromium headless as the sandbox uid with `--no-sandbox --disable-dev-shm-usage`, renders a `data:` page and writes a non-empty PNG. No network is opened. | `docs/development/agent-profile.md:314`; the #415 live row | `check_browser_smoke`: `node <prefix>/smoke.cjs <tmp>/shot.png` under `timeout 180`, exit 0, the exact `browser contract OK: <path> (<n> bytes)` line naming the file, the reported size equal to the file size, and the first 8 bytes `89504e470d0a1a0a`; the line is printed on PASS. |
-| 15 | Session host (ocbox, hmbox and cxbox) | `/usr/local/bin/jukebox-session-host` is the Node 26 SEA copied from the digest-pinned #352 OCI image, root-owned 0755; `/etc/codebox/session-host.sha256` is 0644 and matches its SHA-256. It is deliberately not in `HARNESS_BINARIES` or the MaaS profile; the channel provider profile allow-lists it. | `packages/shared/src/sessions.ts:423-425`, `apps/backend/src/sessions/channel-credential.ts:122`, `apps/backend/src/agents/runtime.ts:555-558`; #357, #378 | `check_session_host`: executable, root-owned 0755, checksum file 0644, `sha256sum -c` passes; size and hash printed. |
-| 16 | Session-host main wrapper (ocbox, hmbox and cxbox) | `images/session-host-main` is installed at `/usr/local/bin/jukebox-session-host-main`, root-owned 0755: a POSIX shell script that starts the same `jukebox-session-host` tmux host as the reconciler's ensure literal, then holds the sandbox (`exec sleep 2147483647`). A chat-composed sandbox's create spec sets `SandboxSpec.command` to `['/bin/sh','-c', SESSION_HOST_MAIN_SCRIPT]` (the frozen literal naming `SESSION_HOST_MAIN_PATH`), so the host starts with the sandbox (ADR-016 §7); an image without the wrapper holds instead of failing provisioning, and the reconciler's idempotent exec is the fallback. | `packages/shared/src/sessions.ts:1200-1203` (`SESSION_HOST_MAIN_PATH`), `apps/backend/src/agents/runtime.ts:810-825` (the command literal), `apps/backend/src/agents/runtime.ts:507` (the composed `command`), `apps/backend/src/reconciler/steps.ts` (the settle); #505 | `check_session_host_main`: executable, root-owned 0755, `sh -n` parses it, it names `/usr/local/bin/jukebox-session-host`; size printed. |
+| 15 | Session host (ocbox, hmbox, cxbox and ccbox) | `/usr/local/bin/jukebox-session-host` is the Node 26 SEA copied from the digest-pinned #352 OCI image, root-owned 0755; `/etc/codebox/session-host.sha256` is 0644 and matches its SHA-256. It is deliberately not in `HARNESS_BINARIES` or the MaaS profile; the channel provider profile allow-lists it. | `packages/shared/src/sessions.ts:423-425`, `apps/backend/src/sessions/channel-credential.ts:122`, `apps/backend/src/agents/runtime.ts:555-558`; #357, #378 | `check_session_host`: executable, root-owned 0755, checksum file 0644, `sha256sum -c` passes; size and hash printed. |
+| 16 | Session-host main wrapper (ocbox, hmbox, cxbox and ccbox) | `images/session-host-main` is installed at `/usr/local/bin/jukebox-session-host-main`, root-owned 0755: a POSIX shell script that starts the same `jukebox-session-host` tmux host as the reconciler's ensure literal, then holds the sandbox (`exec sleep 2147483647`). A chat-composed sandbox's create spec sets `SandboxSpec.command` to `['/bin/sh','-c', SESSION_HOST_MAIN_SCRIPT]` (the frozen literal naming `SESSION_HOST_MAIN_PATH`), so the host starts with the sandbox (ADR-016 §7); an image without the wrapper holds instead of failing provisioning, and the reconciler's idempotent exec is the fallback. | `packages/shared/src/sessions.ts:1200-1203` (`SESSION_HOST_MAIN_PATH`), `apps/backend/src/agents/runtime.ts:810-825` (the command literal), `apps/backend/src/agents/runtime.ts:507` (the composed `command`), `apps/backend/src/reconciler/steps.ts` (the settle); #505 | `check_session_host_main`: executable, root-owned 0755, `sh -n` parses it, it names `/usr/local/bin/jukebox-session-host`; size printed. |
 
 ## Changing the contract
 
