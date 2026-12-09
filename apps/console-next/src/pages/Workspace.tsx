@@ -11,6 +11,10 @@ import {
   startAgent,
   stopAgent,
 } from '@agents-jukebox/client-logic/agentApi';
+import {
+  isTransitionPhase,
+  useTransitionRefresh,
+} from '@agents-jukebox/client-logic/useTransitionRefresh';
 import type { AgentStatus, FileLimitsInfo, SessionFileDir } from '@agents-jukebox/shared';
 import { type ReactElement, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
@@ -48,6 +52,10 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
   const [fileLimits, setFileLimits] = useState<FileLimitsInfo | undefined>(undefined);
 
   const agent = agents.find((candidate) => candidate.id === agentId);
+  // #586 — while this agent starts or its channel is not connected yet,
+  // follow the shared store at 250 ms; a running/connected (or off) agent
+  // keeps only the 500 ms list poll. Above every early return (hook rules).
+  useTransitionRefresh(agent !== undefined && isTransitionPhase(agent.status, agent.channelState));
   const sessionMatch = /^\/agents\/[^/]+\/sessions\/([^/]+)/.exec(location.pathname);
   const sessionId = sessionMatch?.[1];
   const session =

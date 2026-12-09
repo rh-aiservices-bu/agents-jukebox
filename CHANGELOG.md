@@ -16,6 +16,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   [`docs/development/start-latency.md`](docs/development/start-latency.md)
   (#585). Migration 047 adds three nullable telemetry columns to
   `agent_runtime`; no route and no UI change.
+- perf(frontend): the open agent page follows a starting/connecting agent at
+  250 ms and stops the fast follow once it is running/connected — one shared
+  `useTransitionRefresh` hook used by the classic `AgentPage` and the
+  console-next `Workspace`; the 500 ms list poll (#361) is unchanged (#586).
+  The status-push design is issue #589.
 
 ## [0.10.0] — 2026-12-09
 

@@ -32,6 +32,10 @@
       "types": "./dist/useSessionStream.d.ts",
       "import": "./dist/useSessionStream.js"
     },
+    "./useTransitionRefresh": {
+      "types": "./dist/useTransitionRefresh.d.ts",
+      "import": "./dist/useTransitionRefresh.js"
+    },
     "./viewModel": {
       "types": "./dist/viewModel.d.ts",
       "import": "./dist/viewModel.js"

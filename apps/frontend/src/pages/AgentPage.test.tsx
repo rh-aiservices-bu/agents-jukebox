@@ -1,5 +1,6 @@
 import { POLL_INTERVAL_MS } from '@agents-jukebox/client-logic/agentStore';
 import { stubApi } from '@agents-jukebox/client-logic/testing';
+import type * as TransitionRefreshModule from '@agents-jukebox/client-logic/useTransitionRefresh';
 import { act, fireEvent, screen, within } from '@testing-library/react';
 import { useNavigate } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -43,10 +44,24 @@ vi.mock('../term/Terminal', () => {
   return { Terminal };
 });
 
+// #586 — the hook's cadence is unit-tested in client-logic; here the page's
+// wiring (which status/channel drives it) is pinned without fake timers.
+const transitionCalls = vi.hoisted(() => [] as boolean[]);
+vi.mock('@agents-jukebox/client-logic/useTransitionRefresh', async (importOriginal) => {
+  const actual = await importOriginal<typeof TransitionRefreshModule>();
+  return {
+    ...actual,
+    useTransitionRefresh: (active: boolean) => {
+      transitionCalls.push(active);
+    },
+  };
+});
+
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   terminalProps.length = 0;
+  transitionCalls.length = 0;
   localStorage.clear();
   document.documentElement.classList.remove(DARK_THEME_CLASS);
 });
@@ -213,6 +228,76 @@ describe('AgentPage', () => {
         'Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress.',
       ),
     ).toBeInTheDocument();
+  });
+
+  it('#586: a starting agent activates the transition fast follow', async () => {
+    const starting = { ...AGENT_OWNED, status: 'starting' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: {
+            agents: [{ ...toSummary(starting), channelState: 'connecting' }],
+            total: 1,
+            truncated: false,
+          },
+        },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: starting },
+        [`GET /api/agents/${AGENT_OWNED.id}/sessions`]: {
+          status: 200,
+          body: { sessions: [] },
+        },
+        [`POST /api/agents/${AGENT_OWNED.id}/start`]: { status: 200, body: starting },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: AGENT_OWNED.harness,
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('tab', { name: 'Chat' });
+    await vi.waitFor(() => expect(transitionCalls).toContain(true));
+    expect(transitionCalls.at(-1)).toBe(true);
+  });
+
+  it('#586: a running, connected agent never activates the fast follow', async () => {
+    const running = {
+      ...AGENT_OWNED,
+      status: 'running' as const,
+      channelState: 'connected' as const,
+    };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [toSummary(running)], total: 1, truncated: false },
+        },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: running },
+        [`GET /api/agents/${AGENT_OWNED.id}/sessions`]: {
+          status: 200,
+          body: { sessions: [] },
+        },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: AGENT_OWNED.harness,
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('tab', { name: 'Chat' });
+    expect(transitionCalls).not.toContain(true);
   });
 
   it('the Chat stays mounted across tab switches, and the default follows the user (#361)', async () => {

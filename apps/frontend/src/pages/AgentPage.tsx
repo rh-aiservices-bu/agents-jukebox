@@ -14,6 +14,10 @@ import { getAgent, getAgentSetup } from '@agents-jukebox/client-logic/agentApi';
 import { refresh, useAgents } from '@agents-jukebox/client-logic/agentStore';
 import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
+  isTransitionPhase,
+  useTransitionRefresh,
+} from '@agents-jukebox/client-logic/useTransitionRefresh';
+import {
   AGENT_ID_PATTERN,
   type AgentDetail,
   type AgentPresence,
@@ -263,6 +267,20 @@ export function AgentPage() {
     return () => clearTimeout(timer);
   }, [storePrimaryKnown]);
   const liveStatus = view.kind === 'ready' ? (storeSummary?.status ?? view.agent.status) : null;
+  // #586 — the chat-channel phase follows the same source as the status; a
+  // present summary's own `null` (an absence just began) is meaningful and
+  // must not be replaced by the detail's stale value.
+  const liveChannelState =
+    (storeSummary !== undefined
+      ? storeSummary.channelState
+      : view.kind === 'ready'
+        ? view.agent.channelState
+        : null) ?? null;
+  // #586 — while the page is in a start/connect transition, follow it at
+  // 250 ms instead of waiting for the shared 500 ms list poll (the list
+  // itself keeps #361's interval). A hook, so it stays above every early
+  // return.
+  useTransitionRefresh(liveStatus !== null && isTransitionPhase(liveStatus, liveChannelState));
   const harnessKey = view.kind === 'ready' ? view.agent.harness : null;
   useEffect(() => {
     if (liveStatus !== 'running') {
@@ -534,11 +552,9 @@ export function AgentPage() {
   // the list cap the detail's own read stands in).
   const status = liveStatus ?? agent.status;
   const errorCode = (storeSummary !== undefined ? storeSummary.errorCode : agent.errorCode) ?? null;
-  // #508 — the chat channel phase follows the same source as its status; a
-  // present summary's own `null` (an absence just began) is meaningful and
-  // must not be replaced by the detail's stale value.
-  const channelState =
-    (storeSummary !== undefined ? storeSummary.channelState : agent.channelState) ?? null;
+  // #508/#586 — the chat channel phase (derived above with the status, so
+  // the fast follow and the Chat tab read one value).
+  const channelState = liveChannelState;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
   // #581 — a non-owner administrator operates this agent but never reads its
   // content: no Chat, no Terminal, no Open app (the backend refuses all
