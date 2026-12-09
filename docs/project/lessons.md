@@ -2723,3 +2723,48 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   `fs/write_text_file` request (the host already answers it), `usage_update`
   carries context-window used/size and `stopReason` is
   `end_turn`/`cancelled`. Record: `logs/m28/387-wire/`.
+
+## Sandbox wake cost (perf-startup, live 2026-12-09, gateway 0.1.11)
+
+Measured on `aj-dev` (single node, OVN-Kubernetes, agent home on the
+`ocs-external-storagecluster-cephfs` CSI class, warm images), N=5 wakes per
+harness, issue #590.
+
+- **A wake is a Pod recreate, and the Pod's own bring-up is the cost.** On
+  0.1.11 the suspended state deletes the workload Pod (`SandboxSuspended`,
+  `Deleting Pod because .Spec.OperatingMode is Suspended`); every Start pays a
+  full pod-sandbox creation, agent-home volume publish, CNI attach, init
+  container and workload container start again. Per wake: intent → driver
+  `StartSandbox` RPC done 0.47–0.52 s (console: intent write + 1 s reconciler
+  tick ≈0.18 s, driver RPC 0.24–0.37 s); Pod exists ~0.1 s after the CR;
+  container started 2.7–9.5 s after the intent; `SandboxReady` +0.4–1.0 s.
+- **The dominant term is the kubelet's pod-volume publish, before the CSI
+  call.** `SandboxPodCreated` → the CSI nodeplugin's first `NodeStageVolume`
+  request is 1.29–7.70 s (p50 2.5 s hmbox, 6.7 s ocbox, same window); the
+  stage+publish itself is 0.10 s. A *plain* Pod with the same PVC and no
+  OpenShell in the path shows `scheduled` → `NodeStageVolume` 4.8 s on an idle
+  volume; the same Pod with no volume starts in ~1 s. Do not attribute this to
+  the console or to OpenShell's code.
+- **Policy size is not a startup lever.** The supervisor fetches the sandbox
+  policy *after* the workload container starts (`Fetching sandbox policy` →
+  `Isolation boundary attached` = 0.11–0.22 s), so it cannot sit inside
+  `Scheduled → Started`. The whole inline create spec (filesystem policy, env,
+  providers, volume) travels in a driver RPC of 0.24–0.37 s.
+- **The supervisor Pod's readiness is not a gate for the workload.** Both Pods
+  are created in one driver reconcile (~0.1–0.4 s apart); the supervisor's
+  `tcp:5501` probe answers `connect: connection refused` until the workload
+  boundary attaches, i.e. supervisor Ready *follows* the workload.
+- **The session channel opens before `SandboxReady`.** The image-started
+  session host dials as soon as the workload runs, 0.4–0.8 s before the
+  Sandbox controller's `SandboxReady` event; `start → chat` therefore tracks
+  the channel, not the console row's `running`.
+- **`SandboxReady` lags the CR's `Ready` condition by 0.37–0.98 s.** The driver
+  watches the condition and then patches the bootstrap markers
+  (`await_condition` + `sandbox-runtime-bootstrap-completion`), so the event is
+  not a polling tick but it is not immediate either.
+- **One `os-boundary-*`/`os-supervisor-*` Service pair lives per Sandbox CR,
+  across suspend.** Not a leak: on 2026-12-09 `aj-dev` held 31 Sandbox CRs and
+  exactly 31 boundary + 30 supervisor Services, one per CR, still present for
+  the suspended ones (the driver re-creates them per generation on start).
+  Namespace debt grows with the agent count rather than with the start count —
+  worth knowing before any list/watch-heavy work, not a per-wake cost.

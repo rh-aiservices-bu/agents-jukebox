@@ -266,3 +266,30 @@ interval / wake-on-intent), #508 (connecting state), #509 (pre-pull), #510
 
 If the cold path cannot reach the proposed budget after candidates 1–3, these
 numbers are the input for reopening the warm-pool discussion.
+
+## Refinement 2026-12-09 — where "Scheduled → Started 3.7–9 s" actually goes
+
+The M37 follow-ups landed (session host from the image, warm ACP, 1 s
+reconciler), so the residual is the OpenShell pod bring-up. A dedicated
+N=5-wakes-per-harness measurement (issue #590, lane `perf-startup`) splits that
+span; it is intra-cluster timestamps (gateway log, events, CSI nodeplugin log,
+ovnkube log, supervisor log), not the console's poll.
+
+- The work is **the workload Pod's own bring-up after each Start**, because
+  OpenShell's suspend deletes the Pod and start recreates it. Per wake
+  (p50): intent → driver `StartSandbox` RPC done 0.47–0.52 s; the Pod exists
+  ~0.25 s after the intent; then **Pod exists → kubelet issues CSI
+  `NodeStageVolume` 2.5 s (hmbox) / 6.7 s (ocbox), range 1.3–7.7 s**; the CSI
+  stage+publish itself is 0.10 s; CNI ADD 0.22 s; init + agent container start
+  0.2–1.2 s; supervisor boundary 0.13 s; `SandboxReady` 0.4–1.0 s after the
+  CR's `Ready` condition.
+- **Candidate 10 in the table above is therefore refined, not confirmed as
+  written**: the 3.7–9 s is not "OpenShell bootstrap" in general and not
+  policy/ConfigMap compile (the supervisor fetches the policy *after* the
+  workload container starts, 0.11–0.22 s). It is the kubelet's pod-volume
+  publish for the agent home. A plain Pod with the same PVC and no OpenShell
+  in the path shows the same shape (`scheduled` → `NodeStageVolume` 4.8 s on
+  an idle volume), while a plain Pod without a volume starts in ~1 s.
+- Upstream ask filed as ai-openshell/openshell#6424 (in-place suspend: keep
+  the Pod and its mounts so a start is a resume, not a create).
+- Cold-image rows E/F stay OWED; this refinement used cached images.
