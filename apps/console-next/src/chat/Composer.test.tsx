@@ -4,6 +4,7 @@ import {
 } from '@agents-jukebox/client-logic/sessionApi';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
+import { dismissNotice, getNotice } from '../data/notices';
 import { WAKE_UPLOAD_TARGET_CHANGED_MESSAGE } from '../lib/useWakeUpload';
 import { Composer, type ComposerProps } from './Composer';
 
@@ -89,6 +90,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  dismissNotice();
 });
 
 describe('Composer keys', () => {
@@ -200,7 +202,9 @@ describe('Composer uploads', () => {
         {...props({ agentId: 'a2', sessionId: 's2', running: true, channelState: 'connected' })}
       />,
     );
-    expect(await screen.findByText(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(getNotice()).toBe(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
+    });
     expect(FakeXhr.instances).toHaveLength(0);
   });
 

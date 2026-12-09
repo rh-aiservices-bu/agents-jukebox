@@ -7,6 +7,7 @@ import { act, fireEvent, type RenderResult, screen, waitFor } from '@testing-lib
 import { type ReactElement, useEffect, useReducer } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentsContext } from '../data/agents';
+import { dismissNotice, getNotice } from '../data/notices';
 import { WAKE_UPLOAD_TARGET_CHANGED_MESSAGE } from '../lib/useWakeUpload';
 import { renderWithUi } from '../test/renderApp';
 import { FilesPane } from './FilesPane';
@@ -167,6 +168,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   FakeXhr.instances = [];
+  dismissNotice();
 });
 
 describe('FilesPane', () => {
@@ -293,7 +295,9 @@ describe('FilesPane', () => {
       pane.setAgent(agentWith('running', 'connected', 'a2'));
       pane.setSession('s2');
     });
-    expect(await screen.findByText(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(getNotice()).toBe(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
+    });
     expect(FakeXhr.instances).toHaveLength(0);
     expect(mock.mock.calls.some(([url]) => String(url).includes('/api/agents/a2/files?'))).toBe(
       false,

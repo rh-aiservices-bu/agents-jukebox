@@ -2,6 +2,8 @@ import type { AgentSummary, CurrentUserResponse, SessionSummary } from '@agents-
 import { act, fireEvent, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { dismissNotice, notifyNotice } from './data/notices';
+import { WAKE_UPLOAD_CANCELLED_MESSAGE } from './lib/useWakeUpload';
 import { renderWithUi } from './test/renderApp';
 
 const USER: CurrentUserResponse = {
@@ -99,6 +101,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  dismissNotice();
 });
 
 describe('App auth', () => {
@@ -190,5 +193,17 @@ describe('App routes', () => {
     installFetch({ me: 'signed-in', agents: [], sessions: [] });
     renderWithUi(<App />, { entries: ['/next/nope'] });
     expect(await screen.findByText('Page not found')).toBeInTheDocument();
+  });
+
+  it('renders an app-level notice in the shell and dismisses it', async () => {
+    installFetch({ me: 'signed-in', agents: [AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/'] });
+    await screen.findByText('Mine');
+    act(() => {
+      notifyNotice(WAKE_UPLOAD_CANCELLED_MESSAGE);
+    });
+    expect(screen.getByText(WAKE_UPLOAD_CANCELLED_MESSAGE)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByText(WAKE_UPLOAD_CANCELLED_MESSAGE)).toBeNull();
   });
 });

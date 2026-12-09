@@ -1,9 +1,14 @@
 import { AGENT_BUSY_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
 import type { AgentChannelState } from '@agents-jukebox/shared';
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import type { ReactElement } from 'react';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
+import { ShellNotice } from '../components/Shell';
+import { dismissNotice, getNotice, subscribeNotices } from '../data/notices';
 import {
   useWakeUpload,
+  WAKE_UPLOAD_CANCELLED_MESSAGE,
+  WAKE_UPLOAD_COPY,
   WAKE_UPLOAD_TARGET_CHANGED_MESSAGE,
   WAKE_UPLOAD_TIMEOUT_MESSAGE,
   WAKE_UPLOAD_TIMEOUT_MS,
@@ -26,8 +31,26 @@ function stubFetch(status = 200, body: unknown = { id: 'a1', status: 'starting' 
   return mock;
 }
 
-function attachment(): File {
-  return new File(['abc'], 'notes.txt');
+/** A start whose answer the test releases later, so a navigation can happen
+ *  while the obsolete request is still in flight. */
+function deferredFetch(): { mock: Mock; settle: (reply: unknown) => void } {
+  let resolveStart: (reply: unknown) => void = () => undefined;
+  const mock = vi.fn(
+    () =>
+      new Promise((resolve) => {
+        resolveStart = resolve;
+      }),
+  );
+  vi.stubGlobal('fetch', mock);
+  return { mock, settle: (reply) => resolveStart(reply) };
+}
+
+function attachment(name = 'notes.txt'): File {
+  return new File(['abc'], name);
+}
+
+function apiReply(status: number, body: unknown): unknown {
+  return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
 function hookProps(over: Partial<HookProps> = {}): HookProps {
@@ -38,10 +61,13 @@ function hookProps(over: Partial<HookProps> = {}): HookProps {
   };
 }
 
+const VIEW_B: WakeUploadTarget = { agentId: 'a2', sessionId: 's2', dir: 'uploads' };
+
 const onUpload = vi.fn(async (_files: File[], _target: WakeUploadTarget) => undefined);
 
 afterEach(() => {
   onUpload.mockClear();
+  dismissNotice();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -121,7 +147,7 @@ describe('useWakeUpload', () => {
   });
 
   it.each([
-    ['another agent and conversation', { agentId: 'a2', sessionId: 's2', dir: 'uploads' }],
+    ['another agent and conversation', VIEW_B],
     ['another conversation of the same agent', { agentId: 'a1', sessionId: 's2', dir: 'uploads' }],
     ['another destination directory', { agentId: 'a1', sessionId: 's1', dir: 'outputs' }],
   ] satisfies [string, WakeUploadTarget][])(
@@ -144,12 +170,94 @@ describe('useWakeUpload', () => {
       expect(result.current.waking).toBe(true);
       rerender(hookProps({ target: next, running: true, channelState: 'connected' }));
       expect(result.current.waking).toBe(false);
-      expect(result.current.error).toBe(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
+      expect(result.current.error).toBeNull();
+      expect(getNotice()).toBe(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
       expect(onUpload).not.toHaveBeenCalled();
     },
   );
 
-  it('drops a queued upload when the view unmounts', async () => {
+  it('leaves the new view’s queue and notice intact when an obsolete start is refused', async () => {
+    const { settle } = deferredFetch();
+    const { result, rerender } = renderHook(
+      (props: HookProps) =>
+        useWakeUpload({
+          target: props.target,
+          running: props.running,
+          channelState: props.channelState,
+          onUpload,
+        }),
+      { initialProps: hookProps() },
+    );
+    act(() => {
+      result.current.request([attachment('a.txt')]);
+    });
+    expect(result.current.waking).toBe(true);
+    // Navigate to a running-but-connecting B: the stale A queue is dropped
+    // and its notice is the app-level one.
+    rerender(hookProps({ target: VIEW_B, running: true, channelState: 'connecting' }));
+    expect(result.current.waking).toBe(false);
+    expect(getNotice()).toBe(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
+    // Follow the notice: drop on B while its channel comes up.
+    act(() => {
+      result.current.request([attachment('b.txt')]);
+    });
+    expect(result.current.waking).toBe(true);
+    // A's obsolete start is refused now: it must write nothing at all.
+    await act(async () => {
+      settle(
+        apiReply(409, {
+          error: { code: 'agent_busy', message: 'an earlier operation is pending' },
+        }),
+      );
+    });
+    expect(result.current.waking).toBe(true);
+    expect(result.current.error).toBeNull();
+    expect(getNotice()).toBe(WAKE_UPLOAD_TARGET_CHANGED_MESSAGE);
+    expect(onUpload).not.toHaveBeenCalled();
+    // B's own queue still sends once its channel connects.
+    rerender(hookProps({ target: VIEW_B, running: true, channelState: 'connected' }));
+    await waitFor(() => {
+      expect(onUpload).toHaveBeenCalledTimes(1);
+    });
+    expect(onUpload.mock.calls[0]?.[0]?.map((file) => file.name)).toEqual(['b.txt']);
+    expect(onUpload.mock.calls[0]?.[1]).toEqual(VIEW_B);
+  });
+
+  it('emits one notice and uploads nothing when an obsolete start resolves after navigation', async () => {
+    const { settle } = deferredFetch();
+    const seen: (string | null)[] = [];
+    const unsubscribe = subscribeNotices(() => seen.push(getNotice()));
+    try {
+      const { result, rerender } = renderHook(
+        (props: HookProps) =>
+          useWakeUpload({
+            target: props.target,
+            running: props.running,
+            channelState: props.channelState,
+            onUpload,
+          }),
+        { initialProps: hookProps() },
+      );
+      act(() => {
+        result.current.request([attachment('a.txt')]);
+      });
+      expect(result.current.waking).toBe(true);
+      rerender(hookProps({ target: VIEW_B, running: true, channelState: 'connected' }));
+      expect(result.current.waking).toBe(false);
+      // A's obsolete start succeeds after the move: no second notice, no
+      // upload to B.
+      await act(async () => {
+        settle(apiReply(200, { id: 'a1', status: 'starting' }));
+      });
+      expect(seen).toEqual([WAKE_UPLOAD_TARGET_CHANGED_MESSAGE]);
+      expect(result.current.error).toBeNull();
+      expect(onUpload).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('drops a queued upload and reports the cancellation when the view unmounts', async () => {
     stubFetch();
     const { result, unmount } = renderHook(() =>
       useWakeUpload({ target: hookProps().target, running: false, onUpload }),
@@ -161,5 +269,38 @@ describe('useWakeUpload', () => {
     unmount();
     await act(async () => undefined);
     expect(onUpload).not.toHaveBeenCalled();
+    expect(getNotice()).toBe(WAKE_UPLOAD_CANCELLED_MESSAGE);
+  });
+
+  it('shows the cancellation in the shell after the view unmounts, with no queue left', async () => {
+    stubFetch();
+    function QueuedView(): ReactElement {
+      const wake = useWakeUpload({ target: hookProps().target, running: false, onUpload });
+      return (
+        <button type="button" onClick={() => wake.request([attachment()])}>
+          queue a file
+        </button>
+      );
+    }
+    function ShellHarness({ show }: { show: boolean }): ReactElement {
+      return (
+        <div>
+          {show ? <QueuedView /> : null}
+          <ShellNotice />
+        </div>
+      );
+    }
+    const { rerender } = render(<ShellHarness show />);
+    fireEvent.click(screen.getByRole('button', { name: 'queue a file' }));
+    await act(async () => undefined);
+    expect(getNotice()).toBeNull();
+    rerender(<ShellHarness show={false} />);
+    expect(screen.getByText(WAKE_UPLOAD_CANCELLED_MESSAGE)).toBeInTheDocument();
+    expect(getNotice()).toBe(WAKE_UPLOAD_CANCELLED_MESSAGE);
+    await act(async () => undefined);
+    expect(onUpload).not.toHaveBeenCalled();
+    // The next mount starts with no queue: the pending file did not survive.
+    rerender(<ShellHarness show />);
+    expect(screen.queryByText(WAKE_UPLOAD_COPY)).toBeNull();
   });
 });

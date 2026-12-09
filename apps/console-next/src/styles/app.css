@@ -993,6 +993,26 @@ textarea {
   font-size: 0.86rem;
 }
 
+/* App-level notice (#522): the shell renders it, so it survives the view
+   that raised it. */
+.shell-notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 16px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--aj-warn-line);
+  border-radius: var(--aj-shape-item);
+  background: var(--aj-warn-bg);
+  color: var(--aj-warn-line);
+  font-size: 0.84rem;
+}
+
+.shell-notice span {
+  flex: 1;
+  min-width: 0;
+}
+
 /* ---------- Sign-in ---------- */
 
 .signin {
