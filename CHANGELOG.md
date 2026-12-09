@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(ompbox): the image carries an ACP session wrapper (#387, M28 28.1d) —
+  `ompbox-session` execs `omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL"
+  acp` (omp needs the model flag; `omp acp` alone answers an empty turn),
+  plus the session host and the entry-16 wrapper. Chat is **not** declared:
+  omp's `aiand` provider cannot resolve this deployment's MaaS publisher
+  model id, so every live chat turn fails `prompt_failed` before a request;
+  the catalog row stays terminal-only until the mapping is fixed.
+
 - feat(console-next): the second frontend (#522, M36/S25) — a React 19 +
   Vite workspace served beside the console at `/next/` (no PatternFly; the
   ADR-013 exemption is scoped to the workspace), two data themes with a
@@ -30,6 +38,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   requires (`omp acp` alone answers an empty turn); the catalog row pins
   `ompbox:18.12.2-48`, `sessionCommand ['/usr/local/bin/ompbox-session']`,
   `sessionResume: true`. Wire record `logs/m28/387-wire/`.
+
 - feat(ompbox): the ompbox image carries the ACP session layer (#387,
   M28 28.1d) — omp is its own ACP server (`omp acp`), and a new
   `ompbox-session` wrapper execs `omp --allow-home --model
