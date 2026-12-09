@@ -18,8 +18,6 @@ spec:
     metadata:
       labels:
         {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "console-next") | nindent 8 }}
-      annotations:
-        agents-jukebox.io/deploy-rollout: {{ randAlphaNum 8 | quote }}
     spec:
       securityContext:
         runAsNonRoot: true

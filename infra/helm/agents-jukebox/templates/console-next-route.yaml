@@ -6,9 +6,13 @@ metadata:
   labels:
     {{- include "agents-jukebox.labels" . | nindent 4 }}
   annotations:
-    # The console Route's fixed policy (templates/route.yaml): HSTS belongs
-    # to the edge and both Routes share the host.
+    # The console Route's fixed policy (templates/route.yaml): HSTS and the
+    # server timeout belong to the edge and both Routes share the host. The
+    # per-Route HAProxy annotation wins per Route, so /next must pin the same
+    # `route.timeoutSeconds` value or its documents/themes fall back to the
+    # router's (much shorter) default.
     haproxy.router.openshift.io/hsts_header: "max-age=31536000"
+    haproxy.router.openshift.io/timeout: {{ printf "%ds" (.Values.route.timeoutSeconds | default 130 | int) | quote }}
 spec:
   {{- $host := required "consoleNext.host is required when consoleNext.enabled=true (the console Route host, e.g. agents-jukebox-<namespace>.apps.<cluster>)" .Values.consoleNext.host }}
   {{- if or (contains "://" $host) (contains "/" $host) (contains ":" $host) }}

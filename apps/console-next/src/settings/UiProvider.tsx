@@ -80,7 +80,9 @@ export function UiProvider(props: UiProviderProps): ReactNode {
         })
         .catch(() => {
           // The current theme stays applied; the picker still offers the
-          // saved id, so a reload retries the fetch. Never page content.
+          // saved id. A reselect must retry, so the failed promise is not
+          // cached for the rest of the session.
+          cache.current.delete(entry.file);
           console.warn(`#522 theme ${id} could not be loaded; keeping the current theme`);
         });
     },

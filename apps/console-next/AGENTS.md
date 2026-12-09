@@ -47,9 +47,10 @@ The replacement rule is stricter where it matters:
 - **Storage:** exactly one key, `localStorage['aj-next.settings']`, with the
   four enum values `theme`, `sidebarGrouping`, `terminalMode`, `dock`. Never
   a message, session title, file name or dock width (invariant 9).
-- **Wake on explicit action only.** A stopped agent starts on a Start click,
-  a Send or a file drop — never from rendering a pane. `src/files/useWakeForAction.ts`
-  is the only wake path; do not call it from an effect.
+- **Wake on explicit action only.** A stopped agent starts on a Start click
+  or a Send (the backend's wake) — never from rendering a pane, a file drop
+  or an attach; both file surfaces refuse with `agent_not_running` and point
+  at Start. Never start an agent from an effect.
 - **Themes are data.** A theme changes tokens only; one shared layout. A
   third theme is a file under `public/themes/extra/` mounted from a
   ConfigMap — no rebuild.

@@ -1,14 +1,17 @@
 /**
  * The dock's Files panel (#522). Scope is the existing session Files API:
  * `uploads/` in and `outputs/` out. Opening the pane never starts the agent
- * and never fetches while it is stopped; a drop or a picked file is an
- * explicit action and runs through the wake hook. Limits come from the list
- * response; every failure goes through the shared mapper, and a
- * `files_unsupported` 409 hides the entry for the agent.
+ * and never fetches while it is stopped; a drop or a picked file is refused
+ * on a stopped agent (`agent_not_running`, like the composer) — the Start
+ * button is the only wake. Limits come from the list response; every failure
+ * goes through the shared mapper, and a `files_unsupported` 409 hides the
+ * entry for the agent.
  */
 import { startAgent } from '@agents-jukebox/client-logic/agentApi';
 import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
+  AGENT_NOT_RUNNING_MESSAGE,
+  createSession,
   downloadFileUrl,
   FILE_TOO_LARGE_MESSAGE,
   FILES_UNSUPPORTED_MESSAGE,
@@ -16,9 +19,13 @@ import {
   mapSessionError,
   TOO_MANY_FILES_MESSAGE,
   uploadFile,
-  WAKE_TIMEOUT_MESSAGE,
 } from '@agents-jukebox/client-logic/sessionApi';
-import type { AgentSummary, FileListResponse, SessionFileDir } from '@agents-jukebox/shared';
+import type {
+  AgentSummary,
+  FileLimitsInfo,
+  FileListResponse,
+  SessionFileDir,
+} from '@agents-jukebox/shared';
 import {
   type ChangeEvent,
   type DragEvent,
@@ -28,7 +35,6 @@ import {
   useState,
 } from 'react';
 import { useAgentsContext } from '../data/agents';
-import { useWakeForAction, WakeTimeoutError } from './useWakeForAction';
 
 export interface FilesPaneProps {
   agent: AgentSummary;
@@ -38,6 +44,9 @@ export interface FilesPaneProps {
   onOpenFile: (dir: SessionFileDir, name: string) => void;
   onUploaded?: () => void;
   onFilesUnsupported?: () => void;
+  /** Reports the deployment limits the list response carries so the chat
+   *  composer can refuse an over-limit attach before streaming it. */
+  onLimits?: (limits: FileLimitsInfo) => void;
 }
 
 const STOPPED_COPY =
@@ -50,7 +59,8 @@ function formatBytes(bytes: number): string {
 }
 
 export function FilesPane(props: FilesPaneProps): ReactElement {
-  const { agent, sessionId, refreshKey, onOpenFile, onUploaded, onFilesUnsupported } = props;
+  const { agent, sessionId, refreshKey, onOpenFile, onUploaded, onFilesUnsupported, onLimits } =
+    props;
   const { refresh: refreshAgents } = useAgentsContext();
   const agentId = agent.id;
   const running = agent.status === 'running';
@@ -66,7 +76,6 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const noteFailure = (err: unknown): string => {
-    if (err instanceof WakeTimeoutError) return WAKE_TIMEOUT_MESSAGE;
     if (err instanceof ApiError && err.code === 'files_unsupported') {
       setUnsupported(true);
       onFilesUnsupported?.();
@@ -75,16 +84,9 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
     return mapSessionError(err);
   };
 
-  const wakeForAction = useWakeForAction({
-    agentId,
-    agent,
-    sessionId,
-    refreshAgents,
-  });
-
   // A stopped agent is never queried: the list route needs the session
   // channel. Running + the refresh triggers are the whole fetch contract.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey and nonce are deliberate refetch triggers the body never reads.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey and nonce are deliberate refetch triggers the body never reads; onLimits is the parent's stable setter.
   useEffect(() => {
     if (!running || unsupported) {
       setUploads(null);
@@ -106,6 +108,15 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
         } else {
           setListError(noteFailure(outputResult.reason));
         }
+        // The deployment limits the Files route enforces: the composer gets
+        // them from here so an over-limit attach is refused before streaming.
+        const learned =
+          uploadResult.status === 'fulfilled'
+            ? uploadResult.value.limits
+            : outputResult.status === 'fulfilled'
+              ? outputResult.value.limits
+              : undefined;
+        if (learned !== undefined) onLimits?.(learned);
       },
     );
     return () => {
@@ -119,6 +130,10 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
     if (files.length === 0 || busy) return;
     setActionError(null);
     setNote(null);
+    if (!running) {
+      setActionError(AGENT_NOT_RUNNING_MESSAGE);
+      return;
+    }
     if (limits !== undefined && files.length > limits.maxPerRequest) {
       setActionError(TOO_MANY_FILES_MESSAGE);
       return;
@@ -129,22 +144,21 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
     }
     setBusy(true);
     try {
-      await wakeForAction(async (targetSession) => {
-        for (const file of files) {
-          await uploadFile({
-            agentId,
-            path: file.name,
-            sessionId: targetSession,
-            count: files.length,
-            file,
-            onProgress: (loaded, total) => {
-              setNote(
-                `Uploading ${file.name}: ${total > 0 ? Math.round((loaded / total) * 100) : 0}%`,
-              );
-            },
-          });
-        }
-      });
+      const targetSession = sessionId ?? (await createSession(agentId)).id;
+      for (const file of files) {
+        await uploadFile({
+          agentId,
+          path: file.name,
+          sessionId: targetSession,
+          count: files.length,
+          file,
+          onProgress: (loaded, total) => {
+            setNote(
+              `Uploading ${file.name}: ${total > 0 ? Math.round((loaded / total) * 100) : 0}%`,
+            );
+          },
+        });
+      }
       setNote(`${files.length} file${files.length === 1 ? '' : 's'} uploaded to uploads/`);
       await refreshAgents();
       onUploaded?.();
@@ -302,9 +316,11 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
             onDragLeave={() => setDragging(false)}
             onDrop={onDrop}
           >
-            Drop a file to {running ? 'upload to' : 'start this agent and upload to'} uploads/
+            Drop a file to upload to uploads/
             <br />
-            <span className="muted">{running ? 'or' : 'explicit action only'}</span>
+            <span className="muted">
+              {running ? 'or' : 'start the agent above first — a drop does not start it'}
+            </span>
             <br />
             <label className="btn btn-quiet btn-small">
               Choose file

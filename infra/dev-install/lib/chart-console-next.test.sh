@@ -4,7 +4,9 @@
 # consoleNext string), enabled adds exactly one Deployment, one Service and
 # one same-host /next Route, the console Route stays hostless/pathless, the
 # extraThemes ConfigMap is an optional read-only mount, every fail-loud guard
-# fires with its named message, and the schema rejects a non-digest pin.
+# fires with its named message, the schema rejects a non-digest pin and a
+# `latest` tag, and the /next Route mirrors the console Route's HAProxy
+# timeout while the console-next pod template carries no random rollout.
 # Needs helm + yq + jq (present on the CI runners and the dev-install
 # operator image). Standalone, not sourced by install.sh — run by hand or
 # from CI:
@@ -172,6 +174,27 @@ check "the console Route still has no host" \
 check "the console Route still has no path" \
   "$(printf '%s' "$console_route" | yq ea '.spec.path == null')" 'true'
 
+# The per-Route HAProxy annotation wins per Route: /next must pin the same
+# server timeout as the console Route or it drops to the router default.
+console_timeout="$(printf '%s' "$console_route" | yq ea '.metadata.annotations["haproxy.router.openshift.io/timeout"]')"
+check "the console Route pins a server timeout" "$console_timeout" '130s'
+check "the console-next Route mirrors the console Route timeout" \
+  "$(printf '%s' "$route" | yq ea '.metadata.annotations["haproxy.router.openshift.io/timeout"]')" \
+  "$console_timeout"
+
+# The console-next image is digest-pinned, so a digest change moves the pod
+# template by itself: two renders of the same values must be identical or a
+# values-only upgrade would restart the static pod for nothing.
+check "the console-next pod template carries no random rollout annotation" \
+  "$(printf '%s' "$dep" | yq ea '.spec.template.metadata.annotations["agents-jukebox.io/deploy-rollout"] == null')" 'true'
+render_to "$TMPD/on2.yaml" "${ENABLE[@]}"
+if diff -q <(normalise "$TMPD/on.yaml") <(normalise "$TMPD/on2.yaml") >/dev/null; then
+  echo "ok: two enabled renders are byte-identical modulo the console rollout annotation"
+else
+  echo "FAIL: two enabled renders differ — a values-only upgrade would restart the console-next pod" >&2
+  fail=1
+fi
+
 # 4. extraThemes adds exactly one ConfigMap volume, optional and read-only;
 #    without it there is none.
 check "without extraThemes there is no extra-themes volume" \
@@ -227,6 +250,17 @@ elif grep -q 'does not match pattern' "$TMPD/schema.txt"; then
   echo "ok: a non-digest consoleNext.image.digest fails the schema pattern"
 else
   echo "FAIL: a non-digest digest failed without the pattern message (got: $(head -c 300 "$TMPD/schema.txt"))" >&2
+  fail=1
+fi
+if helm template agents-jukebox "$CHART" --set console.image.tag=test \
+  --set consoleNext.enabled=true --set consoleNext.image.tag=latest \
+  --set "consoleNext.image.digest=$DIGEST" --set "consoleNext.host=$HOST" >"$TMPD/schema-latest.txt" 2>&1; then
+  echo "FAIL: consoleNext.image.tag=latest passed the schema" >&2
+  fail=1
+elif grep -q 'consoleNext.image.tag' "$TMPD/schema-latest.txt"; then
+  echo "ok: consoleNext.image.tag=latest fails the schema"
+else
+  echo "FAIL: latest failed without naming the tag (got: $(head -c 300 "$TMPD/schema-latest.txt"))" >&2
   fail=1
 fi
 if render_to "$TMPD/schema-ok.yaml" "${ENABLE[@]}"; then

@@ -11,7 +11,7 @@ import {
   startAgent,
   stopAgent,
 } from '@agents-jukebox/client-logic/agentApi';
-import type { AgentStatus, SessionFileDir } from '@agents-jukebox/shared';
+import type { AgentStatus, FileLimitsInfo, SessionFileDir } from '@agents-jukebox/shared';
 import { type ReactElement, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { ChatView } from '../chat/ChatView';
@@ -45,6 +45,7 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
   const [file, setFile] = useState<PreviewFile | null>(null);
   const [filesRefreshKey, setFilesRefreshKey] = useState(0);
   const [filesUnsupported, setFilesUnsupported] = useState(false);
+  const [fileLimits, setFileLimits] = useState<FileLimitsInfo | undefined>(undefined);
 
   const agent = agents.find((candidate) => candidate.id === agentId);
   const sessionMatch = /^\/agents\/[^/]+\/sessions\/([^/]+)/.exec(location.pathname);
@@ -274,6 +275,8 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
               session={session}
               onFileActivity={() => setFilesRefreshKey((value) => value + 1)}
               onOpenFile={openPath}
+              maxFileBytes={fileLimits?.maxFileBytes}
+              maxPerRequest={fileLimits?.maxPerRequest}
             />
           ) : (
             <div className="chat">
@@ -305,6 +308,7 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
                   }
                 }}
                 onFilesUnsupported={() => setFilesUnsupported(true)}
+                onLimits={setFileLimits}
               />
             ) : (
               <PreviewPane agent={agent} file={file} refreshKey={filesRefreshKey} onStart={start} />

@@ -62,6 +62,14 @@ function file(name: string, size = 3): File {
   return new File([new Uint8Array(size)], name, { type: 'text/plain' });
 }
 
+/** A file of the given byte size without allocating that many bytes: the
+ *  composer only reads `size`. */
+function sizedFile(name: string, size: number): File {
+  const value = new File([new Uint8Array(1)], name, { type: 'application/octet-stream' });
+  Object.defineProperty(value, 'size', { value: size });
+  return value;
+}
+
 beforeEach(() => {
   FakeXhr.instances = [];
   FakeXhr.nextStatus = 201;
@@ -172,9 +180,12 @@ describe('Composer uploads', () => {
     expect(await screen.findByText(TOO_MANY_FILES_MESSAGE)).toBeInTheDocument();
     expect(FakeXhr.instances).toHaveLength(0);
     unmount();
-    render(<Composer {...props({ maxFileBytes: 2 })} />);
+    // A 100 MiB attach against a 10 MiB deployment limit (the values the
+    // Files route reports): refused before an XHR is even constructed, so
+    // nothing streams over the wire to wait for the backend's 413.
+    render(<Composer {...props({ maxFileBytes: 10 * 1024 * 1024 })} />);
     fireEvent.change(screen.getByLabelText('Attach files'), {
-      target: { files: [file('a.txt', 10)] },
+      target: { files: [sizedFile('big.bin', 100 * 1024 * 1024)] },
     });
     expect(await screen.findByText(FILE_TOO_LARGE_MESSAGE)).toBeInTheDocument();
     expect(FakeXhr.instances).toHaveLength(0);

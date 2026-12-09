@@ -547,7 +547,8 @@
             },
             "tag": {
               "type": "string",
-              "description": "Required when enabled; set by the image workflow."
+              "not": { "enum": ["latest"] },
+              "description": "Required when enabled; set by the image workflow, which refuses `latest`. The image is always read by digest, so a mutable tag name is never acceptable."
             },
             "digest": {
               "type": "string",

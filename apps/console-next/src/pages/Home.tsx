@@ -17,8 +17,6 @@ import { useUi } from '../settings/UiProvider';
 
 export interface HomeProps {
   onNewAgent: () => void;
-  /** Kept for the shell's callback parity; links do the navigation. */
-  onOpenAgent?: (agentId: string) => void;
 }
 
 function lastActivity(

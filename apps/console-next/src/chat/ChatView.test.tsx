@@ -1,4 +1,5 @@
 import {
+  FILE_TOO_LARGE_MESSAGE,
   PERMISSION_DECIDED_MESSAGE,
   WAKE_TIMEOUT_MESSAGE,
 } from '@agents-jukebox/client-logic/sessionApi';
@@ -88,6 +89,8 @@ function renderChat(
     sessions?: SessionSummary[];
     refreshAgent?: ReturnType<typeof vi.fn>;
     onFileActivity?: () => void;
+    maxFileBytes?: number;
+    maxPerRequest?: number;
   } = {},
 ) {
   const refreshAgent = options.refreshAgent ?? vi.fn(async () => undefined);
@@ -111,6 +114,8 @@ function renderChat(
           session={SESSION}
           streamFactory={streamFactory}
           onFileActivity={options.onFileActivity}
+          maxFileBytes={options.maxFileBytes}
+          maxPerRequest={options.maxPerRequest}
         />
       </SessionsContext.Provider>
     </AgentsContext.Provider>,
@@ -417,5 +422,41 @@ describe('ChatView sending', () => {
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/cancel'))).toBe(true);
     });
+  });
+});
+
+class LimitXhr {
+  static instances: LimitXhr[] = [];
+  upload: { onprogress: ((event: ProgressEvent) => void) | null } = { onprogress: null };
+  status = 0;
+  responseText = '';
+  withCredentials = false;
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onabort: (() => void) | null = null;
+  open = vi.fn();
+  setRequestHeader = vi.fn();
+  send = vi.fn();
+
+  constructor() {
+    LimitXhr.instances.push(this);
+  }
+}
+
+describe('ChatView attachment limits', () => {
+  it('refuses an over-limit attach before streaming when the workspace supplies the limits', async () => {
+    stubChatApi({
+      'GET /api/agents/a1/sessions/s1/events': { status: 200, body: { events: [], nextSeq: 0 } },
+    });
+    LimitXhr.instances = [];
+    vi.stubGlobal('XMLHttpRequest', LimitXhr);
+    const streams = fakeStreams();
+    renderChat(streams.factory, { maxFileBytes: 10 * 1024 * 1024 });
+    await openStream(streams);
+    const big = new File([new Uint8Array(1)], 'big.bin', { type: 'application/octet-stream' });
+    Object.defineProperty(big, 'size', { value: 100 * 1024 * 1024 });
+    fireEvent.change(screen.getByLabelText('Attach files'), { target: { files: [big] } });
+    expect(await screen.findByText(FILE_TOO_LARGE_MESSAGE)).toBeInTheDocument();
+    expect(LimitXhr.instances).toHaveLength(0);
   });
 });

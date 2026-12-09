@@ -146,7 +146,21 @@ jobs:
         run: |
           set -euo pipefail
           docker pull "${IMAGE}@${DIGEST}"
+
+          # The static tree is checked first; then the image history/config,
+          # as the console workflow does: a token baked into a layer or the
+          # image Env/Labels is invisible to a filesystem grep of the final
+          # tree (e.g. a builder stage leftover that a later layer deletes).
           docker run --rm --entrypoint sh "${IMAGE}@${DIGEST}" -c 'test -s /usr/share/nginx/html/next/index.html && test -s /usr/share/nginx/html/next/sandbox.html && grep -q "/next/assets/" /usr/share/nginx/html/next/index.html && ! grep -rqs _authToken /usr/share/nginx/html'
+
+          evidence="$(docker history --no-trunc --format '{{.CreatedBy}}' "${IMAGE}@${DIGEST}")"
+          evidence="${evidence}
+          $(docker image inspect "${IMAGE}@${DIGEST}" --format '{{json .Config.Env}} {{json .Config.Labels}} {{json .Config.Cmd}}')"
+
+          if printf '%s' "$evidence" | grep -q '_authToken'; then
+            echo "::error::_authToken found in image history/config — DO NOT DEPLOY ${REF}."
+            exit 1
+          fi
 
       - name: Job summary
         if: always()

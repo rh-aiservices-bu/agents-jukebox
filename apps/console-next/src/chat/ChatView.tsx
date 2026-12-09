@@ -63,6 +63,9 @@ export interface ChatViewProps {
   streamFactory?: SessionStreamFactory;
   onFileActivity?: () => void;
   onOpenFile?: (path: string) => void;
+  /** The deployment file limits from the last files list, when known. */
+  maxFileBytes?: number;
+  maxPerRequest?: number;
 }
 
 function sortedSessions(sessions: readonly SessionSummary[] | undefined): SessionSummary[] {
@@ -141,7 +144,17 @@ function ChatItemRow({
 }
 
 export function ChatView(props: ChatViewProps): ReactElement {
-  const { agent, agentId, sessionId, session, streamFactory, onFileActivity, onOpenFile } = props;
+  const {
+    agent,
+    agentId,
+    sessionId,
+    session,
+    streamFactory,
+    onFileActivity,
+    onOpenFile,
+    maxFileBytes,
+    maxPerRequest,
+  } = props;
   const navigate = useNavigate();
   const { byAgent, refreshAgent } = useSessionsContext();
   const { refresh: refreshAgents } = useAgentsContext();
@@ -392,6 +405,8 @@ export function ChatView(props: ChatViewProps): ReactElement {
         turnRunning={turnRunning}
         cancelling={cancelling}
         running={agent.status === 'running'}
+        maxFileBytes={maxFileBytes}
+        maxPerRequest={maxPerRequest}
         onUploaded={() => {
           onFileActivity?.();
         }}

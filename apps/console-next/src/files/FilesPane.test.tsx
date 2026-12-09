@@ -1,4 +1,5 @@
 import {
+  AGENT_NOT_RUNNING_MESSAGE,
   FILE_TOO_LARGE_MESSAGE,
   FILES_UNSUPPORTED_MESSAGE,
 } from '@agents-jukebox/client-logic/sessionApi';
@@ -107,6 +108,7 @@ interface PaneOptions {
   onOpenFile?: (dir: 'uploads' | 'outputs', name: string) => void;
   onFilesUnsupported?: () => void;
   onUploaded?: () => void;
+  onLimits?: (limits: { maxFileBytes: number; maxPerRequest: number }) => void;
 }
 
 interface PaneHandle extends RenderResult {
@@ -145,6 +147,7 @@ function renderPane(options: PaneOptions): PaneHandle {
           onOpenFile={options.onOpenFile ?? vi.fn()}
           onFilesUnsupported={options.onFilesUnsupported}
           onUploaded={options.onUploaded}
+          onLimits={options.onLimits}
         />
       </AgentsContext.Provider>
     );
@@ -236,31 +239,51 @@ describe('FilesPane', () => {
     expect(mock.mock.calls.some(([url]) => String(url).includes('/files/list'))).toBe(false);
   });
 
-  it('starts a stopped agent on a drop, then uploads after running', async () => {
-    vi.useFakeTimers();
+  it('refuses a drop on a stopped agent and starts nothing; Start is the explicit wake', async () => {
     const mock = stubApi(defaultHandlers());
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
-    const pane = renderPane({ agent: agentWith('off') });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
+    renderPane({ agent: agentWith('off') });
+    const dropzone = (await screen.findByText(/Drop a file/)).closest('.dropzone');
+    expect(dropzone).not.toBeNull();
+    fireEvent.drop(dropzone as Element, {
+      dataTransfer: { files: [new File(['abc'], 'notes.txt')] },
     });
+    expect(await screen.findByText(AGENT_NOT_RUNNING_MESSAGE)).toBeInTheDocument();
+    expect(mock.mock.calls.some(([url]) => String(url) === '/api/agents/a1/start')).toBe(false);
+    expect(FakeXhr.instances).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    await waitFor(() => {
+      expect(mock.mock.calls.some(([url]) => String(url) === '/api/agents/a1/start')).toBe(true);
+    });
+    expect(FakeXhr.instances).toHaveLength(0);
+  });
+
+  it('uploads a drop once the agent is running', async () => {
+    stubApi(defaultHandlers());
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const pane = renderPane({ agent: agentWith('off') });
+    act(() => {
+      pane.setAgent(agentWith('running', 'connected'));
+    });
+    await screen.findByRole('button', { name: /sample-sales.csv/ });
     const dropzone = screen.getByText(/Drop a file/).closest('.dropzone');
     expect(dropzone).not.toBeNull();
     fireEvent.drop(dropzone as Element, {
       dataTransfer: { files: [new File(['abc'], 'notes.txt')] },
     });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
+    await waitFor(() => {
+      expect(FakeXhr.instances).toHaveLength(1);
     });
-    expect(mock.mock.calls.some(([url]) => String(url) === '/api/agents/a1/start')).toBe(true);
-    expect(FakeXhr.instances).toHaveLength(0);
+  });
 
-    act(() => {
-      pane.setAgent(agentWith('running', 'connected'));
+  it('reports the list limits so the chat composer can pre-check an attach', async () => {
+    stubApi(defaultHandlers());
+    const onLimits = vi.fn();
+    renderPane({ agent: agentWith('running', 'connected'), onLimits });
+    await screen.findByRole('button', { name: /sample-sales.csv/ });
+    await waitFor(() => {
+      expect(onLimits).toHaveBeenCalledWith(LIMITS);
     });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
-    });
-    expect(FakeXhr.instances).toHaveLength(1);
   });
 });

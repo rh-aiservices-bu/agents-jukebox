@@ -36,17 +36,6 @@ export function useAgentsContext(): AgentsContextValue {
   return value;
 }
 
-export function useHarnessInterfaces(): Record<string, HarnessInterface[]> | undefined {
-  return useAgentsContext().interfaces;
-}
-
-export function agentInterfaces(
-  agent: AgentSummary,
-  catalog: Record<string, HarnessInterface[]> | undefined,
-): HarnessInterface[] | undefined {
-  return catalog?.[agent.harness];
-}
-
 export function AgentsProvider({ children }: { children: ReactNode }): ReactNode {
   const store = useAgents();
   const [interfaces, setInterfaces] = useState<Record<string, HarnessInterface[]> | undefined>(
