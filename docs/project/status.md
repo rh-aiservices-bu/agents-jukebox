@@ -4,62 +4,82 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-09 evening (**28.1 is closed: all six harnesses declare
-chat**; M36/S25 closed). `main` carries tag **`v0.9.0`**; `dev` =
-`b9e8934a0`. M28 now holds only **#391** (0.10.0, lane B) and #537
-(28.3 follow-up, not a release blocker).
+Updated: 2026-12-09 night (**0.10.0 released** — the Phase 5 stable step;
+M28 and M36 closed). `main` carries tag **`v0.10.0`** (`6943c70a5`, merge
+of PR #576); `dev` carries the back-merge (`8fdb5d002`). The release image
+is `quay.io/rh-aiservices-bu/agents-jukebox:0.10.0@sha256:2c0662d2…`; the
+console deploy is owner-run (command in `logs/release-deploy-0.10.0.md`).
 
-## Now — 28.1 closed; the harness carriers rebuilt on session host 0.1.0-33
+## 0.10.0 — the stable step (2026-12-09)
 
-- **28.1 — the four chat adapters are closed.** cxbox (#384), qcbox (#386),
-  ccbox (#385, PR #569) and ompbox (#387, PR #572) all declare chat; the
-  shipped catalog's six rows all declare chat (`interfaces` includes `chat`,
-  a `sessionCommand`, `sessionResume: true`).
-  - ccbox: the adapter's Agent SDK child is pinned to the image CLI
-    (`CLAUDE_CODE_EXECUTABLE=/usr/local/bin/claude`) — the SDK's bundled
-    `cli.js` stalled under the MaaS proxy while the CLI answered. Live rows
-    PASS (approve/deny/cancel/resume/stop-wake). A denied permission ends the
-    turn as a console error: follow-up **#571**.
-  - ompbox: the earlier model-id blocker cleared — the MaaS proxy now serves
-    publisher-form ids, so omp's discovered `aiand` catalog resolves the
-    deployment model. Live rows PASS (file writes are ungated by omp's own
-    client-`fs` design; shell/delete gate).
-- **Session host 0.1.0-33** (PR #570) is the first carrier of #566's
-  ended-turn permission guard. Its live row is **OWED**: no shipped harness
-  can leave a permission open past its own turn end, so the guard was not
-  reproduced from the UI (the fake-ACP scenario covers it).
-- **ocbox `1.19.3-50` and hmbox `0.19.0-53`** rebuilt on the new host (PR
-  #573) and audited into the live catalog. Smoke: ocbox terminal + chat PASS
-  (2.79 s); hmbox terminal PASS; **hmbox chat BLOCKED** on the live
-  deployment — `LAUNCH_PROVIDER_HMBOX=''` (the M27 workaround) means a plain
-  hmbox agent gets no `OPENAI_API_KEY`, and the wrapper exits 78
-  (`acp_initialize_failed`). Re-enable the platform provider (owner-run Helm
-  re-render) and re-run that row.
+- **Chat on all six harnesses.** cxbox (#384), qcbox (#386), ccbox (#385,
+  PR #569: the adapter's Agent SDK child is pinned to the image CLI via
+  `CLAUDE_CODE_EXECUTABLE`) and ompbox (#387, PR #572: the MaaS proxy serves
+  publisher-form model ids). Live rows PASS for cxbox/qcbox/ccbox; ompbox
+  7/8 (file writes are ungated by its client-`fs` design). **hmbox chat is
+  OWED** on the live deployment: `LAUNCH_PROVIDER_HMBOX=''` (the M27
+  workaround) leaves a plain hmbox agent without `OPENAI_API_KEY`.
+- **Multi-replica console** (#271): cross-pod bus, frame relay, revocation
+  polling, advisory locks; `replicaCount: 2` supported. The Helm live rows
+  are owner-run and **OWED**; the cross-pod e2e test runs in CI (a teardown
+  race in it was fixed by PR #578 after it failed the release run).
+- **Usage metering** (#388, migration 045) with an admin Usage view; live
+  row 5/5 on a controlled ten-turn run.
+- **Short-lived GitHub App tokens** (#389, ADR-020) and a **Telegram
+  channel** (#390, ADR-019, migration 046).
+- **console-next** (#522, M36/S25) served at `/next/`, chart-gated off by
+  default; live rows recorded, verdict *adopt with changes* (follow-ups
+  #546–#548).
+- **M37** closed (gate rows A–D PASS; #509's live pre-pull row OWED — no
+  fresh node).
+- **Session host 0.1.0-33** carries #566's ended-turn permission guard; its
+  guard-specific live row is **OWED** (no shipped harness leaves a
+  permission open past its own turn end; the fake-ACP scenario covers it).
+
+### OWED in 0.10.0 (never claimed as passed)
+
+- hmbox chat (platform provider disabled on the deployment).
+- Helm `replicaCount: 2` live rows (#271, owner-run).
+- M27 gate row 6's real-PAT write sub-check (policy fixed by #514).
+- #509's live pre-pull row.
+- The console-next S25 subset: Helm install, `tmux` true colour,
+  ghostty-web, Firefox/Safari, large-file preview, gallery click-through,
+  `extraThemes` ConfigMap.
+- The session-host guard's ended-turn reproduction.
+
+## 28.1 — the four chat adapters closed (2026-12-09)
+
+- cxbox (#384), qcbox (#386), ccbox (#385) and ompbox (#387) all declare
+  chat; the six catalog rows carry a `sessionCommand`, `sessionResume: true`
+  and `interfaces` including `chat`.
+- Follow-ups: #571 (a denied permission ends a ccbox turn as a console
+  error). #553 (classic chat UI markers) stays open.
+- ocbox `1.19.3-50` and hmbox `0.19.0-53` rebuilt on session host 0.1.0-33
+  (PR #573) and audited into the live catalog.
 
 ## Then — M34 and M37 closed
 
 - **M34 — closed** (milestone 38, 7/7). #514 fixed the save-point push
-  egress: git's HTTPS helper (`git-remote-http`, matched by its resolved real
-  path) was missing from the composed rule, so the push was denied; one rule
-  for the remote's own host/port now carries `MEMORY_PUSH_BINARIES` (source
-  `memory-remote`, admin-ceiling gated, live-applied on `PUT /memory-remote`).
-  Live proof: OCSF `ALLOWED /usr/libexec/git-core/git-remote-http ->
-  github.com:443` and GitHub answers authentication (bogus token). **M27 gate
-  row 6 stays PARTIAL:** the write sub-check is OWED on a real PAT; do not
-  read it as a full PASS. #423 decided not-planned: sandbox DNS maps every
-  name but the proxy denies by host+binary, and the console Route's platform
-  rule stays session-host-only (widening it would expose the channel bearer
-  under endpoint-scoped substitution); browser rows run on the workstation.
-- **M37 — cold start and idle sweep: gate PASSED** (rows A–D; report:
-  [`docs/development/m37-gate.md`](../development/m37-gate.md)). Wake → chat
-  ready p50 5.93 s (budget 12 s) with `host_start='image'` and zero
-  `session host ensure` execs (#505); `lifecycle started` 15 ms after the
-  session create — S23's 7.03 s ACP init is gone (#506); `/term` echo
-  round-trips on ocbox and hmbox; a live idle sweep stopped the past-due
-  agent with `stopped 1` and the row reached `off`/`idle` (#510). #509
-  (pre-pull DaemonSet) is the one **OWED** row — no fresh node on `aj-dev`
-  to measure cold pulls; the DaemonSet merged as PR #540 and the issue is
-  closed with the cold row recorded as OWED, not passed.
+  egress (the git HTTPS helper was missing from the composed rule; one rule
+  for the remote's host/port carries `MEMORY_PUSH_BINARIES`, source
+  `memory-remote`). **M27 gate row 6 stays PARTIAL** — the write sub-check
+  is OWED on a real PAT. #423 decided not-planned (DNS is proxy-denied by
+  host+binary; browser rows run on the workstation).
+- **M37 — cold start and idle sweep: gate PASSED** (rows A–D;
+  [`docs/development/m37-gate.md`](../development/m37-gate.md)). Wake→chat
+  ready p50 5.93 s; `lifecycle started` 15 ms after session create; `/term`
+  round-trips on ocbox and hmbox; a live idle sweep stopped a past-due
+  agent. #509 merged but its live row is OWED.
+
+## Open after the phase
+
+- **M29** — owner-run completion rows (#400, #402, #405); the milestone
+  stays open.
+- **#537** — attribute the MaaS proxy's usage counts to the calling agent;
+  the known follow-up, not a release blocker.
+- **#571**, **#553**, **#546–#548** — chat/permission and console-next
+  follow-ups.
+- **M38** (upstream trackers, no execution slot): #393 / OpenShell #6212.
 
 ## 0.9.0 — the stable step
 
