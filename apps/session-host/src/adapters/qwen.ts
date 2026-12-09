@@ -18,4 +18,11 @@ import { OpenCodeAdapter } from './opencode.js';
 export class QwenAdapter extends OpenCodeAdapter {
   override readonly key = 'qcbox';
   override readonly canResume = true;
+
+  /** qwen starts in `auto` (a classifier approves shell commands, so the
+   *  console never sees a permission request); `default` is Ask Permissions,
+   *  the mode the M28 28.1 acceptance needs (#386). */
+  initialModeId(): string {
+    return 'default';
+  }
 }
