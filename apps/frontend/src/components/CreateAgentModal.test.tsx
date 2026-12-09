@@ -1,7 +1,7 @@
+import { type StubReply, stubApi } from '@agents-jukebox/client-logic/testing';
 import { HARNESS_NAMES } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { type StubReply, stubApi } from '../test/api';
 import { makeHarnessEntry, makeSharedVolumeSummary } from '../test/fixtures';
 import { CreateAgentModal } from './CreateAgentModal';
 

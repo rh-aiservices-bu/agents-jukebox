@@ -302,6 +302,13 @@ check_tmux() {
     printf '/dev/pts/ptmx missing; tmux windows cannot allocate a pty\n'
     rc=1
   fi
+  # #522 / spike S25 — the browser terminal's true-colour guarantee. The
+  # config is static (the live check runs tmux with -f /dev/null), so assert
+  # the shipped file carries the RGB terminal-features line.
+  if ! grep -q 'terminal-features.*RGB' /etc/tmux.conf 2>/dev/null; then
+    printf '/etc/tmux.conf is missing the RGB terminal-features line (#522)\n'
+    rc=1
+  fi
   if [ "$rc" -ne 0 ]; then
     return 1
   fi

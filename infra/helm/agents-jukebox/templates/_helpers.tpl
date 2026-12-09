@@ -32,6 +32,11 @@
 {{- printf "%s-prepull" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- /* #522 — console-next object name (the maasProxy truncation rule). */}}
+{{- define "agents-jukebox.consoleNext.fullname" -}}
+{{- printf "%s-console-next" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- /* #256 — the console PVC write boundary's object name. Both kinds are
        cluster-scoped, so the release namespace is part of the name: two
        releases in two namespaces must not collide. metadata.name is a DNS

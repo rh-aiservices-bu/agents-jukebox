@@ -1,10 +1,10 @@
 // #93 — the admin policy panel: read-only YAML, the confirm-gated Apply,
 // the verbatim prover verdict, the audit join display and the error mapping.
+
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type { AgentPolicyReport } from '@agents-jukebox/shared';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-
-import { stubApi } from '../test/api';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { AgentPolicyPanel } from './AgentPolicyPanel';
 

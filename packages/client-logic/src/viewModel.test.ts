@@ -1,12 +1,6 @@
 import type { SessionEvent, SessionFileEvent, SessionUsageEvent } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
-import {
-  lifecycleEvent,
-  messageEvent,
-  permissionEvent,
-  statusEvent,
-  toolEvent,
-} from '../test/stream';
+import { lifecycleEvent, messageEvent, permissionEvent, statusEvent, toolEvent } from './testing';
 import {
   type ChatMessageItem,
   type ChatToolItem,

@@ -755,3 +755,27 @@ route:
   # Raising maxAgents does not add to this sum (the budget bounds starts),
   # but neither knob is scaled automatically.
   timeoutSeconds: 130
+
+# console-next (#522, M36/S25) — a separate static image served on the console
+# Route's host at path /next. OFF by default: with enabled=false the chart
+# renders exactly the pre-change objects (the chart test asserts it). Removing
+# the demo = enabled=false + helm upgrade (or deleting the workspace, the
+# workflow and the three templates).
+consoleNext:
+  enabled: false
+  image:
+    # Built from apps/console-next/Containerfile (context = repo root).
+    repository: quay.io/rh-aiservices-bu/agents-jukebox-console-next
+    # Both required when enabled (always digest-pinned).
+    tag: ""
+    digest: ""
+  # REQUIRED when enabled: the console Route's host, verbatim
+  #   oc get route agents-jukebox -o jsonpath='{.spec.host}'
+  # A different host is cross-origin and breaks the session cookie and the
+  # Origin checks (docs/development/console-next-demo.md).
+  host: ""
+  # Optional existing ConfigMap mounted at /usr/share/nginx/html/next/themes/extra
+  # (the nginx-served /next/themes/extra/ path); its keys are theme files and
+  # may include index.json. Absent = built-ins only.
+  extraThemes: ""
+  resources: {}

@@ -17,6 +17,28 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   omp's `aiand` provider cannot resolve this deployment's MaaS publisher
   model id, so every live chat turn fails `prompt_failed` before a request;
   the catalog row stays terminal-only until the mapping is fixed.
+
+- feat(console-next): the second frontend (#522, M36/S25) — a React 19 +
+  Vite workspace served beside the console at `/next/` (no PatternFly; the
+  ADR-013 exemption is scoped to the workspace), two data themes with a
+  mechanical token lint and contrast check, the persistent sidebar with the
+  *By agent* / *Recent* grouping, chat on the live session API, a xterm 6
+  terminal with its own palette, Files on `uploads/` and `outputs/`, a
+  sandboxed HTML preview, the bundled examples gallery and the agent
+  settings surface. The PatternFly-free client logic moved to
+  `packages/client-logic` (both frontends import it; the classic chat and
+  terminal UI are frozen at parity). The harness base image ships
+  `/etc/tmux.conf` with `xterm*:RGB` for true colour; the chart gains the
+  off-by-default `consoleNext.*` block (one static Deployment, one Service,
+  one same-host `/next` Route) and
+  `.github/workflows/console-next-image.yml` builds and verifies the static
+  image. No backend or session-host change.
+- feat(ompbox): ompbox is chat-declared (#387, M28 28.1d) — omp speaks ACP
+  natively and the image's `ompbox-session` wrapper adds the model flag it
+  requires (`omp acp` alone answers an empty turn); the catalog row pins
+  `ompbox:18.12.2-48`, `sessionCommand ['/usr/local/bin/ompbox-session']`,
+  `sessionResume: true`. Wire record `logs/m28/387-wire/`.
+
 - feat(ompbox): the ompbox image carries the ACP session layer (#387,
   M28 28.1d) — omp is its own ACP server (`omp acp`), and a new
   `ompbox-session` wrapper execs `omp --allow-home --model

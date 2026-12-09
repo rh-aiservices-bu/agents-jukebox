@@ -1,0 +1,16 @@
+{{- if .Values.consoleNext.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agents-jukebox.consoleNext.fullname" . }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+  selector:
+    {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "console-next") | nindent 4 }}
+{{- end }}

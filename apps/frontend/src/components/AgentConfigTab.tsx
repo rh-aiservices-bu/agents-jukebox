@@ -6,6 +6,19 @@
  * itself). Sections render as direct `Stack` children in fixed order so
  * #111 can append its pending-requests list as one more sibling.
  */
+
+import {
+  getAgentConfig,
+  getAgentEffectivePolicy,
+  mapConfigError,
+  mapLifecycleError,
+  putAgentConfig,
+  recreateAgent,
+  UNEXPECTED_ERROR_MESSAGE,
+} from '@agents-jukebox/client-logic/agentApi';
+import { refresh } from '@agents-jukebox/client-logic/agentStore';
+import { validateEnvName, validateEnvValue } from '@agents-jukebox/client-logic/agentValidation';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type {
   AgentConfig,
   AgentDetail,
@@ -27,18 +40,6 @@ import {
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import { useEffect, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import {
-  getAgentConfig,
-  getAgentEffectivePolicy,
-  mapConfigError,
-  mapLifecycleError,
-  putAgentConfig,
-  recreateAgent,
-  UNEXPECTED_ERROR_MESSAGE,
-} from '../lib/agentApi';
-import { refresh } from '../lib/agentStore';
-import { validateEnvName, validateEnvValue } from '../lib/agentValidation';
-import { ApiError } from '../lib/api';
 import { AgentAllowedHostsSection } from './AgentAllowedHostsSection';
 import { AgentApprovedRulesSection } from './AgentApprovedRulesSection';
 import { AgentCredentialsSection } from './AgentCredentialsSection';

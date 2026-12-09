@@ -1,0 +1,217 @@
+name: Console-next image
+
+# Builds and pushes the console-next static image (#522, M36/S25) from
+# apps/console-next/Containerfile to quay.io/rh-aiservices-bu/agents-jukebox-console-next.
+# A separate image from the console: a console change alone never triggers
+# it, and a console-next change never touches the console image.
+#
+# Triggers:
+#   - push of a vX.Y.Z tag -> image tag X.Y.Z (release)
+#   - workflow_dispatch on a branch -> image tag <branch-slug>-<shortsha>
+#     (dev/cluster testing of work still on a branch)
+# Never pushes `latest`: every pull must name an explicit, reproducible tag.
+#
+# Secrets: QUAY_USERNAME/QUAY_PASSWORD (robot account, user-created, Write
+# on the quay repo) — the only secret this workflow uses.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cut a push mid-flight: a cancelled build-push can leave a
+  # half-written manifest on the registry.
+  cancel-in-progress: false
+
+env:
+  REGISTRY: quay.io
+  IMAGE: quay.io/rh-aiservices-bu/agents-jukebox-console-next
+
+jobs:
+  build:
+    name: Build and push
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check required secrets
+        env:
+          HAVE_QUAY: ${{ secrets.QUAY_USERNAME != '' && secrets.QUAY_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAVE_QUAY" != "true" ]; then
+            echo "::error::QUAY_USERNAME/QUAY_PASSWORD are not set. Create the robot-account repo secrets (CONTRIBUTING.md § Versioning) before running this workflow."
+            exit 1
+          fi
+
+      - name: Compute image tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT" = "push" ]; then
+            # The tags: glob above also matches a pre-release suffix like
+            # v1.2.3-rc1 — require an exact X.Y.Z release tag here.
+            if ! [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag '${REF_NAME}' is not a plain vX.Y.Z release tag."
+              exit 1
+            fi
+            tag="${REF_NAME#v}"
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            case "$REF" in
+              refs/heads/*) ;;
+              *)
+                echo "::error::workflow_dispatch must run on a branch (got '${REF}'); release tags build on tag push."
+                exit 1
+                ;;
+            esac
+            slug=$(printf '%s' "$REF_NAME" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9._-]+/-/g; s/^[-.]+//; s/-+$//' | cut -c1-100)
+            if [ -z "$slug" ]; then
+              echo "::error::Branch name '${REF_NAME}' produced an empty slug."
+              exit 1
+            fi
+            tag="${slug}-${SHA:0:7}"
+          else
+            echo "::error::Unsupported event '${EVENT}'."
+            exit 1
+          fi
+
+          if [ "$tag" = "latest" ]; then
+            echo "::error::Computed tag is 'latest' — refusing to push it."
+            exit 1
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE}:${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Quay.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Generate image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=${{ steps.tag.outputs.tag }}
+          flavor: |
+            latest=false
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/console-next/Containerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=console-next-image
+          cache-to: type=gha,mode=max,scope=console-next-image
+
+      # Runs after the push (the tag is already public): a failure here
+      # marks the run red and the summary below says DO NOT DEPLOY.
+      - name: Verify the static image
+        id: verify
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull "${IMAGE}@${DIGEST}"
+
+          # The static tree is checked first; then the image history/config,
+          # as the console workflow does: a token baked into a layer or the
+          # image Env/Labels is invisible to a filesystem grep of the final
+          # tree (e.g. a builder stage leftover that a later layer deletes).
+          docker run --rm --entrypoint sh "${IMAGE}@${DIGEST}" -c 'test -s /usr/share/nginx/html/next/index.html && test -s /usr/share/nginx/html/next/sandbox.html && grep -q "/next/assets/" /usr/share/nginx/html/next/index.html && ! grep -rqs _authToken /usr/share/nginx/html'
+
+          evidence="$(docker history --no-trunc --format '{{.CreatedBy}}' "${IMAGE}@${DIGEST}")"
+          evidence="${evidence}
+          $(docker image inspect "${IMAGE}@${DIGEST}" --format '{{json .Config.Env}} {{json .Config.Labels}} {{json .Config.Cmd}}')"
+
+          if printf '%s' "$evidence" | grep -q '_authToken'; then
+            echo "::error::_authToken found in image history/config — DO NOT DEPLOY ${REF}."
+            exit 1
+          fi
+
+      - name: Job summary
+        if: always()
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          COMMIT: ${{ github.sha }}
+          TRIGGER: ${{ github.event_name }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DIGEST" ]; then
+            echo "Console-next image build failed before a digest was produced; see the failed step above." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "Digest: ${IMAGE}@${DIGEST}"
+
+          if [ "$VERIFY_OUTCOME" != "success" ]; then
+            {
+              echo "## Console-next image — DO NOT DEPLOY"
+              echo
+              echo "The post-push static-image check failed on this image. It is"
+              echo "already pushed and public, but must not be deployed until"
+              echo "re-verified."
+              echo
+              echo "| | |"
+              echo "|---|---|"
+              echo "| Tag | \`${TAG}\` |"
+              echo "| Digest | \`${DIGEST}\` |"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "## Console-next image"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Pinned ref | \`${REF}@${DIGEST}\` |"
+            echo "| Commit | \`${COMMIT}\` |"
+            echo "| Trigger | \`${TRIGGER}\` |"
+            echo
+            echo '```sh'
+            echo "helm upgrade --install agents-jukebox infra/helm/agents-jukebox --set console.image.tag=<console tag> --set consoleNext.enabled=true --set consoleNext.image.tag=${TAG} --set consoleNext.image.digest=${DIGEST} --set consoleNext.host=<console route host>"
+            echo '```'
+            echo
+            echo "Verify the deployed pod's \`imageID\` equals \`${IMAGE}@${DIGEST}\`."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -5,6 +5,18 @@
  * (MenuToggle-driven popup).
  */
 
+import {
+  type AgentFormErrors,
+  createAgent,
+  listSharedVolumes,
+  mapAgentFormError,
+} from '@agents-jukebox/client-logic/agentApi';
+import {
+  HARNESS_REQUIRED,
+  validateAgentDescription,
+  validateAgentName,
+} from '@agents-jukebox/client-logic/agentValidation';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { AgentDetail, HarnessCatalogEntry, SharedVolumeSummary } from '@agents-jukebox/shared';
 import { HARNESS_CLI, type Harness } from '@agents-jukebox/shared';
 import {
@@ -29,18 +41,6 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { listEnabledHarnesses } from '../lib/adminApi';
-import {
-  type AgentFormErrors,
-  createAgent,
-  listSharedVolumes,
-  mapAgentFormError,
-} from '../lib/agentApi';
-import {
-  HARNESS_REQUIRED,
-  validateAgentDescription,
-  validateAgentName,
-} from '../lib/agentValidation';
-import { ApiError } from '../lib/api';
 import { AgentIdentityFields } from './AgentIdentityFields';
 
 export interface CreateAgentModalProps {

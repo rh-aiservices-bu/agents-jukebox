@@ -1,0 +1,6 @@
+{
+  "themes": [
+    { "id": "redhat", "name": "Red Hat", "file": "themes/redhat.json" },
+    { "id": "daylight", "name": "Daylight", "file": "themes/daylight.json" }
+  ]
+}

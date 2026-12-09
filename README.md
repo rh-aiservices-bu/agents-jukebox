@@ -69,12 +69,19 @@ provider profiles — is
 - [`docs/project/overall-plan.md`](docs/project/overall-plan.md) — the
   roadmap, and [`docs/project/status.md`](docs/project/status.md) — where
   the project is right now.
+- [`docs/development/console-next-demo.md`](docs/development/console-next-demo.md)
+  — the optional console-next frontend: build, the `consoleNext.*` chart
+  block and the owner-run live gate.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — how to work here (quality gate,
   branches, releases), and [`CHANGELOG.md`](CHANGELOG.md) — what changed.
 
 ## Repository layout
 
 - `apps/frontend` — React 19 + PatternFly 6 + Vite SPA.
+- `apps/console-next` — the optional second frontend (#522): React 19 +
+  Vite, no PatternFly, served at `/next/` from its own static image.
+- `packages/client-logic` — the PatternFly-free client logic both
+  frontends import.
 - `apps/backend` — Fastify 5 backend with `@ai-openshell/sdk` and `pg`.
 - `packages/shared` — agent, harness and configuration types shared by both
   apps.

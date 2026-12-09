@@ -488,7 +488,9 @@ weakness is that the chat/terminal UI is a rewrite, not a restyle.
 
 No console-next image is deployed, and this run's assignment barred
 cluster commands, so the live comparison was not run. It is not simulated
-here. The commissioned row must compare the two frontends on the same
+here. The implementation now exists (branch `feat/522-console-next`) with
+its runbook in `docs/development/console-next-demo.md`; the rows there are
+owner-run and still OWED. The commissioned row must compare the two frontends on the same
 agents and record: chat stream and reconnect states on a real `ocbox`
 session, terminal rendering and input on Claude Code and Oh My Pi, the
 data-analysis journey from the gallery through upload, chat and HTML
@@ -533,6 +535,27 @@ pieces that pay for themselves into the classic console: the session
 sidebar/grouping, the Files+Preview dock, and the examples gallery.
 Do not lift the theme mechanism into the classic console as a cheap
 win: that is a PatternFly replacement, not a component addition.
+
+## Implementation record (2026-12-09)
+
+The adopt-with-changes condition was implemented in full on
+`feat/522-console-next`:
+
+- **Condition 1 shipped:** the eight PatternFly-free modules and their six
+  suites moved (with `git mv`) into `packages/client-logic`
+  (`@agents-jukebox/client-logic`, subpath exports, consumed through
+  `dist/`); the classic console imports the package and its suite stays
+  green. `apps/frontend/AGENTS.md` and `packages/client-logic/AGENTS.md`
+  record the rule.
+- **Condition 2 declared:** the classic chat and terminal are frozen at
+  parity (`apps/frontend/AGENTS.md`). New chat/terminal UX lands in
+  `apps/console-next/` only.
+- **Condition 3 OWED:** the live gate has not been run. The static image
+  (`apps/console-next/Containerfile`), the off-by-default `consoleNext.*`
+  chart block with three gated templates, the same-host `/next` Route, the
+  image workflow and the chart test all exist; no container runtime was
+  available in the implementation environment, so the image build, the
+  deploy and the browser rows wait for the owner.
 
 ## Maintenance cost
 
@@ -674,7 +697,9 @@ The owner's 2026-12-08 decision exempts `apps/console-next/` **for the
 duration of this spike**; `apps/frontend` keeps every existing rule and
 ADR-013 is not amended unless the spike is adopted. The exemption is
 scoped to the new workspace and its own `AGENTS.md`; it does not license
-PatternFly-free code in the classic console.
+PatternFly-free code in the classic console. The implementation carries
+that exemption verbatim in `apps/console-next/AGENTS.md`; ADR-013 and the
+root `AGENTS.md` are unchanged.
 
 The replacement rule is stricter in the one place that matters: no
 colour, font or radius outside the theme data. The prototype's lint

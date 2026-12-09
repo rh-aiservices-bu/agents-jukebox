@@ -1,8 +1,8 @@
+import { POLL_INTERVAL_MS } from '@agents-jukebox/client-logic/agentStore';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { POLL_INTERVAL_MS } from '../lib/agentStore';
-import { stubApi } from '../test/api';
 import {
   AGENT_ADMIN_VIEW,
   AGENT_OWNED,
@@ -247,7 +247,7 @@ describe('Agents page', () => {
       status: 500,
       body: { error: { code: 'internal', message: 'flaky' } },
     };
-    const { refresh } = await import('../lib/agentStore');
+    const { refresh } = await import('@agents-jukebox/client-logic/agentStore');
     await act(async () => {
       await refresh();
     });
@@ -357,7 +357,7 @@ describe('Agents page', () => {
       status: 200,
       body: { agents: [{ ...owned, status: 'running' }], total: 1, truncated: false },
     };
-    const { refresh } = await import('../lib/agentStore');
+    const { refresh } = await import('@agents-jukebox/client-logic/agentStore');
     await act(async () => {
       await refresh();
     });
@@ -527,7 +527,7 @@ describe('Agents page', () => {
       status: 200,
       body: { agents: [{ ...owned, presence: makePresence() }], total: 1, truncated: false },
     };
-    const { refresh } = await import('../lib/agentStore');
+    const { refresh } = await import('@agents-jukebox/client-logic/agentStore');
     await act(async () => {
       await refresh();
     });
@@ -557,7 +557,7 @@ describe('Agents page', () => {
       status: 200,
       body: { agents: [blocked], total: 1, truncated: false },
     };
-    const { refresh } = await import('../lib/agentStore');
+    const { refresh } = await import('@agents-jukebox/client-logic/agentStore');
     await act(async () => {
       await refresh();
     });

@@ -1,11 +1,12 @@
 // #369 — the offering setup page: the missing list, the shared credential
 // form (connection id as its read-only name), the start action and the
 // stopped "Finish later" path. The value never echoes (invariant 3).
+
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type { AgentDetail, AgentOfferingRelease } from '@agents-jukebox/shared';
 import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { stubApi } from '../test/api';
 import { anonymousApi, authenticatedApi, ME_USER, makeAgent } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { SETUP_PENDING_MAX_POLLS, SETUP_PENDING_POLL_MS } from './AgentSetup';

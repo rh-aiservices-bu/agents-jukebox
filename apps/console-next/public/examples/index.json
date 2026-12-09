@@ -1,0 +1,10 @@
+{
+  "examples": [
+    {
+      "id": "data-analysis",
+      "name": "Data Analysis",
+      "summary": "Profile a CSV, answer questions with computed numbers and write a report with a chart in outputs/.",
+      "file": "examples/data-analysis/agent.yaml"
+    }
+  ]
+}
