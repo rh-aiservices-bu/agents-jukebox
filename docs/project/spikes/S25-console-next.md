@@ -1,8 +1,11 @@
 # Spike S25 — console-next: a second, themeable, chat-first frontend
 
-Status: **recorded 2026-12-08 (M36 spike)** — design audit and throwaway
-prototype complete; the live comparison on real agents is OWED (reason in
-[What remains OWED](#what-remains-owed)). The pre-run question, gated
+Status: **recorded 2026-12-08; live rows run 2026-12-09 (M36 closed)** —
+design audit, throwaway prototype and the implementation are complete, and
+the live comparison ran on `aj-dev` against the deployed console-next image
+`sha256:d6827b10…c5b87`. The rows it passed and the few that stay OWED are
+in [Live rows (2026-12-09)](#live-rows-2026-12-09) and
+[What remains OWED](#what-remains-owed). The pre-run question, gated
 assumption, method and success criteria below were committed before the
 prototype was built; findings, verdict and follow-ups follow.
 
@@ -128,7 +131,7 @@ timeboxed run; this spike builds no workspace, no image and no chart.
 | Throwaway prototype | Static page under `/tmp/s25-console-next/`, no repository workspace, no dependency: one DOM, theme files applied as CSS custom properties, grouping switch, workspace, Files/Preview dock, terminal sample | [Prototype artifacts](#prototype-artifacts-and-reproducibility) |
 | Browser run | Chromium at 1440x900 and 1024x768: Red Hat and Daylight switching, third theme mounted after boot, grouping (*By agent* / *Recent*), stopped and running agents, drop-to-wake, message-to-wake, Files/Preview, hostile-HTML probe, keyboard check | measurements below |
 | Theme checks | A token lint (no colour/font/pixel-radius literals outside theme data; every used token supplied) and a text-pair contrast check, both run; the lint was proven to fail on an injected violation | [Finding 5](#5-theme-as-data-works-the-token-contract-needs-textfill-roles) |
-| Not run | Live agents, the same-host path Route on a real router, Helm rendering, the image build, `tmux info`, real Keycloak round trip, the examples gallery through the real route (code judgement only), real uploads/downloads, Firefox/Safari | [What remains OWED](#what-remains-owed) |
+| Not run in this pass | Live agents, the same-host path Route on a real router, Helm rendering, the image build, `tmux info`, real Keycloak round trip, the examples gallery through the real route (code judgement only), real uploads/downloads, Firefox/Safari — run later in the 2026-12-09 live pass except the OWED subset | [Live rows](#live-rows-2026-12-09), [What remains OWED](#what-remains-owed) |
 
 The prototype is deliberately not product code: it has no backend calls
 except a stub `/api/auth/me` used to test the origin boundary, no real
@@ -489,15 +492,14 @@ weakness is that the chat/terminal UI is a rewrite, not a restyle.
 No console-next image is deployed, and this run's assignment barred
 cluster commands, so the live comparison was not run. It is not simulated
 here. The implementation now exists (branch `feat/522-console-next`) with
-its runbook in `docs/development/console-next-demo.md`; the rows there are
-owner-run and still OWED. The commissioned row must compare the two frontends on the same
-agents and record: chat stream and reconnect states on a real `ocbox`
-session, terminal rendering and input on Claude Code and Oh My Pi, the
-data-analysis journey from the gallery through upload, chat and HTML
-preview, drop-to-wake and message-to-wake, both themes and the
-independent terminal mode, and the hostile-HTML test against the real
-API. Until that row passes, the verdict below is conditional. The reason
-is recorded in [What remains OWED](#what-remains-owed).
+its runbook in `docs/development/console-next-demo.md`. The commissioned
+rows ran on 2026-12-09 (see [Live rows](#live-rows-2026-12-09)): chat,
+permissions, terminal palette, Files, the hostile-HTML preview, both
+themes and the classic-console comparison on real agents. Rows still
+OWED (Helm on a cluster, true colour, ghostty-web, Firefox/Safari, large
+files, the gallery click-through, the theme ConfigMap) are recorded in
+[What remains OWED](#what-remains-owed); the verdict below applies to the
+surfaces the live rows exercised.
 
 ## Verdict
 
@@ -567,42 +569,66 @@ The adopt-with-changes condition was implemented in full on
 | Themes | Two data files (3.9 kB) plus the lint/contrast checks; new themes are data-only |
 | Ongoing | If the classic chat freezes: one UI to evolve, shared logic changed once. If it does not: every chat/session UX change lands twice. This is the decision point, not the image build. |
 
+## Live rows (2026-12-09)
+
+Run on `aj-dev` against the implemented frontend, served on the console
+Route at `/next/`, image `sha256:d6827b10…c5b87` built from `dev`. Agents:
+`b-522-live` (hmbox 0.19.0-38, chat + files) and `b-m33-firsttask` (ocbox
+1.19.3-21, terminal). Evidence tables and screenshots in the issue's closure
+comment and `logs/522-next/`; no message text, file name or credential is
+reproduced here.
+
+| Row | Result |
+|---|---|
+| Two themes, one DOM | **PASS** — `data-theme` and body background flip (`rgb(21,21,21)` ↔ `rgb(242,242,242)`), layout identical (288 px sidebar, 1077 px main), 410 sampled text nodes none below the contrast floor, choice persisted across reload |
+| Chat + permission | **PASS** — the card offered exactly `allow_once`/`deny` (no permanent allow); decided 5.0 s after the request, turn continued and ended 8.1 s after send, composer usable, the written file appeared in `outputs/` |
+| Terminal palette | **PASS** — Dark→Light→Dark on the viewport: background `rgb(21,21,21)`→`rgb(255,255,255)`→`rgb(21,21,21)`; mean canvas luminance 28.17→46.54→28.13, 14.1 % of the region's pixels changed, scrollback intact. The `/term` bridge's idle close is the backend's existing #122 behaviour ("session preserved in tmux", reconnect restores the frame) |
+| Files | **PASS** — upload 14 B listed under `uploads/`, download 24 B byte-identical; opening the pane started or stopped nothing |
+| Hostile-HTML preview | **PASS** — `sandbox="allow-scripts"` frame on `/next/sandbox.html` with `default-src 'none'`: opaque origin, `/api/auth/me` fetch fails, cookie unreadable, top window not navigated; the blocked-external notice appears for a document that references an external origin |
+| Classic console unchanged | **PASS** — `/` list and agent chat render normally; no console errors on either frontend |
+| Live comparison | **PASS** — `/next` gains session deep links, the grouped cross-agent sidebar, an in-workspace session switcher, the Files/Preview dock and inline decision cards; remaining gaps vs classic: per-message timestamps, an Idle chip, pending network requests only in agent Settings, and the home Approvals count is not a list |
+| Same-host path Route | **PASS** — `/next` answers `301` to `/next/`, `/next/` and `/next/healthz` answer `200`, on the console host over edge TLS |
+| Image build | **PASS** — `.github/workflows/console-next-image.yml` published the digest above from `dev`; deployed on the cluster |
+| Login round trip | **PASS** — the sign-in popup plus `/api/auth/me` polling completes a real Keycloak round trip and returns to `/next/` |
+
+Three defects surfaced live and were fixed before M36 closed (PR #566):
+
+- the terminal palette changed the surrounding surface but left the canvas
+  dark (the WebGL atlas was stale — the engine now drops it and refreshes
+  the viewport in place);
+- the preview's blocked-external notice never appeared: the shell fills the
+  frame with `document.write`, which drops the window listeners registered
+  before it, so its CSP listener could not fire (the notice is now decided
+  from the document source; the dead listener is gone);
+- a permission decided after its turn ended made the session host emit
+  `status working`, leaving both frontends showing a turn that never ended
+  (the host now reports `working` only while it holds an open turn; the
+  live row for that fix is OWED until the next session-host image).
+
 ## What remains OWED
 
-Every row below was deliberately not run in this spike; this run's
-assignment barred cluster commands and the worktree has no deployed
-image. None of them is a fabricated result.
+The rows below were not run in either pass; none of them is a fabricated
+result.
 
-- **Live comparison on real agents.** No console-next image is deployed
-  and no cluster command was allowed. A live run must compare the two
-  frontends on the same agent, not just the prototype.
-- **The same-host path Route on a real OpenShift router.** Same host,
-  two paths, edge TLS and HSTS; the router's path matching is documented
-  behavior but unverified here.
-- **Helm rendering.** `consoleNext.enabled=false` byte-identical and
-  `true` render with the three templates; no Helm command was allowed.
-- **Image build.** Containerfile, non-root nginx, base path, headers,
-  health check, image size and scan; no build in this run.
-- **True colour in a running agent.** `tmux info | grep -E "RGB|Tc"`
-  and `tmux show-options -s terminal-features`; the desk evidence points
-  to a missing RGB feature, but the image's terminfo and the client
-  `TERM` are not pinned in the repo.
-- **Terminal engine comparison on harness TUIs.** Claude Code and Oh My
-  Pi screens, input latency, resize, copy/paste, scrollback, bundle size,
-  for xterm 6 with addons and for ghostty-web; both need live agents.
-- **Login round trip with Keycloak.** The popup workaround and the
-  one-branch console fix are assessed from code; no real login was run.
-- **Browser coverage.** The prototype ran in Chromium only; Firefox and
-  Safari, font loading and `document.write` behavior there are OWED.
-- **Preview with large files.** The 5 MiB cap, CSV table rendering,
-  Markdown and images were prototyped with small fixtures; the limits,
-  abort behavior and a real report are OWED.
-- **Examples gallery and real file transfers.** The from-offering route
-  and the tracked example document were read, not exercised; real
-  uploads, downloads and the gallery journey need a live agent.
+- **Helm rendering on a cluster.** The chart templates are covered by the
+  repository's helm tests, and the live deployment used `kubectl set image`
+  (chart drift, reconciled by the next release deploy). A chart install
+  with `consoleNext.enabled=true` is owner-run and OWED.
+- **True colour in a running agent.** The harness base image ships
+  `xterm*:RGB`, but `tmux info | grep -E "RGB|Tc"` was not measured on a
+  live agent in this pass.
+- **The ghostty-web engine comparison.** The live terminal rows used xterm 6
+  with its addons; ghostty-web remains desk-assessed behind the engine seam.
+- **Firefox and Safari.** The live rows ran in Chromium only; font loading
+  and `document.write` behaviour there are untested.
+- **Preview with large files.** The 5 MiB cap, the CSV row/column caps and
+  abort behaviour were exercised with small fixtures only.
+- **Examples gallery journey.** The from-offering route was exercised
+  through the API; clicking through the bundled gallery is OWED.
 - **Theme ConfigMap mount.** The chart's `extraThemes` mount and the
-  `themes/extra/index.json` merge on a cluster are OWED; the prototype
-  proved the merge from a second directory.
+  `themes/extra/index.json` merge on a cluster are OWED.
+- **Session-host status-guard live row.** Covered by a host test; it rides
+  the next session-host image build (harness lane workflow).
 
 ## Follow-up issue drafts
 
