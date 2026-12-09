@@ -395,11 +395,20 @@ describe('#113 app upgrade — authentication', () => {
     expect(upstream.connections).toBe(0);
   });
 
+  it('a non-owner admin is refused with a raw 403 before any upstream dial (#581)', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({ upstreamPort: upstream.port });
+    const response = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, TEST_ADMIN) }));
+    expect(response.statusLine).toBe('HTTP/1.1 403 Forbidden');
+    expect(JSON.parse(response.body)).toEqual({ error: { code: 'admin_metadata_only' } });
+    expect(upstream.connections).toBe(0);
+  });
+
   it.each([
     ['owner', OWNER],
     ['shared user', SHARED_USER],
     ['shared group member', GROUP_MEMBER],
-    ['admin', TEST_ADMIN],
   ] as const)('a %s upgrades to 101 and round-trips a frame', async (_label, user) => {
     const upstream = await startWsUpstream();
     wsUpstreams.push(upstream);
@@ -726,7 +735,7 @@ describe('#113 app upgrade — socket caps', () => {
     next.close();
   });
 
-  it('per-user cap binds non-admins; admins are exempt from it only', async () => {
+  it('the per-user cap binds every admitted attach', async () => {
     const upstream = await startWsUpstream();
     wsUpstreams.push(upstream);
     const { app, port } = await makeUpgradeApp({
@@ -739,10 +748,7 @@ describe('#113 app upgrade — socket caps', () => {
     const sameUser = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, OWNER) }));
     expect(sameUser.statusLine).toBe('HTTP/1.1 503 Service Unavailable');
     expect(JSON.parse(sameUser.body)).toEqual({ error: { code: 'app_limit_reached' } });
-    const admin = await connect(port, { cookie: cookieFor(app, TEST_ADMIN) });
-    expect(admin.readyState).toBe(WebSocket.OPEN);
     first.close();
-    admin.close();
   });
 
   it('a concurrent burst cannot exceed the per-agent cap (slot reserved before the handshake)', async () => {

@@ -51,7 +51,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 import { type WebSocket, WebSocketServer } from 'ws';
 import type { HarnessStore } from '../admin/store.js';
-import { decideAgentAccess } from '../agents/access.js';
+import { contentDeniedFor, decideAgentAccess } from '../agents/access.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import type { TermTicket, TicketStore } from '../auth/tickets.js';
@@ -366,6 +366,12 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         rejectUpgrade(socket, 404, 'agent_not_found');
         return;
       }
+      // #581 — the terminal is content; a non-owner administrator is
+      // metadata-only. A raw 403 before the connection caps and the upgrade.
+      if (contentDeniedFor(lookup.role)) {
+        rejectUpgrade(socket, 403, 'admin_metadata_only');
+        return;
+      }
       // The client may have reset during the await above.
       if (socket.destroyed || !socket.writable) {
         socket.destroy();
@@ -380,12 +386,13 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         rejectUpgrade(socket, 503, 'terminal_limit_reached');
         return;
       }
-      if (!consumed.principal.admin) {
-        const subSet = socketsBySub.get(consumed.principal.sub);
-        if (subSet !== undefined && subSet.size >= config.termMaxSocketsPerUser) {
-          rejectUpgrade(socket, 503, 'terminal_limit_reached');
-          return;
-        }
+      // #581 — no administrator reaches this point (the content boundary
+      // refuses them above), so the former admin exemption from the per-user
+      // bound has no reachable caller: the bound applies to every attach.
+      const subSet = socketsBySub.get(consumed.principal.sub);
+      if (subSet !== undefined && subSet.size >= config.termMaxSocketsPerUser) {
+        rejectUpgrade(socket, 503, 'terminal_limit_reached');
+        return;
       }
       const target = agentTarget(lookup.agent, agents.runtime, agents.harnessStore, app.log);
       wss.handleUpgrade(req, socket, head, (ws) => {

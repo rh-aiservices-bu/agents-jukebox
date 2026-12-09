@@ -16,8 +16,10 @@ import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import {
+  ADMIN_METADATA_ONLY,
   AGENT_NOT_RUNNING,
   agentError,
+  contentDeniedFor,
   decideAgentAccess,
   type LoadAgentForUser,
 } from '../agents/access.js';
@@ -214,6 +216,12 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         reply.code(lookup.status).send(lookup.body);
         return;
       }
+      // #581 — the proxied harness UI is content; a non-owner administrator
+      // is metadata-only, like the session API and the terminal.
+      if (contentDeniedFor(lookup.role)) {
+        reply.code(403).send(ADMIN_METADATA_ONLY);
+        return;
+      }
       agentId = lookup.agent.id;
       // Reserve BEFORE the exposure decision (released in `finally`): a cold
       // decision cache must not fan out one gateway resolution per concurrent
@@ -338,6 +346,11 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         rejectUpgrade(socket, 404, 'agent_not_found');
         return;
       }
+      // #581 — same content boundary on the app socket.
+      if (contentDeniedFor(lookup.role)) {
+        rejectUpgrade(socket, 403, 'admin_metadata_only');
+        return;
+      }
       // The client may have reset during the await above.
       if (socket.destroyed || !socket.writable) {
         socket.destroy();
@@ -352,7 +365,9 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         rejectUpgrade(socket, 503, APP_LIMIT_REACHED.error.code);
         return;
       }
-      if (!principal.admin) {
+      // #581 — an administrator never reaches this point (refused above), so
+      // the per-user app-socket bound applies to every attach.
+      {
         const subSet = socketsBySub.get(principal.sub);
         const subPending = pendingBySub.get(principal.sub) ?? 0;
         if ((subSet?.size ?? 0) + subPending >= appProxy.maxSocketsPerUser) {

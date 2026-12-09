@@ -211,10 +211,14 @@ admin_metadata_only` (#355).
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
 ("operable" per the ADR-011 amendment below): owner, shared and admin
 callers may all trigger them, recreate included.
-`POST /api/agents/:id/term/ticket` is also `requireOwner: false` (#81):
-opening a terminal is an operable action, not a management one. See the
-[ADR-011 amendment](adrs/ADR-011-users-ownership-sharing-admin.md) for
-why.
+**Since #581 the content boundary covers the terminal and the proxied
+app too.** A terminal is a shell in the sandbox and `/apps` proxies the
+harness UI — both are content, not operation. `POST
+/api/agents/:id/term/ticket` and `/apps/:agentId/*` (HTTP and websocket)
+answer a non-owner administrator `403 admin_metadata_only`, while the
+owner and every shared principal keep them. The [ADR-011
+amendment](adrs/ADR-011-users-ownership-sharing-admin.md) records why the #81
+"operable" reading stopped at the ticket.
 
 The kept-volume routes (#143) are NOT by-agent routes: `GET
 /api/kept-volumes` is caller-scoped (any session, the caller's own ledger
@@ -1853,8 +1857,10 @@ and
 
 ### `POST /api/agents/:id/term/ticket`
 
-Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`
-(#81) — opening a terminal is an operable action, not a management one.
+Who: owner or a shared principal. `loadAgentForUser(req, id, { requireOwner: false })`
+(#81) lets a shared caller mint, but a **non-owner administrator is refused
+`403 admin_metadata_only`** before the runtime probe (#581: the terminal is
+content, and an administrator never reads content).
 
 Mints a single-use, 30 s ticket bound to this agent id and the caller's
 principal snapshot (`sub`, groups, admin flag at mint time), for the
@@ -2934,9 +2940,10 @@ query. The session cookie is required (a document navigation — GET/HEAD with
 `Sec-Fetch-Mode: navigate`, or no such header with `Accept: text/html` —
 answers `302` to `/api/auth/login` instead of the 401 JSON); unsafe methods
 need the same Origin rule as `/api`; authorization is the agent matrix
-(owner/shared/admin served, a stranger gets `404 agent_not_found`, a
-malformed or empty id `404 route_not_found` on both legs — the HTTP and
-upgrade paths share one parser). Decisions, in order: the per-agent
+(owner and shared served; a **non-owner administrator gets `403
+admin_metadata_only`** — the proxied UI is content (#581); a stranger gets
+`404 agent_not_found`, a malformed or empty id `404 route_not_found` on both
+legs — the HTTP and upgrade paths share one parser). Decisions, in order: the per-agent
 in-flight cap is **reserved first** → `429 rate_limited`
 (`retry-after: 1`), so a cold burst cannot fan out the decision; then no
 exposure declared → `404 app_not_found`; the cached status sweep not
