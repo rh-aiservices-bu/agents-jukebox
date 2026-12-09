@@ -16,8 +16,10 @@ import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import {
+  ADMIN_METADATA_ONLY,
   AGENT_NOT_RUNNING,
   agentError,
+  contentDeniedFor,
   decideAgentAccess,
   type LoadAgentForUser,
 } from '../agents/access.js';
@@ -134,19 +136,15 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
     }
   }
 
-  function reserveSocketSlot(agentId: string, sub: string, admin: boolean): () => void {
+  function reserveSocketSlot(agentId: string, sub: string): () => void {
     pendingByAgent.set(agentId, (pendingByAgent.get(agentId) ?? 0) + 1);
-    if (!admin) {
-      pendingBySub.set(sub, (pendingBySub.get(sub) ?? 0) + 1);
-    }
+    pendingBySub.set(sub, (pendingBySub.get(sub) ?? 0) + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true;
       unreserve(pendingByAgent, agentId);
-      if (!admin) {
-        unreserve(pendingBySub, sub);
-      }
+      unreserve(pendingBySub, sub);
     };
   }
 
@@ -212,6 +210,12 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
       const lookup = await deps.loadAgentForUser(req, target.agentId, { requireOwner: false });
       if (!lookup.ok) {
         reply.code(lookup.status).send(lookup.body);
+        return;
+      }
+      // #581 — the proxied harness UI is content; a non-owner administrator
+      // is metadata-only, like the session API and the terminal.
+      if (contentDeniedFor(lookup.role)) {
+        reply.code(403).send(ADMIN_METADATA_ONLY);
         return;
       }
       agentId = lookup.agent.id;
@@ -338,6 +342,11 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         rejectUpgrade(socket, 404, 'agent_not_found');
         return;
       }
+      // #581 — same content boundary on the app socket.
+      if (contentDeniedFor(lookup.role)) {
+        rejectUpgrade(socket, 403, 'admin_metadata_only');
+        return;
+      }
       // The client may have reset during the await above.
       if (socket.destroyed || !socket.writable) {
         socket.destroy();
@@ -352,7 +361,9 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         rejectUpgrade(socket, 503, APP_LIMIT_REACHED.error.code);
         return;
       }
-      if (!principal.admin) {
+      // #581 — an administrator never reaches this point (refused above), so
+      // the per-user app-socket bound applies to every attach.
+      {
         const subSet = socketsBySub.get(principal.sub);
         const subPending = pendingBySub.get(principal.sub) ?? 0;
         if ((subSet?.size ?? 0) + subPending >= appProxy.maxSocketsPerUser) {
@@ -360,7 +371,7 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
           return;
         }
       }
-      releaseSlot = reserveSocketSlot(lookup.agent.id, principal.sub, principal.admin);
+      releaseSlot = reserveSocketSlot(lookup.agent.id, principal.sub);
       socket.once('close', releaseSlot);
       // 5. The same exposure decision as the HTTP path (raw rejection: a
       // stopped agent reconnecting an open tab sees the console's 409, not

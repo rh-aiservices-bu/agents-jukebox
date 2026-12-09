@@ -406,3 +406,42 @@ on every request. The cookie matrix above is unchanged: the channel's own
 routes are `requireOwner` agent routes, so an administrator passes them as
 on every other agent route, while the service claim re-decides the code's
 agent owner with `admin: false`.
+
+## Amendment 2026-12-09 (#581) — an administrator never reads agent content
+
+The #355 decision (D1) made a non-owner administrator metadata-only on the
+session API. The owner reviewed the resulting split on 2026-12-09 and found
+two content doors still open: the #81 amendment treats a **terminal** as
+"operable", and the #113 decision serves `/apps`. A terminal is a shell in
+the sandbox and `/apps` proxies the harness UI; both expose content by the
+reading #355 used. The rule is now one rule:
+
+- **Operating, never content.** A non-owner administrator keeps start,
+  stop, recreate, keep-running, configuration, credentials, effective
+  policy, network decisions, sharing visibility and session **metadata**
+  (the list and each `SessionSummary`). Every content surface refuses them
+  with `403 admin_metadata_only`: session events/stream/messages/files/
+  memory/permissions (unchanged), `GET /api/agents/:id/save-points` (its
+  tags and file counts are the owner's own content — the #381
+  metadata ruling is narrowed), plus `POST /api/agents/:id/term/ticket`,
+  the `/term/:agentId` upgrade (a raw pre-handshake 403) and
+  `/apps/:agentId/*` on both legs (HTTP 403 and a raw upgrade 403).
+- **One predicate.** `contentDeniedFor(role)` in
+  `apps/backend/src/agents/access.ts` is the single spelling; the role
+  matrix itself is unchanged (an admin who is also shared still resolves to
+  `admin`).
+- **What this supersedes.** The sentence in the #81 amendment above that
+  lets "owner, shared and admin callers" open a terminal, and the #113
+  amendment's "owner, shared user/group and admin are served" for `/apps`;
+  both are amended, not deleted, so the record shows what changed and why.
+- **The terminal caps lose their admin exemption.** With no administrator
+  admitted, the per-user socket exemption had no reachable caller and is
+  removed; the per-agent cap is unchanged. The two frontends stop
+  offering Chat, Terminal and Open app for a non-owner admin, with a note —
+  the backend remains the gate (invariant 8).
+
+Why not the other direction (grant admins every content surface): the
+owner's 2026-12-09 decision keeps conversation content owner/shared only,
+consistent with D1 and with the M29 "never read someone else's
+conversation" stance; an administrator who needs to read an agent's
+conversation must be given a share or the ownership.

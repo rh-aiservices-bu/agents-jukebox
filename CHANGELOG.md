@@ -224,6 +224,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- change(auth): an administrator never reads agent content (#581) — a
+  non-owner administrator keeps every operating surface (start/stop/
+  recreate, keep-running, config, credentials, policy, network decisions)
+  and session metadata, while the two remaining content doors now refuse
+  them like the session API already did: `POST …/term/ticket`, the
+  `/term/:agentId` upgrade and `/apps/:agentId/*` (HTTP and websocket)
+  answer `403 admin_metadata_only`; `GET …/save-points` joins them (its tags
+  and file counts are content, narrowing the #381 metadata ruling). One predicate,
+  `contentDeniedFor(role)`, spells the rule; the terminal's per-user socket
+  exemption had no reachable caller and is removed. The classic console and
+  console-next stop offering Chat/Terminal/Open app to a non-owner admin
+  (backend remains the gate). ADR-011 amendment 2026-12-09 records it;
+  supersedes the #81 (#term) and #113 (`/apps`) admin clauses.
+
 - feat(session-host): the host warms one ACP session at the channel hello
   and the console's first session adopts it (#506, M37) — S23 measured
   7.033 s from the session row to `lifecycle started` on ocbox (harness

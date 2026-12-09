@@ -287,11 +287,26 @@ describe('#113 app proxy — authorization matrix', () => {
     expect(upstream.captures).toHaveLength(0);
   });
 
+  it('a non-owner admin gets 403 admin_metadata_only before any exposure work (#581)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app, listServices } = await makeProxyApp({ upstreamPort: upstream.port });
+    const response = await withSession(app, TEST_ADMIN)({ method: 'GET', url: APP_URL });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({
+      error: {
+        code: 'admin_metadata_only',
+        message: 'administrators can see session metadata only',
+      },
+    });
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+  });
+
   it.each([
     ['owner', OWNER],
     ['shared user', SHARED_USER],
     ['shared group member', GROUP_MEMBER],
-    ['admin', TEST_ADMIN],
   ] as const)('a %s is proxied', async (_label, user) => {
     const upstream = await startUpstream();
     upstreams.push(upstream);

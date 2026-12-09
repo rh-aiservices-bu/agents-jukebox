@@ -156,8 +156,9 @@ a command of its own starts through the same CLI shim (tmux
 `default-command`, #154). The backend bridges the gRPC
 interactive exec stream to a browser websocket (`/term/<agentId>`,
 xterm.js, resize forwarding, reconnect replays history; ADR-004); the
-owner, every shared principal and an admin attach to the same session
-(one `tmux attach`; tmux's default `window-size latest`, not observed live). Stop/Start gives a fresh
+owner and every shared principal attach to the same session
+(a non-owner administrator does not — the terminal is content, #581;
+one `tmux attach`; tmux's default `window-size latest`, not observed live). Stop/Start gives a fresh
 harness session — `HOME` persists across it, so the CLI's own state
 (history, config) survives even though the tmux session itself does
 not.

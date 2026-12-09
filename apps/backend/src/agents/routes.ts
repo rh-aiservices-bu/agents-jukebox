@@ -58,6 +58,7 @@ import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/n
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
 import type { TermRevocation } from '../term/revocation.js';
 import {
+  ADMIN_METADATA_ONLY,
   AGENT_BUSY,
   AGENT_ENV_INVALID,
   AGENT_LIFECYCLE_OUTCOME_UNKNOWN,
@@ -73,6 +74,7 @@ import {
   agentError,
   CREDENTIAL_ENV_VAR_CONFLICT,
   callerFromRequest,
+  contentDeniedFor,
   HARNESS_DISABLED,
   INVALID_BODY,
   KEEP_RUNNING_FORBIDDEN,
@@ -2310,6 +2312,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
+      }
+      // #581 — a non-owner administrator operates and reads metadata, never
+      // content; the terminal is content (a shell in the sandbox).
+      if (contentDeniedFor(lookup.role)) {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       if (tickets === undefined) {
         return reply.code(503).send(agentError('auth_unavailable', 'ticket issuance unavailable'));

@@ -1449,19 +1449,38 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
     expect(fake.recipeCalls).toEqual([]);
   });
 
-  it('case 2: shared user, group member and admin all reach the same session', async () => {
+  it('case 2: owner, shared user and group member all reach the same session', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const { app, port, agentA } = await setupRunning(fake);
-    for (const user of [OWNER, SHARED_USER, GROUP_MEMBER, TEST_ADMIN]) {
+    for (const user of [OWNER, SHARED_USER, GROUP_MEMBER]) {
       const ticket = await mintAgentTicket(app, user, agentA.id);
       await connect(port, `/term/${agentA.id}`, ticket);
     }
-    await fake.waitForAttach(4);
-    expect(fake.attachCalls.length).toBe(4);
+    await fake.waitForAttach(3);
+    expect(fake.attachCalls.length).toBe(3);
     for (const call of fake.attachCalls) {
       expect(call.name).toBe(agentA.sandboxName);
       expect(call.command).toEqual(fake.attachCalls[0]?.command);
     }
+  });
+
+  it('case 2b: a non-owner admin ticket is refused at the upgrade with a raw 403 (#581)', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port, tickets, agentA } = await setupRunning(fake);
+    const issued = await tickets.issue({
+      kind: 'agent',
+      agentId: agentA.id,
+      principal: { sub: TEST_ADMIN.sub, groups: [...TEST_ADMIN.groups], admin: true },
+    });
+    if (issued === undefined) throw new Error('ticket not issued');
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/term/${agentA.id}?ticket=${encodeURIComponent(issued.ticket)}`,
+    );
+    const err = await new Promise<Error>((resolve) => {
+      ws.on('error', (e: Error) => resolve(e));
+    });
+    expect(err.message).toMatch(/Unexpected server response: 403/);
+    expect(fake.attachCalls.length).toBe(0);
   });
 
   it('case 3: bootstrap race — the recipe loser re-checks ls and attaches without an error frame', async () => {
@@ -1530,7 +1549,7 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
       /Unexpected server response: 401/,
     );
 
-    const ticketForB = await mintAgentTicket(app, TEST_ADMIN, agentB.id);
+    const ticketForB = await mintAgentTicket(app, STRANGER, agentB.id);
     await expect(connect(port, '/term/sb-1', ticketForB)).rejects.toThrow(
       /Unexpected server response: 401/,
     );
@@ -2497,19 +2516,6 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
       expect(shared.session.cancelCalls).toBe(0);
     });
 
-    it('case 3: an admin socket on an agent it does not own is NOT closed by a shares PUT (the documented snapshot bound)', async () => {
-      const fake = new FakeGateway({ lsExit: 0 });
-      const ctx = await setupRevocable(fake);
-      const admin = await attachAs(ctx, fake, TEST_ADMIN);
-
-      const res = await putShares(ctx, []);
-      expect(res.statusCode).toBe(200);
-      expect(admin.ws.readyState).toBe(WebSocket.OPEN);
-      sendJson(admin.ws, { type: 'input', data: 'a' });
-      await admin.session.waitForWrites(1);
-      expect(admin.session.cancelCalls).toBe(0);
-    });
-
     it('case 4: deleting the agent closes every attached socket 4403', async () => {
       const fake = new FakeGateway({ lsExit: 0 });
       const ctx = await setupRevocable(fake);
@@ -2984,32 +2990,6 @@ describe('term connection caps (#184)', () => {
     );
     expect(fake.attachCalls.length).toBe(1);
     wsA.close();
-  });
-
-  it('admin is exempt from the per-user bound ONLY: cross-agent sockets pass, the per-agent cap still stops them', async () => {
-    const fake = new FakeGateway({ lsExit: 0 });
-    const store = createMemoryAgentStore();
-    const { agentA, agentB } = await seedAgentFixture(store);
-    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
-    const { app, port } = await startApp(
-      fake,
-      { termMaxSocketsPerAgent: 1, termMaxSocketsPerUser: 1 },
-      { agents: { store, runtime } },
-    );
-    // Two sockets for one admin sub on two agents: the per-user bound would
-    // refuse a non-admin, the admin exemption admits both.
-    const tA = await mintAgentTicket(app, TEST_ADMIN, agentA.id);
-    const wsA = await connect(port, `/term/${agentA.id}`, tA);
-    const tB = await mintAgentTicket(app, TEST_ADMIN, agentB.id);
-    const wsB = await connect(port, `/term/${agentB.id}`, tB);
-    await fake.waitForAttach(2);
-    // The per-agent cap (1) still applies to the admin on the SAME agent.
-    const tA2 = await mintAgentTicket(app, TEST_ADMIN, agentA.id);
-    await expect(connect(port, `/term/${agentA.id}`, tA2)).rejects.toThrow(
-      /Unexpected server response: 503/,
-    );
-    wsA.close();
-    wsB.close();
   });
 
   it('a non-admin in the same cross-agent shape is refused by the per-user bound', async () => {

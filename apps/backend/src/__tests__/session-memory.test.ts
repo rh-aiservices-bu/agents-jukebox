@@ -337,14 +337,14 @@ function expectError(body: unknown, code: string): void {
 }
 
 describe('#381 save-point authorization matrix', () => {
-  it('list: owner/shared/group 200, admin 200 metadata, stranger 404, anonymous 401', async () => {
+  it('list: owner/shared/group 200, admin 403 admin_metadata_only, stranger 404, anonymous 401', async () => {
     const fixture = await createFixture();
     try {
       const expected: Array<[SessionClaims | 'anonymous', number]> = [
         [OWNER, 200],
         [SHARED_USER, 200],
         [GROUP_MEMBER, 200],
-        [TEST_ADMIN, 200],
+        [TEST_ADMIN, 403],
         [STRANGER, 404],
         ['anonymous', 401],
       ];
@@ -357,6 +357,7 @@ describe('#381 save-point authorization matrix', () => {
           status,
         );
         if (status === 404) expectError(response.json(), 'agent_not_found');
+        if (status === 403) expectError(response.json(), 'admin_metadata_only');
       }
       const ok = await as(fixture, OWNER)({ method: 'GET', url: savePointsUrl(fixture.agentId) });
       expect(ok.json()).toMatchObject({
