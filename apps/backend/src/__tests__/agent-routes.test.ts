@@ -6251,6 +6251,12 @@ describe('GET /api/agents/:id/effective-policy session channel (#354)', () => {
   });
 
   it('the default terminal row reports no console host and no console rule', async () => {
+    // ccbox is chat-declared by default (#385): reset it to a terminal row.
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
+    });
     const res = await withSession(
       ctx.app,
       OWNER,
@@ -10338,7 +10344,11 @@ describe('#113 appPath is server-owned', () => {
   });
 
   it('the list route carries appPath only for a web-primary agent (#380)', async () => {
-    await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'web'],
+      exposedPort: 3000,
+      serviceName: 'web',
+    });
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
     const body = res.json() as { agents: Array<Record<string, unknown>> };
@@ -10434,7 +10444,11 @@ describe('#380 list primaryInterface', () => {
   });
 
   it('a web-declared harness row yields web and the proxy path', async () => {
-    await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'web'],
+      exposedPort: 3000,
+      serviceName: 'web',
+    });
     const rows = await listAgents();
     expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
       primaryInterface: 'web',
@@ -10443,6 +10457,11 @@ describe('#380 list primaryInterface', () => {
   });
 
   it('a manual agent with no declaration yields terminal', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
+    });
     const rows = await listAgents();
     expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
       primaryInterface: 'terminal',
@@ -10470,6 +10489,11 @@ describe('#380 list primaryInterface', () => {
   });
 
   it('a recorded chat primary whose harness row does not declare chat degrades to terminal', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
+    });
     const chatAgent = await createOfferingAgent('chat');
     const rows = await listAgents();
     expect(rows.find((row) => row.id === chatAgent.id)).toMatchObject({
