@@ -2,9 +2,9 @@ import { act, fireEvent, screen, within } from '@testing-library/react';
 import { useNavigate } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { POLL_INTERVAL_MS } from '../lib/agentStore';
+import { POLL_INTERVAL_MS } from '@agents-jukebox/client-logic/agentStore';
 import { DARK_THEME_CLASS, THEME_STORAGE_KEY, useAppTheme } from '../lib/theme';
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import {
   AGENT_ADMIN_VIEW,
   AGENT_OWNED,

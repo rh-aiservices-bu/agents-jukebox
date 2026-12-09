@@ -37,7 +37,7 @@ import {
   mapSessionError,
   TOO_MANY_FILES_MESSAGE,
   uploadFile,
-} from '../lib/sessionApi';
+} from '@agents-jukebox/client-logic/sessionApi';
 
 export interface FilesPanelProps {
   agentId: string;

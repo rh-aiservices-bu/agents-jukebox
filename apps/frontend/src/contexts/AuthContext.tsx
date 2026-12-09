@@ -27,7 +27,7 @@ import {
   useState,
 } from 'react';
 import { useLocation, useNavigate } from 'react-router';
-import { AUTH_UNAUTHORIZED_EVENT } from '../lib/api';
+import { AUTH_UNAUTHORIZED_EVENT } from '@agents-jukebox/client-logic/api';
 import { isHttpUrl } from '../lib/externalUrl';
 import { useConnection } from './ConnectionContext';
 import { useNotifications } from './NotificationContext';

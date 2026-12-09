@@ -34,8 +34,8 @@ import {
   SHARED_PROVIDER_GONE_MESSAGE,
   SHARED_PROVIDER_MISMATCH_MESSAGE,
   UNEXPECTED_ERROR_MESSAGE,
-} from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export interface AgentSharedProvidersSectionProps {
   agentId: string;

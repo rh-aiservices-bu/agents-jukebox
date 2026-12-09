@@ -45,8 +45,8 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { listAgentApprovedRules, mapApprovedRuleError, revokeApprovedRule } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+import { listAgentApprovedRules, mapApprovedRuleError, revokeApprovedRule } from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export interface AgentApprovedRulesSectionProps {
   agentId: string;

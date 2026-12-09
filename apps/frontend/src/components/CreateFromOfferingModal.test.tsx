@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError } from '../lib/api';
-import { stubApi } from '../test/api';
+import { ApiError } from '@agents-jukebox/client-logic/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { CreateFromOfferingModal } from './CreateFromOfferingModal';
 
 afterEach(() => {

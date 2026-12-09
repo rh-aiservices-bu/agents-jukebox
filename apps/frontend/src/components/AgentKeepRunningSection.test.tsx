@@ -4,7 +4,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider, useNotifications } from '../contexts/NotificationContext';
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { AGENT_OWNED, authenticatedApi, makeAgent, makeQuotasUsage } from '../test/fixtures';
 import { AgentKeepRunningSection } from './AgentKeepRunningSection';
 

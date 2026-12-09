@@ -5,7 +5,7 @@ import type { AgentDetail, AgentOfferingRelease } from '@agents-jukebox/shared';
 import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { anonymousApi, authenticatedApi, ME_USER, makeAgent } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { SETUP_PENDING_MAX_POLLS, SETUP_PENDING_POLL_MS } from './AgentSetup';

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { type StubReply, stubApi } from '../test/api';
+import { type StubReply, stubApi } from '@agents-jukebox/client-logic/testing';
 import { makeAvailableProfile, makeSharedProvider } from '../test/fixtures';
 import { SharedProviderModal } from './SharedProviderModal';
 import { SharedProvidersSection } from './SharedProvidersSection';

@@ -39,7 +39,7 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { deleteHarness, listAllHarnesses } from '../lib/adminApi';
-import { ApiError } from '../lib/api';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import { HarnessEditModal } from './HarnessEditModal';
 
 function provenanceLine(entry: HarnessCatalogEntry): string {

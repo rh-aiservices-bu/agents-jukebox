@@ -34,8 +34,8 @@ import {
   TextArea,
 } from '@patternfly/react-core';
 import { useCallback, useEffect, useState } from 'react';
-import { getAgentPolicy, mapPolicyAdminError, putAgentPolicyOverride } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+import { getAgentPolicy, mapPolicyAdminError, putAgentPolicyOverride } from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export interface AgentPolicyPanelProps {
   agentId: string;

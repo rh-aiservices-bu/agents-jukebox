@@ -1,7 +1,7 @@
 import type { AgentSummary } from '@agents-jukebox/shared';
 import { screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import {
   AGENT_OWNED,
   authenticatedApi,

@@ -62,7 +62,7 @@ import {
   saveGlobalNetworkPolicy,
 } from '../lib/adminApi';
 import { validateCeilingHost } from '../lib/adminValidation';
-import { ApiError } from '../lib/api';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 const APPLY_HINT =
   'A save pushes the new ceiling to every running agent within a few seconds. Agents that are not running pick it up at their next create, recreate or configuration save; the pending-review list follows within about 15 seconds.';

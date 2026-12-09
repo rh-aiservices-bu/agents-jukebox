@@ -34,13 +34,13 @@ import {
   createAgent,
   listSharedVolumes,
   mapAgentFormError,
-} from '../lib/agentApi';
+} from '@agents-jukebox/client-logic/agentApi';
 import {
   HARNESS_REQUIRED,
   validateAgentDescription,
   validateAgentName,
-} from '../lib/agentValidation';
-import { ApiError } from '../lib/api';
+} from '@agents-jukebox/client-logic/agentValidation';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import { AgentIdentityFields } from './AgentIdentityFields';
 
 export interface CreateAgentModalProps {

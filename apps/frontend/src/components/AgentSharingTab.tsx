@@ -43,8 +43,8 @@ import {
   mapUserLookupError,
   replaceShares,
   type UserLookupFailure,
-} from '../lib/agentApi';
-import { validatePrincipal } from '../lib/agentValidation';
+} from '@agents-jukebox/client-logic/agentApi';
+import { validatePrincipal } from '@agents-jukebox/client-logic/agentValidation';
 
 export interface AgentSharingTabProps {
   agent: AgentDetail;

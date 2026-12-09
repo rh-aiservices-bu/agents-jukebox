@@ -39,9 +39,9 @@ import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/excl
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { CredentialModal } from '../components/CredentialModal';
-import { getAgent, getAgentSetup, mapLifecycleError, startAgent } from '../lib/agentApi';
+import { getAgent, getAgentSetup, mapLifecycleError, startAgent } from '@agents-jukebox/client-logic/agentApi';
 import { agentTabPath } from '../lib/agentTabs';
-import { ApiError } from '../lib/api';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 /** #369 r2 — a bounded refresh while the page reports a pending skill
  *  installation: the channel's confirmation lands asynchronously, so the

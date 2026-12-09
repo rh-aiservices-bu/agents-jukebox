@@ -63,8 +63,8 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
-import { AGENT_NOT_RUNNING_MESSAGE, getAgentTermTicket } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+import { AGENT_NOT_RUNNING_MESSAGE, getAgentTermTicket } from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import { readTerminalTheme, useAppTheme } from '../lib/theme';
 
 export type TerminalProps = {

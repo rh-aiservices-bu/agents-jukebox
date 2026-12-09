@@ -13,8 +13,8 @@ import EllipsisVIcon from '@patternfly/react-icons/dist/esm/icons/ellipsis-v-ico
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useNotifications } from '../contexts/NotificationContext';
-import { mapLifecycleError, startAgent, stopAgent } from '../lib/agentApi';
-import { refresh } from '../lib/agentStore';
+import { mapLifecycleError, startAgent, stopAgent } from '@agents-jukebox/client-logic/agentApi';
+import { refresh } from '@agents-jukebox/client-logic/agentStore';
 import { agentTabPath } from '../lib/agentTabs';
 import { START_ENABLED_STATUSES, STOP_ENABLED_STATUSES } from './AgentLifecycleActions';
 

@@ -6,7 +6,7 @@ import {
   permissionEvent,
   statusEvent,
   toolEvent,
-} from '../test/stream';
+} from './testing';
 import {
   type ChatMessageItem,
   type ChatToolItem,

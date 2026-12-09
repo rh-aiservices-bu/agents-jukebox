@@ -54,7 +54,7 @@ import {
   Timestamp,
 } from '@patternfly/react-core';
 import { useState } from 'react';
-import { useNetworkRequests } from '../lib/useNetworkRequests';
+import { useNetworkRequests } from '@agents-jukebox/client-logic/useNetworkRequests';
 import {
   ApproveAction,
   endpointText,

@@ -26,7 +26,7 @@ import {
 import { useState } from 'react';
 import { createSharedVolume } from '../lib/adminApi';
 import { validateSharedDisplayName, validateSharedVolumeName } from '../lib/adminValidation';
-import { ApiError } from '../lib/api';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export interface SharedVolumeModalProps {
   onClose: () => void;

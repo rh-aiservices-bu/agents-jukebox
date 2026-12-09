@@ -20,7 +20,7 @@ import {
 } from '@patternfly/react-core';
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
 import { useRef, useState } from 'react';
-import { validateConfigHost } from '../lib/agentValidation';
+import { validateConfigHost } from '@agents-jukebox/client-logic/agentValidation';
 
 export interface AgentAllowedHostsSectionProps {
   harness: Harness;

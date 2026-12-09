@@ -8,8 +8,8 @@ import { useNotifications } from '../contexts/NotificationContext';
 import {
   APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE,
   APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE,
-} from '../lib/agentApi';
-import { stubApi } from '../test/api';
+} from '@agents-jukebox/client-logic/agentApi';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { renderWithProviders } from '../test/renderWithProviders';
 import {
   AgentApprovedRulesSection,

@@ -8,7 +8,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { NotificationProvider } from '../contexts/NotificationContext';
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { authenticatedApi, ME_ADMIN, makeUsageResponse, makeUsageRow } from '../test/fixtures';
 import { UsageSection, usageCsv } from './UsageSection';
 

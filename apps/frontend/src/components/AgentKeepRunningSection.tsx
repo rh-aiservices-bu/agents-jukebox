@@ -30,8 +30,8 @@ import {
 } from '@patternfly/react-core';
 import { type ReactNode, useEffect, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { getQuotas, mapLifecycleError, putKeepRunning } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+import { getQuotas, mapLifecycleError, putKeepRunning } from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 /** 1 h / 4 h / 8 h plus the admin cap itself; only values ≤ the cap, deduped
  *  and ascending. A cap below an hour yields the cap alone. */

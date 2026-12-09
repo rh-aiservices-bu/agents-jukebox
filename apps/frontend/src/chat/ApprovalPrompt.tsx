@@ -39,10 +39,10 @@ import {
   unsupportedText,
 } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
-import { ApiError } from '../lib/api';
-import { decidePermission, mapSessionError } from '../lib/sessionApi';
-import { useNetworkRequests } from '../lib/useNetworkRequests';
-import type { ChatPermissionItem } from './viewModel';
+import { ApiError } from '@agents-jukebox/client-logic/api';
+import { decidePermission, mapSessionError } from '@agents-jukebox/client-logic/sessionApi';
+import { useNetworkRequests } from '@agents-jukebox/client-logic/useNetworkRequests';
+import type { ChatPermissionItem } from '@agents-jukebox/client-logic/viewModel';
 
 const PERMISSION_OPTION_TEXT: Record<PermissionOption, string> = {
   allow_once: 'Allow once',

@@ -11,9 +11,9 @@ import {
   NETWORK_REQUEST_BLOCKED_MESSAGE,
   NETWORK_REQUEST_STALE_MESSAGE,
   NETWORK_REQUEST_UNAPPROVED_MESSAGE,
-} from '../lib/agentApi';
-import { ApiError } from '../lib/api';
-import { stubApi } from '../test/api';
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { makeNetworkRequest } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { NetworkRequestsList } from './NetworkRequestsList';

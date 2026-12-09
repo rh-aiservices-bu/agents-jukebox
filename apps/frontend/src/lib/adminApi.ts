@@ -30,7 +30,7 @@ import {
   type UsageGroupBy,
   type UsageResponse,
 } from '@agents-jukebox/shared';
-import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
+import { ApiError, apiFetch, apiJson, jsonRequest } from '@agents-jukebox/client-logic/api';
 
 /** The enabled catalog — the create modal's harness list (any session). */
 export function listEnabledHarnesses(): Promise<HarnessCatalogEntry[]> {

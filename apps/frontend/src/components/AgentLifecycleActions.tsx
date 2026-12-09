@@ -17,8 +17,8 @@ import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
 import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useNotifications } from '../contexts/NotificationContext';
-import { mapLifecycleError, startAgent, stopAgent } from '../lib/agentApi';
-import { refresh } from '../lib/agentStore';
+import { mapLifecycleError, startAgent, stopAgent } from '@agents-jukebox/client-logic/agentApi';
+import { refresh } from '@agents-jukebox/client-logic/agentStore';
 
 export const ALREADY_RUNNING_TOOLTIP = 'Already running.';
 export const NOT_RUNNING_TOOLTIP = 'Not running.';

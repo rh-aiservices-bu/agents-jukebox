@@ -17,7 +17,7 @@
 import type { AgentStatus } from '@agents-jukebox/shared';
 import { SESSION_CHANNEL_UNAVAILABLE_CODE } from '@agents-jukebox/shared';
 import { Label } from '@patternfly/react-core';
-import { SESSION_CHANNEL_UNAVAILABLE_MESSAGE } from '../lib/agentApi';
+import { SESSION_CHANNEL_UNAVAILABLE_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
 
 export const AGENT_STATUS_PRESENTATION: Record<
   AgentStatus,

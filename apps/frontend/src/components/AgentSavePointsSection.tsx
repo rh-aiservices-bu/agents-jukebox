@@ -52,8 +52,8 @@ import {
   revertSavePoint,
   tagSavePoint,
   uploadArchive,
-} from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+} from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 /** hmbox's catalog memory directory: the default for both archive actions.
  *  The owner may name any home-relative directory the server rules accept

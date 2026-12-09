@@ -4,7 +4,7 @@
 // stops the queue on a failure, and refetches when a new `file` event arrives.
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { FilesPanel } from './FilesPanel';
 
 class FakeXhr {

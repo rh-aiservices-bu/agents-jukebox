@@ -31,8 +31,8 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useRef, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { deleteAgentCredential, listAgentCredentials, mapCredentialError } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+import { deleteAgentCredential, listAgentCredentials, mapCredentialError } from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import { CredentialModal, type CredentialModalMode } from './CredentialModal';
 
 export interface AgentCredentialsSectionProps {

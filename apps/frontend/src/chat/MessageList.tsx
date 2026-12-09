@@ -27,7 +27,7 @@ import { ApprovalPrompt, NetworkApprovals } from './ApprovalPrompt';
 import { Message } from './Message';
 import { Thinking } from './Thinking';
 import { ToolActivity } from './ToolActivity';
-import type { ChatItem, ChatPermissionItem } from './viewModel';
+import type { ChatItem, ChatPermissionItem } from '@agents-jukebox/client-logic/viewModel';
 
 /** #376 — fixed copy for the restart boundary; exported for the tests and
  *  never composed from a submitted value (invariant 9). */

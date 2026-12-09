@@ -21,7 +21,7 @@ import {
 } from '@patternfly/react-core';
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
 import TimesIcon from '@patternfly/react-icons/dist/esm/icons/times-icon';
-import { validateEnvName, validateEnvValue } from '../lib/agentValidation';
+import { validateEnvName, validateEnvValue } from '@agents-jukebox/client-logic/agentValidation';
 export interface AgentEnvRow {
   name: string;
   value: string;

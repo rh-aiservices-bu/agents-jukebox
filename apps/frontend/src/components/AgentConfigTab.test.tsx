@@ -3,7 +3,7 @@ import { fireEvent, screen } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useNotifications } from '../contexts/NotificationContext';
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { AGENT_OWNED, AGENT_SHARED, makeAgent, toSummary } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { AgentConfigTab } from './AgentConfigTab';

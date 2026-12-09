@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { rememberLoginReturn } from './lib/loginReturn';
-import { stubApi } from './test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { anonymousApi, authenticatedApi, ME_ADMIN, makeHarnessEntry } from './test/fixtures';
 import { renderWithProviders } from './test/renderWithProviders';
 

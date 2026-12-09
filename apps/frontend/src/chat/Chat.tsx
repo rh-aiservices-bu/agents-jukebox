@@ -45,8 +45,8 @@ import FolderIcon from '@patternfly/react-icons/dist/esm/icons/folder-icon';
 import InfoCircleIcon from '@patternfly/react-icons/dist/esm/icons/info-circle-icon';
 import { type ReactElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import { mapLifecycleError, startAgent, UNEXPECTED_ERROR_MESSAGE } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+import { mapLifecycleError, startAgent, UNEXPECTED_ERROR_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
   cancelTurn,
   createSession,
@@ -57,7 +57,7 @@ import {
   sendMessage,
   WAKE_FAILED_MESSAGE,
   WAKE_TIMEOUT_MESSAGE,
-} from '../lib/sessionApi';
+} from '@agents-jukebox/client-logic/sessionApi';
 import './chat.css';
 import { Composer } from './Composer';
 import { type ChatPhase, chatPhaseOf } from './chatPhase';
@@ -69,8 +69,8 @@ import {
   type SessionStreamFactory,
   type SessionStreamState,
   useSessionStream,
-} from './useSessionStream';
-import { foldSessionEvents, hasAgentEventAfter } from './viewModel';
+} from '@agents-jukebox/client-logic/useSessionStream';
+import { foldSessionEvents, hasAgentEventAfter } from '@agents-jukebox/client-logic/viewModel';
 
 type AgentState = SessionStatusEvent['payload']['state'];
 

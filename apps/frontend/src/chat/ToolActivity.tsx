@@ -9,7 +9,7 @@
  */
 import { ExpandableSection, Label } from '@patternfly/react-core';
 import { type ReactElement, useState } from 'react';
-import type { ChatToolItem } from './viewModel';
+import type { ChatToolItem } from '@agents-jukebox/client-logic/viewModel';
 
 const STATE_TEXT: Record<ChatToolItem['state'], string> = {
   started: 'Starting',

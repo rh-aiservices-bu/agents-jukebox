@@ -36,7 +36,7 @@ import {
 import { useEffect, useState } from 'react';
 import { createSharedProvider, listAvailableProviderProfiles } from '../lib/adminApi';
 import { validateSharedDisplayName } from '../lib/adminValidation';
-import { ApiError } from '../lib/api';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export interface SharedProviderModalProps {
   onClose: () => void;

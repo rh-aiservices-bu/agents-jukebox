@@ -35,7 +35,7 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { deleteSharedVolume, listSharedVolumesAdmin } from '../lib/adminApi';
-import { ApiError } from '../lib/api';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import { SharedVolumeModal } from './SharedVolumeModal';
 
 type ModalState =

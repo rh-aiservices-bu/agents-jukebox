@@ -64,14 +64,14 @@ import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
 import { listEnabledHarnesses } from '../lib/adminApi';
-import { getAgent, getAgentSetup } from '../lib/agentApi';
+import { getAgent, getAgentSetup } from '@agents-jukebox/client-logic/agentApi';
 import {
   useAgentPresenceNotifications,
   useAgentStatusNotifications,
 } from '../lib/agentNotifications';
-import { refresh, useAgents } from '../lib/agentStore';
+import { refresh, useAgents } from '@agents-jukebox/client-logic/agentStore';
 import { AGENT_TAB_QUERY_PARAM, type AgentTab, parseAgentTab } from '../lib/agentTabs';
-import { ApiError } from '../lib/api';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import { markSeen } from '../lib/presenceSeen';
 import { Terminal } from '../term/Terminal';
 import './AgentPage.css';

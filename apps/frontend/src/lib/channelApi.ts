@@ -17,7 +17,7 @@ import {
   telegramLinkCodesPath,
   telegramUnlinkPath,
 } from '@agents-jukebox/shared';
-import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
+import { ApiError, apiFetch, apiJson, jsonRequest } from '@agents-jukebox/client-logic/api';
 
 export type TelegramChannelView =
   | { kind: 'unavailable' } // 404: the channel is off

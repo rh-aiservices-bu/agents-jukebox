@@ -35,10 +35,10 @@ import {
   putAgentConfig,
   recreateAgent,
   UNEXPECTED_ERROR_MESSAGE,
-} from '../lib/agentApi';
-import { refresh } from '../lib/agentStore';
-import { validateEnvName, validateEnvValue } from '../lib/agentValidation';
-import { ApiError } from '../lib/api';
+} from '@agents-jukebox/client-logic/agentApi';
+import { refresh } from '@agents-jukebox/client-logic/agentStore';
+import { validateEnvName, validateEnvValue } from '@agents-jukebox/client-logic/agentValidation';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import { AgentAllowedHostsSection } from './AgentAllowedHostsSection';
 import { AgentApprovedRulesSection } from './AgentApprovedRulesSection';
 import { AgentCredentialsSection } from './AgentCredentialsSection';

@@ -33,8 +33,8 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { getQuotas, updateQuotas } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+import { getQuotas, updateQuotas } from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 const LIMIT_HELPER = '0 means no limit.';
 

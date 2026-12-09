@@ -9,8 +9,8 @@ import {
   SESSION_ENDED_MESSAGE,
   WAKE_FAILED_MESSAGE,
   WAKE_TIMEOUT_MESSAGE,
-} from '../lib/sessionApi';
-import { type StubReply, stubApi } from '../test/api';
+} from '@agents-jukebox/client-logic/sessionApi';
+import { type StubReply, stubApi } from '@agents-jukebox/client-logic/testing';
 import {
   type FakeStreams,
   fakeStreams,
@@ -18,7 +18,7 @@ import {
   permissionEvent,
   statusEvent,
   toolEvent,
-} from '../test/stream';
+} from '@agents-jukebox/client-logic/testing';
 import { Chat } from './Chat';
 
 const AGENT_ID = 'a';

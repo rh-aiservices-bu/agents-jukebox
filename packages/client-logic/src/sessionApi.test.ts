@@ -5,7 +5,7 @@ import type {
   SessionSummary,
 } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { stubApi } from '../test/api';
+import { stubApi } from './testing';
 import { AGENT_GONE_MESSAGE, UNEXPECTED_ERROR_MESSAGE } from './agentApi';
 import { ApiError } from './api';
 import {

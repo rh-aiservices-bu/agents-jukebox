@@ -28,7 +28,7 @@ import {
   createAgentCredential,
   deleteAgentCredential,
   mapCredentialError,
-} from '../lib/agentApi';
+} from '@agents-jukebox/client-logic/agentApi';
 import {
   validateConfigHost,
   validateConnectionCredentialName,
@@ -36,8 +36,8 @@ import {
   validateCredentialHosts,
   validateCredentialName,
   validateCredentialValue,
-} from '../lib/agentValidation';
-import { ApiError } from '../lib/api';
+} from '@agents-jukebox/client-logic/agentValidation';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export type CredentialModalMode =
   | {

@@ -17,8 +17,8 @@ import {
   Switch,
 } from '@patternfly/react-core';
 import { useState } from 'react';
-import { deleteAgent, mapAgentFormError, UNEXPECTED_ERROR_MESSAGE } from '../lib/agentApi';
-import { ApiError } from '../lib/api';
+import { deleteAgent, mapAgentFormError, UNEXPECTED_ERROR_MESSAGE } from '@agents-jukebox/client-logic/agentApi';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 export interface DeleteAgentModalProps {
   agent: Pick<AgentSummary, 'id' | 'name'>;

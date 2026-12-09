@@ -17,7 +17,7 @@ import {
   type AgentStatusTransition,
   subscribePresenceTransitions,
   subscribeTransitions,
-} from './agentStore';
+} from '@agents-jukebox/client-logic/agentStore';
 
 // Only settled states get a toast; `starting`/`stopping` are transient and
 // usually user-initiated, so a toast there would be noise.

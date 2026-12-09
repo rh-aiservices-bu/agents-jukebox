@@ -39,7 +39,7 @@ import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { KeptVolumesSection } from '../components/KeptVolumesSection';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
-import { getQuotas } from '../lib/agentApi';
+import { getQuotas } from '@agents-jukebox/client-logic/agentApi';
 import {
   useAgentPresenceNotifications,
   useAgentStatusNotifications,
@@ -49,7 +49,7 @@ import {
   refresh,
   subscribeTransitions,
   useAgents,
-} from '../lib/agentStore';
+} from '@agents-jukebox/client-logic/agentStore';
 import { isAbsoluteHttpUrl } from '../lib/externalUrl';
 
 // #195 review r1 — a `sub` is unbounded (up to 255 chars), so rendering it

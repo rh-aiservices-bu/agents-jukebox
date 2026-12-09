@@ -3,7 +3,7 @@ import { act, cleanup, render, screen } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeAgent, makePresence, toSummary } from '../test/fixtures';
-import { detectPresenceTransitions, detectStatusTransitions } from './agentStore';
+import { detectPresenceTransitions, detectStatusTransitions } from '@agents-jukebox/client-logic/agentStore';
 
 // Reuses `test/fixtures.ts`'s `makeAgent`/`toSummary` (added in this PR) —
 // quality review L9.
@@ -35,10 +35,10 @@ function makeFetch(responses: Array<{ status: number; body: unknown }>) {
   return { mock, calls };
 }
 
-type StoreModule = typeof import('./agentStore');
+type StoreModule = typeof import('@agents-jukebox/client-logic/agentStore');
 
 async function loadStore(): Promise<StoreModule> {
-  return import('./agentStore');
+  return import('@agents-jukebox/client-logic/agentStore');
 }
 
 function makeProbe(store: StoreModule) {

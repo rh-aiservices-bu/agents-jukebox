@@ -13,8 +13,8 @@ import {
   ModalHeader,
 } from '@patternfly/react-core';
 import { useState } from 'react';
-import { type AgentFormErrors, mapAgentFormError, updateAgent } from '../lib/agentApi';
-import { validateAgentDescription, validateAgentName } from '../lib/agentValidation';
+import { type AgentFormErrors, mapAgentFormError, updateAgent } from '@agents-jukebox/client-logic/agentApi';
+import { validateAgentDescription, validateAgentName } from '@agents-jukebox/client-logic/agentValidation';
 import { AgentIdentityFields } from './AgentIdentityFields';
 
 export interface EditAgentModalProps {

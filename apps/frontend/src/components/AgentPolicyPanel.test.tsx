@@ -4,7 +4,7 @@ import type { AgentPolicyReport } from '@agents-jukebox/shared';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { AgentPolicyPanel } from './AgentPolicyPanel';
 

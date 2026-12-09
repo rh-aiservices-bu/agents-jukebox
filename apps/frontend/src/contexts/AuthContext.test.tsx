@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { anonymousApi, authenticatedApi, ME_ADMIN, ME_USER } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { MAX_TIMER_MS, useAuth } from './AuthContext';

@@ -44,9 +44,9 @@ import {
   TextInput,
 } from '@patternfly/react-core';
 import { useRef, useState } from 'react';
-import { createAgentFromOffering } from '../lib/agentApi';
-import { validateAgentName } from '../lib/agentValidation';
-import { ApiError } from '../lib/api';
+import { createAgentFromOffering } from '@agents-jukebox/client-logic/agentApi';
+import { validateAgentName } from '@agents-jukebox/client-logic/agentValidation';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 
 // Mirrors the backend's `DEFAULT_OFFERING_MAX_DOCUMENT_BYTES` (256 KiB);
 // the deployment may raise its own cap, the modal fails fast before upload.

@@ -26,7 +26,7 @@ import {
 } from '@agents-jukebox/shared';
 import { vi } from 'vitest';
 import type { AuthContextValue } from '../contexts/AuthContext';
-import type { StubReply } from './api';
+import type { StubReply } from '@agents-jukebox/client-logic/testing';
 
 export const ME_USER: CurrentUserResponse = {
   sub: 'user-1',

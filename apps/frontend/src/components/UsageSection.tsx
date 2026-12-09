@@ -39,7 +39,7 @@ import {
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 import { getAdminUsage } from '../lib/adminApi';
-import { ApiError } from '../lib/api';
+import { ApiError } from '@agents-jukebox/client-logic/api';
 import './UsageSection.css';
 
 const GROUP_LABELS: Record<UsageGroupBy, string> = {

@@ -1,7 +1,7 @@
 import type { AgentCredential } from '@agents-jukebox/shared';
 import { fireEvent, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { stubApi } from '../test/api';
+import { stubApi } from '@agents-jukebox/client-logic/testing';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { CredentialModal, REPLACE_CONFLICT_MESSAGE } from './CredentialModal';
 
