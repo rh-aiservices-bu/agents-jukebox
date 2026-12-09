@@ -10,14 +10,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
-- feat(ompbox): the image carries an ACP session wrapper (#387, M28 28.1d) —
-  `ompbox-session` execs `omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL"
-  acp` (omp needs the model flag; `omp acp` alone answers an empty turn),
-  plus the session host and the entry-16 wrapper. Chat is **not** declared:
-  omp's `aiand` provider cannot resolve this deployment's MaaS publisher
-  model id, so every live chat turn fails `prompt_failed` before a request;
-  the catalog row stays terminal-only until the mapping is fixed.
-
 - feat(console-next): the second frontend (#522, M36/S25) — a React 19 +
   Vite workspace served beside the console at `/next/` (no PatternFly; the
   ADR-013 exemption is scoped to the workspace), two data themes with a
@@ -33,18 +25,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   one same-host `/next` Route) and
   `.github/workflows/console-next-image.yml` builds and verifies the static
   image. No backend or session-host change.
-- feat(ompbox): the ompbox image carries the ACP session layer (#387,
-  M28 28.1d) — omp is its own ACP server (`omp acp`), and a new
-  `ompbox-session` wrapper execs `omp --allow-home --model
-  "aiand/$JUKEBOX_LLM_MODEL" acp` because a bare `omp acp` selects no model
-  and answers `end_turn` with no frames (wire record `logs/m28/387-wire/`).
-  The image also carries the shared digest-pinned session host and the
-  entry-16 main wrapper, and the session host selects a new `OmpAdapter` for
-  `ompbox` (the OpenCode dialect, no ACP `authenticate` — the only method is
-  `agent`, "Use existing local credentials" — and no initial mode: `default`
-  is "Standard ACP headless mode"). The catalog chat row follows the image
-  build; the egress allowlist is unchanged (`HARNESS_BINARIES.ompbox`
-  already lists `/usr/local/bin/omp`).
+- feat(ompbox): ompbox is chat-declared (#387, M28 28.1d) — omp is its own
+  ACP server, and the `ompbox-session` wrapper execs `omp --allow-home
+  --model "aiand/$JUKEBOX_LLM_MODEL" acp` because a bare `omp acp` selects no
+  model and answers `end_turn` with no frames. The image carries the shared
+  digest-pinned session host (now `0.1.0-33`) and the entry-16 main wrapper,
+  and the session host selects a new `OmpAdapter` for `ompbox` (the OpenCode
+  dialect, no ACP `authenticate` — the only method is `agent`, "Use existing
+  local credentials" — and no initial mode: `default` is "Standard ACP
+  headless mode"). The catalog row declares
+  `['/usr/local/bin/ompbox-session']` with `sessionResume: true`; the MaaS
+  proxy now serves publisher-form model ids, so omp's discovered `aiand`
+  catalog resolves the deployment model and turns complete (wire record
+  `logs/m28/387-wire/`, live rows on the 18.12.2-48 image). The egress
+  allowlist is unchanged (`HARNESS_BINARIES.ompbox` lists `/usr/local/bin/omp`).
 - fix(session-host): a present-but-null `rawOutput.error` is not a tool
   failure, and a harness may declare an initial ACP mode (#386) — qwen
   always carries `error` (`null` on success), which made successful shell

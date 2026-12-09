@@ -62,8 +62,9 @@ proxy while the CLI answers — and declares chat with
 `sessionCommand: ['/usr/local/bin/claude-code-acp']`; the qcbox
 image carries no separate adapter because qwen itself is the ACP server
 (`qwen --acp`, #386); the ompbox image carries no adapter either — omp is its
-own ACP server (`omp acp`), and its `ompbox-session` wrapper supplies the
-model flag a bare `omp acp` lacks (#387). No adapter is a contract entry. Nothing else from the
+own ACP server (`omp acp`), its `ompbox-session` wrapper supplies the
+model flag a bare `omp acp` lacks, and the row declares chat behind that
+wrapper (#387). No adapter is a contract entry. Nothing else from the
 desktop-integration world (clipboard, audio,
 display, firewall scripts, Podman launcher). The base never creates `/sandbox/home` — that
 is the agent-volume mount the driver creates — and never creates

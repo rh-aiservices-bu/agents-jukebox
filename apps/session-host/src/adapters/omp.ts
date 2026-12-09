@@ -12,6 +12,11 @@
 // and `stopReason` is `end_turn`/`cancelled` — everything is inherited from
 // the OpenCode adapter. A second mapper here would create a second
 // convention.
+//
+// The model comes from `ompbox-session` (`--model aiand/$JUKEBOX_LLM_MODEL`).
+// omp resolves it against its discovered `aiand` catalog, which the MaaS
+// proxy now serves in publisher form (`publishers/prelude-maas/models/...`),
+// so the deployment's model id is valid live (wire record 2026-12-09).
 import { OpenCodeAdapter } from './opencode.js';
 
 export class OmpAdapter extends OpenCodeAdapter {
