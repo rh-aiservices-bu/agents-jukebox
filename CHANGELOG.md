@@ -13,8 +13,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - build(images): ocbox `1.19.3-50` and hmbox `0.19.0-53` rebuilt on session
   host `0.1.0-33` (#522) — the first host carrying #566's ended-turn
   permission guard (a permission decided after its turn ended no longer emits
-  `status working`). The catalog rows pin the new digests; chat and terminal
-  smoke rows per harness follow on the deployed console.
+  `status working`). The catalog rows pin the new digests. Smoke on the
+  deployed console: ocbox terminal + chat PASS (2.79 s); hmbox terminal PASS;
+  hmbox chat is blocked on this deployment by `LAUNCH_PROVIDER_HMBOX=''`
+  (the M27 workaround — no `OPENAI_API_KEY` for a plain agent), OWED until
+  the platform provider is re-enabled.
 
 - feat(console-next): the second frontend (#522, M36/S25) — a React 19 +
   Vite workspace served beside the console at `/next/` (no PatternFly; the
