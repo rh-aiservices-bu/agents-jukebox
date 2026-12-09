@@ -130,6 +130,11 @@ interface Row {
   nextAt: number;
   holder: string | null;
   leaseExpiresAt: number | null;
+  /** #585 — the start-timing stamps the claim carries. */
+  startIntentAt: Date | null;
+  startIntentTrigger: string | null;
+  startAcceptedAt: Date | null;
+  runningSince: Date | null;
 }
 
 interface Harness {
@@ -142,6 +147,10 @@ interface Harness {
   drainRequests: string[];
   observeCalls: string[];
   logs: string[];
+  /** #585 — the structured info lines (the start-timing line). */
+  timingLogs: Array<{ msg: string; fields: Record<string, unknown> }>;
+  /** #585 — the store seam the loop calls to clear a completed start. */
+  runtimeStore: Pick<AgentRuntimeStore, 'clearStartIntent'>;
   seedCalls: Array<
     ReadonlyArray<{ agentId: string; observedState: AgentStatus; chatComposed: boolean }>
   >;
@@ -251,6 +260,8 @@ function makeHarness(opts?: {
   const rows = new Map<string, Row>();
   const sandboxes = new Map<string, SandboxSummary>();
   const logs: string[] = [];
+  /** #585 — the structured fields of every info line (the timing line). */
+  const timingLogs: Array<{ msg: string; fields: Record<string, unknown> }> = [];
   const stepCalls: Array<{ op: 'start' | 'stop' | 'recreate'; agentId: string }> = [];
   const ensureCalls: string[] = [];
   const drainRequests: string[] = [];
@@ -280,8 +291,11 @@ function makeHarness(opts?: {
   };
 
   const log: ReconcileLogger = {
-    info: (msg) => {
+    info: (msg, fields) => {
       logs.push(msg);
+      if (fields !== undefined) {
+        timingLogs.push({ msg, fields });
+      }
     },
     warn: (msg) => {
       logs.push(msg);
@@ -292,7 +306,7 @@ function makeHarness(opts?: {
 
   const runtimeStore: Pick<
     AgentRuntimeStore,
-    'isSeeded' | 'seed' | 'markSeeded' | 'discard' | 'markStopIntent'
+    'isSeeded' | 'seed' | 'markSeeded' | 'discard' | 'markStopIntent' | 'clearStartIntent'
   > = {
     isSeeded: vi.fn(async () => seedState.marked),
     markSeeded: vi.fn(async () => {
@@ -323,6 +337,10 @@ function makeHarness(opts?: {
           nextAt: Date.now() - 1,
           holder: null,
           leaseExpiresAt: null,
+          startIntentAt: null,
+          startIntentTrigger: null,
+          startAcceptedAt: null,
+          runningSince: null,
         });
         inserted += 1;
       }
@@ -348,6 +366,8 @@ function makeHarness(opts?: {
       }
       return { outcome: 'marked' as const };
     }),
+    // #585 — telemetry only: the fixture records no stamps.
+    clearStartIntent: vi.fn(async () => undefined),
   };
 
   const agentStore: Pick<AgentStore, 'getAgentWithShares' | 'listAllAgents'> = {
@@ -457,6 +477,10 @@ function makeHarness(opts?: {
           channelState: row.channelState,
           intentVersion: row.intentVersion,
           stopIntentPending: false,
+          startIntentAt: row.startIntentAt,
+          startIntentTrigger: row.startIntentTrigger,
+          startAcceptedAt: row.startAcceptedAt,
+          runningSince: row.runningSince,
         });
       }
       control.afterClaim?.();
@@ -599,6 +623,8 @@ function makeHarness(opts?: {
     drainRequests,
     observeCalls,
     logs,
+    timingLogs,
+    runtimeStore,
     seedCalls,
     finishCalls,
     stats,
@@ -710,6 +736,10 @@ function addRow(
     nextAt: Date.now() - 1,
     holder: null,
     leaseExpiresAt: null,
+    startIntentAt: null,
+    startIntentTrigger: null,
+    startAcceptedAt: null,
+    runningSince: null,
     ...row,
   });
 }
@@ -2080,6 +2110,59 @@ describe('reconciler loop (unit)', () => {
     await harness.loop.tickOnce();
     expect(harness.stepCalls).toEqual([{ op: 'start', agentId: A }]);
     expect(harness.rows.get(A)?.observed).toBe('starting');
+  });
+
+  // #585 — the completion line. A terminal-only sandbox's start completes at
+  // the observed running transition; a chat sandbox's completes at the
+  // channel hello (readStartTiming), so the loop must not double-report it.
+  it('#585: a terminal-only start logs one running line and clears the intent', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    const intentAt = new Date(Date.now() - 2_000);
+    addRow(harness, A, {
+      desired: 'running',
+      observed: 'off',
+      startIntentAt: intentAt,
+      startIntentTrigger: 'manual',
+      startAcceptedAt: new Date(Date.now() - 1_000),
+    });
+    harness.setPhase(A, 'absent');
+    await harness.loop.tickOnce();
+    expect(harness.timingLogs.filter((line) => line.msg === 'agent start timing')).toHaveLength(0);
+
+    harness.setPhase(A, 'ready');
+    harness.due(A);
+    await harness.loop.tickOnce();
+
+    const lines = harness.timingLogs.filter((line) => line.msg === 'agent start timing');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.fields).toMatchObject({
+      agentId: A,
+      harness: 'ccbox',
+      trigger: 'manual',
+      outcome: 'running',
+    });
+    expect(typeof lines[0]?.fields.requestToRunningMs).toBe('number');
+    expect(harness.runtimeStore.clearStartIntent).toHaveBeenCalledWith(A);
+  });
+
+  it('#585: a chat start emits no running line; the channel hello owns it', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    addRow(harness, A, {
+      desired: 'running',
+      observed: 'off',
+      chatComposed: true,
+      startIntentAt: new Date(Date.now() - 1_000),
+      startIntentTrigger: 'wake',
+    });
+    harness.setPhase(A, 'absent');
+    await harness.loop.tickOnce();
+    harness.setPhase(A, 'ready');
+    harness.due(A);
+    await harness.loop.tickOnce();
+
+    expect(harness.rows.get(A)?.observed).toBe('running');
+    expect(harness.timingLogs.filter((line) => line.msg === 'agent start timing')).toHaveLength(0);
+    expect(harness.runtimeStore.clearStartIntent).not.toHaveBeenCalled();
   });
 
   it('a starting sandbox whose claim does not bind is the recorded volume_provision_failed', async () => {

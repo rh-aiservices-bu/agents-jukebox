@@ -42,6 +42,7 @@ import { computeOfferingSetup } from './agents/offering-setup.js';
 import { healAgentPvc } from './agents/pvc-heal.js';
 import { checkRunningCap } from './agents/running-cap.js';
 import { AgentRuntimeError } from './agents/runtime.js';
+import { readStartTiming } from './agents/start-timing.js';
 import type { AppExposure } from './apps/exposure.js';
 import { isAppRequest } from './apps/prefix.js';
 import { appProxyPlugin } from './apps/routes.js';
@@ -896,12 +897,33 @@ export async function registerRoutes(
   // dispatcher closes over the array and is installed once below).
   if (options?.sessions !== undefined && options.agents !== undefined) {
     const agentStore = options.agents.store;
+    // #585 — the channel hello's start-timing read: one row per hello,
+    // fire-and-forget, ids/enums/numbers only. Absent without a pool
+    // (DB-free apps).
+    const timingPool = options.db;
     registerSessionChannelRoutes({
       ...options.sessions,
       store: agentStore,
       upgradeRoutes,
       log: app.log,
       registry: channelRegistry,
+      ...(timingPool === undefined
+        ? {}
+        : {
+            startTiming: (agentId: string) => {
+              void readStartTiming(timingPool, agentId)
+                .then((fields) => {
+                  if (fields !== undefined) {
+                    app.log.info(fields, 'agent start timing');
+                  }
+                })
+                .catch(() => {
+                  // Telemetry repair is the next start's line; never the
+                  // hello's concern. Content-free (the id only).
+                  app.log.warn({ agentId }, 'agent start timing read failed');
+                });
+            },
+          }),
       ...(fileTransfers === undefined ? {} : { files: fileTransfers }),
       ...(memoryBroker === undefined ? {} : { memory: memoryBroker }),
       ...(memoryRemoteStore === undefined
