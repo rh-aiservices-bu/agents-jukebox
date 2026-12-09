@@ -94,3 +94,31 @@ the M37 gate:
    start→channel **5.93 s** (warm-node p50); state any regression honestly.
    The cold-image comparison stays OWED unless a genuinely image-less node
    exists — never fake it by deleting node images.
+
+## Perceived latency — the transition fast follow (#586)
+
+The agent store polls `GET /api/agents` every **500 ms**
+(`packages/client-logic/src/agentStore.ts`, `POLL_INTERVAL_MS = 500`); that
+interval is #361's sub-second freshness bound for every page and is unchanged.
+(An earlier lane note said 250 ms — the code says 500.)
+
+On top of that poll, an open agent page follows a transition at **250 ms**
+(`packages/client-logic/src/useTransitionRefresh.ts`):
+
+- active while the agent is `starting`, or its `channelState` is
+  `connecting`/`disconnected`;
+- one immediate refresh on activation, then one every `TRANSITION_POLL_MS`
+  (250 ms); `refresh()` single-flights, so a slow request never overlaps;
+- the timer is cleared on unmount and as soon as the agent is
+  `running`/`connected` (or `off`/`error`), leaving only the 500 ms poll.
+
+Both frontends use the same spelling (`isTransitionPhase`): the classic
+`AgentPage` and the console-next `Workspace`. A pushed status stream
+(a new cross-pod channel, an authenticated SSE route, fan-out on every
+runtime write) was assessed as more than the lane's one-day gate and is
+issue #589 with a design note.
+
+The perceived delta: up to ~250 ms less poll wait while a start or a channel
+connect is in flight, on top of the reconciler's ≤1 s observation. The live
+browser measurement (start → chat-ready vs the channel line) is OWED until
+the console image carrying #585/#586 is deployed.

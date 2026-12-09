@@ -1,3 +1,4 @@
+import type * as TransitionRefreshModule from '@agents-jukebox/client-logic/useTransitionRefresh';
 import type { AgentSummary, CurrentUserResponse, SessionSummary } from '@agents-jukebox/shared';
 import { act, fireEvent, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -5,6 +6,19 @@ import { App } from './App';
 import { dismissNotice, notifyNotice } from './data/notices';
 import { WAKE_UPLOAD_CANCELLED_MESSAGE } from './lib/useWakeUpload';
 import { renderWithUi } from './test/renderApp';
+
+// #586 — the hook's cadence lives in client-logic's unit test; here the
+// workspace wiring (which summary drives it) is pinned.
+const transitionCalls = vi.hoisted(() => [] as boolean[]);
+vi.mock('@agents-jukebox/client-logic/useTransitionRefresh', async (importOriginal) => {
+  const actual = await importOriginal<typeof TransitionRefreshModule>();
+  return {
+    ...actual,
+    useTransitionRefresh: (active: boolean) => {
+      transitionCalls.push(active);
+    },
+  };
+});
 
 const USER: CurrentUserResponse = {
   sub: 'user-sub',
@@ -104,6 +118,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  transitionCalls.length = 0;
   dismissNotice();
 });
 
@@ -190,6 +205,29 @@ describe('App routes', () => {
     renderWithUi(<App />, { entries: ['/next/agents/a1/sessions/s1'] });
     expect(await screen.findByRole('heading', { name: 'Q4 report' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Chat' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('#586: a starting agent activates the transition fast follow', async () => {
+    installFetch({
+      me: 'signed-in',
+      agents: [{ ...AGENT, status: 'starting', channelState: 'connecting' }],
+      sessions: [SESSION],
+    });
+    renderWithUi(<App />, { entries: ['/next/agents/a1'] });
+    expect(await screen.findByText('Conversation')).toBeInTheDocument();
+    await vi.waitFor(() => expect(transitionCalls).toContain(true));
+    expect(transitionCalls.at(-1)).toBe(true);
+  });
+
+  it('#586: a running, connected agent never activates the fast follow', async () => {
+    installFetch({
+      me: 'signed-in',
+      agents: [{ ...AGENT, status: 'running', channelState: 'connected' }],
+      sessions: [SESSION],
+    });
+    renderWithUi(<App />, { entries: ['/next/agents/a1'] });
+    expect(await screen.findByText('Conversation')).toBeInTheDocument();
+    expect(transitionCalls).not.toContain(true);
   });
 
   it('gives a non-owner admin the note instead of the Chat/Terminal switch, keeping Settings and lifecycle', async () => {
