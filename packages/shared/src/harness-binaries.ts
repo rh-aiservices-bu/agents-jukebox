@@ -36,6 +36,8 @@ export const HARNESS_BINARIES: Record<Harness, readonly string[]> = {
     '/usr/local/bin/curl',
     '/usr/local/bin/codex',
     '/usr/local/lib/node_modules/@openai/codex/**',
+    // #384 — the adapter's Rust binary opens the TLS connection; the node shim only execs it.
+    '/usr/local/lib/node_modules/@zed-industries/**',
   ],
   ompbox: ['/usr/bin/curl', '/usr/local/bin/curl', '/usr/local/bin/omp'],
   // #378 — Hermes is a Python program: the venv interpreter opens the TLS

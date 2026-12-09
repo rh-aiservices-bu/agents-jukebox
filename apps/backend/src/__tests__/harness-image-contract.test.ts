@@ -95,14 +95,15 @@ describe('harness image contract table (#397)', () => {
   });
 });
 
-// #505 — the image start wrapper is one file with three consumers (both
-// Containerfiles and the executable contract); a one-sided edit must fail
-// here, not in a published image.
+// #505 — the image start wrapper is one file shared by the three
+// session-host carriers' Containerfiles (ocbox, hmbox, cxbox) and the
+// executable contract; a one-sided edit must fail here, not in a published
+// image.
 describe('session-host main wrapper (#505)', () => {
   const wrapper = readFileSync(join(IMAGES, 'session-host-main'), 'utf8');
 
-  it('is installed at SESSION_HOST_MAIN_PATH by both carriers', () => {
-    for (const key of ['ocbox', 'hmbox']) {
+  it('is installed at SESSION_HOST_MAIN_PATH by every carrier', () => {
+    for (const key of ['ocbox', 'hmbox', 'cxbox']) {
       const containerfile = readFileSync(join(IMAGES, key, 'Containerfile'), 'utf8');
       expect(containerfile, key).toContain(
         `COPY images/session-host-main ${SESSION_HOST_MAIN_PATH}`,
