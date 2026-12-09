@@ -33,12 +33,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   one same-host `/next` Route) and
   `.github/workflows/console-next-image.yml` builds and verifies the static
   image. No backend or session-host change.
-- feat(ompbox): ompbox is chat-declared (#387, M28 28.1d) — omp speaks ACP
-  natively and the image's `ompbox-session` wrapper adds the model flag it
-  requires (`omp acp` alone answers an empty turn); the catalog row pins
-  `ompbox:18.12.2-48`, `sessionCommand ['/usr/local/bin/ompbox-session']`,
-  `sessionResume: true`. Wire record `logs/m28/387-wire/`.
-
 - feat(ompbox): the ompbox image carries the ACP session layer (#387,
   M28 28.1d) — omp is its own ACP server (`omp acp`), and a new
   `ompbox-session` wrapper execs `omp --allow-home --model
