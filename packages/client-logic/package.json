@@ -60,7 +60,7 @@
   },
   "devDependencies": {
     "@agents-jukebox/tsconfig": "workspace:*",
-    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.0",
     "happy-dom": "^21.0.4",
