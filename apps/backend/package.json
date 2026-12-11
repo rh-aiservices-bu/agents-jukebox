@@ -23,7 +23,7 @@
     "fastify-plugin": "6.0.1",
     "jose": "6.2.12",
     "pg": "8.23.1",
-    "ws": "8.22.0",
+    "ws": "8.23.1",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
