@@ -2225,20 +2225,30 @@ describe('reconciler loop (unit)', () => {
       trigger: 'manual',
       outcome: 'channel',
     });
+    const fields: Record<string, unknown> = lines[0]?.fields ?? {};
     // The written stamp is the tick's `now()`, so it postdates the hello by
     // the 1 s set above: `delta` refuses the impossible order and omits it.
-    expect(lines[0]?.fields).not.toHaveProperty('runningToChannelMs');
-    // The defect signature: the start -> running split is present, not dropped.
-    expect(lines[0]?.fields.startToRunningMs as number).toBeGreaterThanOrEqual(0);
-    for (const key of ['intentToStartMs', 'requestToRunningMs', 'requestToChannelMs']) {
-      expect(typeof lines[0]?.fields[key]).toBe('number');
-    }
+    expect(fields).not.toHaveProperty('runningToChannelMs');
+    // The defect signature: every retained phase is present AND nonnegative.
+    // A dropped phase (the pre-fix snapshot) or a clamped/negative one fails
+    // on its own key, not on a shared matcher.
+    expect(fields.intentToStartMs as number).toBeGreaterThanOrEqual(0);
+    expect(fields.startToRunningMs as number).toBeGreaterThanOrEqual(0);
+    expect(fields.requestToRunningMs as number).toBeGreaterThanOrEqual(0);
+    expect(fields.requestToChannelMs as number).toBeGreaterThanOrEqual(0);
+
+    // One emission, one clear. The fake clear is a spy (a no-op store), and a
+    // duplicate clear would wipe whatever intent a later start writes: the
+    // store clears by agent id alone (agent-runtime-store.ts clearStartIntent).
+    expect(harness.runtimeStore.clearStartIntent).toHaveBeenCalledTimes(1);
     expect(harness.runtimeStore.clearStartIntent).toHaveBeenCalledWith(A);
 
-    // The intent is cleared and the phase recorded: a later tick emits nothing.
+    // The intent is cleared and the phase recorded: a later connected tick
+    // emits no line and clears nothing (a second clear is the regression).
     harness.due(A);
     await harness.loop.tickOnce();
     expect(harness.timingLogs.filter((line) => line.msg === 'agent start timing')).toHaveLength(1);
+    expect(harness.runtimeStore.clearStartIntent).toHaveBeenCalledTimes(1);
   });
 
   it('#585: a chat connect with no start intent logs nothing (a reconcile/reconnect)', async () => {

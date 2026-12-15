@@ -84,10 +84,15 @@ forces one completion kind. Its unit tests are
   `channel_state = 'connected'`, read back with `RETURNING`), so a start
   whose running observation and channel hello land in one tick reports
   `startToRunningMs` (tick-bounded, as above) and an exact
-  `requestToChannelMs`. In that same-tick ordering the recorded observation
-  postdates the hello, so running→channel is a negative delta that `delta`
-  omits by design; `runningToChannelMs` appears only when the reconciler
-  observed running on an earlier tick.
+  `requestToChannelMs`. The phase rules are timestamp-based, not tick-based:
+  `delta` omits a segment whose end is missing or earlier than its start
+  (`apps/backend/src/agents/start-timing.ts`, `ms >= 0`), so
+  `runningToChannelMs` is omitted exactly when the recorded running stamp is
+  later than the hello — the ordering recorded by the 2026-12-15 row below,
+  whose sampler trace shows the split-less wakes staying `starting` until one
+  finish wrote running and connected together, after the hello. A running
+  stamp and hello recorded in the same millisecond are a valid order and
+  print `0`, not a missing key.
 - **TLS/network time is included** in each delta (the timestamps are the
   console's own clock).
 
