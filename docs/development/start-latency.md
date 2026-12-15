@@ -78,21 +78,20 @@ forces one completion kind. Its unit tests are
   the pod that terminated the hello; a second replica would need a cross-pod
   connected signal (the existing #271 limitation), and today its claim would
   see the row's phase without the local socket and emit no line.
-- **A same-tick start carries the start→running split, not running→channel**
-  (#603). The connected-tick line takes `runningAt` from the `running_since`
-  its own `finish` wrote (the same `UPDATE` that records
-  `channel_state = 'connected'`, read back with `RETURNING`), so a start
-  whose running observation and channel hello land in one tick reports
-  `startToRunningMs` (tick-bounded, as above) and an exact
-  `requestToChannelMs`. The phase rules are timestamp-based, not tick-based:
-  `delta` omits a segment whose end is missing or earlier than its start
-  (`apps/backend/src/agents/start-timing.ts`, `ms >= 0`), so
-  `runningToChannelMs` is omitted exactly when the recorded running stamp is
-  later than the hello — the ordering recorded by the 2026-12-15 row below,
-  whose sampler trace shows the split-less wakes staying `starting` until one
-  finish wrote running and connected together, after the hello. A running
-  stamp and hello recorded in the same millisecond are a valid order and
-  print `0`, not a missing key.
+- **A same-tick start carries the start→running split; running→channel
+  follows the recorded order** (#603). The connected-tick line takes
+  `runningAt` from the `running_since` its own `finish` wrote (the same
+  `UPDATE` that records `channel_state = 'connected'`, read back with
+  `RETURNING`), so a start whose running observation and channel hello land
+  in one tick reports `startToRunningMs` (tick-bounded, as above) and an
+  exact `requestToChannelMs`. `runningToChannelMs` is omitted when either
+  endpoint is missing (no recorded running stamp for this run) or when the
+  recorded running stamp is later than the hello — `delta` refuses an
+  incomplete or negative segment (`apps/backend/src/agents/start-timing.ts`,
+  `ms >= 0`); a running stamp and hello in the same millisecond are a valid
+  order and print `0`. The 2026-12-15 row below recorded the negative
+  ordering: its sampler trace shows the split-less wakes staying `starting`
+  until one finish wrote running and connected together, after the hello.
 - **TLS/network time is included** in each delta (the timestamps are the
   console's own clock).
 
@@ -154,7 +153,10 @@ in every sample. The **split is not reliable**: present only when the
 reconciler had observed running on an earlier tick (the 1/6 sample:
 2 954 + 305 + 5 287 ms). A 300 ms `agent_runtime` sampler showed the
 split-less wakes stay `starting` until one finish writes running **and**
-connected **and** `running_since` — the ordering #603 fixes. So #595
+connected **and** `running_since` — the ordering #603 fixes. For the
+22:00:41 wake the hello landed 7 051 ms after the intent (41.572 s +
+7 051 ms = 48.62 s) while the finish stamped `running_since` at 48.97 s,
+so the observation postdates the connect by ≈0.35 s. So #595
 replaced "always missing" with a tick-alignment dependency; do not read
 this row as clearing the split.
 
