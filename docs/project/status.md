@@ -4,11 +4,14 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-09 night (**0.10.0 released** — the Phase 5 stable step;
-M28 and M36 closed). `main` carries tag **`v0.10.0`** (`6943c70a5`, merge
-of PR #576); `dev` carries the back-merge (`8fdb5d002`). The release image
-is `quay.io/rh-aiservices-bu/agents-jukebox:0.10.0@sha256:2c0662d2…`; the
-console deploy is owner-run (command in `logs/release-deploy-0.10.0.md`).
+Updated: 2026-12-15 (**fresh dev cluster, live rows re-run**). `main` still
+carries tag **`v0.10.0`** (`6943c70a5`); `dev` is the post-release perf
+lane at `12ff73906`. The development instance `aj-dev` moved to a new
+single-node cluster (`apps.cluster-rx46t.dyn.redhatworkshops.io`) and runs
+the **dev image**, not the release: `agents-jukebox:dev-bda206e@sha256:22c0d4b7…`
+(= `dev` code; `12ff73906` is docs-only over `bda206e24`). The release
+image stays `quay.io/rh-aiservices-bu/agents-jukebox:0.10.0@sha256:2c0662d2…`
+for `v0.10.0` deployments.
 
 ## 0.10.0 — the stable step (2026-12-09)
 
@@ -38,14 +41,46 @@ console deploy is owner-run (command in `logs/release-deploy-0.10.0.md`).
 
 ### OWED in 0.10.0 (never claimed as passed)
 
-- hmbox chat (platform provider disabled on the deployment).
-- Helm `replicaCount: 2` live rows (#271, owner-run).
-- M27 gate row 6's real-PAT write sub-check (policy fixed by #514).
-- #509's live pre-pull row.
+- Helm `replicaCount: 2` live rows (#271, owner-run). Re-run target: the
+  new `aj-dev` cluster.
+- M27 gate row 6's real-PAT write sub-check (policy fixed by #514) — needs
+  the owner's `github` provider on the new cluster.
+- #509's live pre-pull row — needs a genuinely cold node (the new cluster
+  is no longer cold for ocbox/hmbox).
 - The console-next S25 subset: Helm install, `tmux` true colour,
   ghostty-web, Firefox/Safari, large-file preview, gallery click-through,
-  `extraThemes` ConfigMap.
-- The session-host guard's ended-turn reproduction.
+  `extraThemes` ConfigMap — needs a console-next deploy on the new cluster.
+- The session-host guard's ended-turn reproduction (no shipped harness
+  leaves a permission open past its turn end).
+- The start-line **phase split** re-row (#603): on `dev-bda206e` the split
+  is emitted only when the running observation precedes the connect
+  (1/6 ocbox, 0/5 hmbox, 2026-12-15).
+
+## 2026-12-15 — new dev cluster, OWED rows re-run
+
+- **The dev cluster was rebuilt** (single node, OpenShift 4.21,
+  OpenShell 0.1.11, PostgreSQL 16, ODF CephFS RWX). `install.sh all` on
+  `dev` code (EXIT 0), realm + clients + three test users, gateway
+  registered with OIDC (never `--gateway-insecure`), six MaaS providers
+  created. The bootstrap found two environment traps now in
+  [`lessons.md`](lessons.md): platform profiles are imported but the
+  console attaches **provider instances** by name, and the credential file
+  quotes its values.
+- **Egress preflight PASS** on the new node (0.1.11, kernel 5.14):
+  allowed host `CONNECTED`, `policy.local` `POLICY_LOCAL`, out-of-policy
+  host denied, no broker panic — #295 stays closed.
+- **All six harnesses chat on the dev image**: ocbox, hmbox (clears the
+  OWED row — the provider is no longer disabled), ccbox, cxbox, qcbox,
+  ompbox; each start reached `running` + `connected` in 11–45 s and the
+  turn ended `end_turn`. cxbox streams a codex "model metadata not found"
+  notice as a non-final message before its answer — cosmetic.
+- **#595's OWED row is recorded, not cleared**: the line is emitted once
+  per start at the connected tick with an exact `requestToChannelMs`, but
+  the phase split needs the running observation on an earlier tick —
+  1/6 ocbox, 0/5 hmbox. #603 has the fix. Row in
+  [`start-latency.md`](../development/start-latency.md).
+- The start line's `trigger: wake` path (a message on a stopped agent)
+  was exercised unintentionally twice and wakes the agent correctly.
 
 ## 28.1 — the four chat adapters closed (2026-12-09)
 

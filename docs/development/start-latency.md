@@ -78,6 +78,15 @@ forces one completion kind. Its unit tests are
   the pod that terminated the hello; a second replica would need a cross-pod
   connected signal (the existing #271 limitation), and today its claim would
   see the row's phase without the local socket and emit no line.
+- **The split needs the running observation on an earlier tick** (#603).
+  The connected-tick line passes `runningAt = row.runningSince` from the
+  claim made *before* the converged `finish`, which writes
+  `running_since` together with `channel_state = 'connected'`. When the
+  running transition and the connect land in that one finish, `runningAt`
+  is null and `startToRunningMs`/`runningToChannelMs` are dropped —
+  `requestToChannelMs` stays exact. Measured 1/6 ocbox and 0/5 hmbox
+  wakes on the 2026-12-15 row below; #603 has the fix (the finish hands
+  back the stamp it wrote).
 - **TLS/network time is included** in each delta (the timestamps are the
   console's own clock).
 
@@ -119,6 +128,29 @@ slower on the current node, and the hmbox split puts the cost in
 start→running (sandbox bring-up), matching the parallel startup lane's
 node-side finding (volume publish 1.3–7.7 s per wake); it is not
 console-side. The cold-image row remains OWED (one warm node).
+
+### The 2026-12-15 row (fresh dev cluster, console `dev-bda206e`)
+
+Re-run on the replacement dev cluster (single node, OpenShell 0.1.11) to
+close the #595 OWED split. One agent per harness, warm start, then five
+wakes through `POST /api/agents/<id>/start` (the connected channel waited
+for, then stopped); the image was checked in the running pod, not by tag:
+
+| harness | n | intent→start | start→running | running→channel | p50 request→channel | p90 |
+|---|---|---|---|---|---|---|
+| ocbox | 6 | 0.28 s | 3.05 s (1/6) | 5.29 s (1/6) | 8.58 s | 11.31 s |
+| hmbox | 5 | 0.31 s | — (0/5) | — (0/5) | 11.38 s | 31.91 s |
+
+The ocbox `n=6` includes the warm-up start. Line placement and gating
+are correct — exactly one `outcome: channel` line per start, the intent
+cleared at emission, no repeat on later ticks, `requestToChannelMs` exact
+in every sample. The **split is not reliable**: present only when the
+reconciler had observed running on an earlier tick (the 1/6 sample:
+2 954 + 305 + 5 287 ms). A 300 ms `agent_runtime` sampler showed the
+split-less wakes stay `starting` until one finish writes running **and**
+connected **and** `running_since` — the ordering #603 fixes. So #595
+replaced "always missing" with a tick-alignment dependency; do not read
+this row as clearing the split.
 
 ## Perceived latency — the transition fast follow (#586)
 

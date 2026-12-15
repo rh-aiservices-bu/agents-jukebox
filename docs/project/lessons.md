@@ -12,10 +12,38 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 | Component | Version |
 |---|---|
 | OpenShift | 4.21.36 (single node, OVN-Kubernetes, ODF CephFS RWX) |
+| — since 2026-12-15 | the dev instance runs on a replacement single-node cluster (`apps.cluster-rx46t…`, OpenShift 4.21, kernel 5.14, ODF CephFS RWX + Ceph RBD RWO); same OpenShell 0.1.11 behaviour, egress preflight PASS again |
 | Agent Sandbox controller | v1.0.6 |
 | OpenShell gateway / supervisor / runtime / CLI | 0.1.10 (since 2026-11-28, #265) |
 | `openshell` namespace SCC uid range | 1000790000/10000 |
 | Keycloak | platform-side RHBK operator instance (realm `agents-jukebox`) |
+
+## Fresh-cluster bootstrap (2026-12-15)
+
+- **A platform profile is not a provider instance.** `install.sh profiles`
+  imports the seven platform profiles into the gateway catalog, but the
+  console attaches each harness's static provider **by name**
+  (`m8-<harness>-…`) in every create. With the profiles imported and no
+  instances, `POST /api/agents/:id/start` fails admission with
+  `provider 'm8-ocbox-opencode-maas' not found` and the console maps it to
+  `502 agent_runtime_failed` **with no gateway text in any log**. Create
+  the instances with the owner's credential (`openshell provider create
+  --name <id> --type <id> --credential <ENV>`, value read from an env
+  var) before the first start; no console restart is needed.
+- **Read the credential file's values without their quotes.** The dev
+  credential file stores `baseUrl: "…"` / `apiKey: "…"`. A key
+  registered with the surrounding quotes is two characters too long: the
+  gateway logs the MaaS `POST /v1/chat/completions` as ALLOWED and every
+  turn fails `prompt_failed`. `openshell provider update <id> --credential
+  <ENV>` rotates in place; a chat session that failed under the bad key
+  keeps failing, a new session works.
+- **The console's mutating routes parse bodies strictly.** `POST`/`DELETE`
+  with no body needs `-H 'Content-Type: application/json' -d '{}'`:
+  the header alone returns `400 invalid_body`, a body without the header
+  returns `415`. A `POST /start` that fails that way leaves the agent
+  `off`, and a later chat message still wakes it (wake-on-intent), so the
+  failure looks like a working start. Always print `%{http_code}` in row
+  scripts.
 
 ## OpenShell gateway behaviour
 
