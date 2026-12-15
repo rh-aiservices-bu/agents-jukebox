@@ -33,6 +33,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (capture + `--reset-values` + `--force-conflicts`) (#588). The chart
   default stays `prepull.enabled: false`; the live enable and its measurement
   are OWED on the owner-run deploy.
+- docs(rows): the 2026-12-15 live rows from the replacement dev cluster —
+  the #595 start-latency re-row (line placement PASS, phase split present
+  only when the running observation precedes the connect, 1/6 ocbox and
+  0/5 hmbox wakes, tracked as #603), all six harnesses chat end-to-end
+  (clears the hmbox OWED row), and the fresh-cluster bootstrap facts
+  (platform profiles versus provider instances, quoted credential values,
+  the console's strict body parsing) in
+  [`lessons.md`](docs/project/lessons.md) and
+  [`status.md`](docs/project/status.md).
 
 ## [0.10.0] — 2026-12-09
 
