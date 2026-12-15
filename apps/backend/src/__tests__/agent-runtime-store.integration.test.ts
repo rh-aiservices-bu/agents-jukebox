@@ -1028,7 +1028,9 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
           nextAttemptAt: new Date(Date.now() + 1_000),
         },
       );
-      expect(finished).toBe(true);
+      expect(finished.finished).toBe(true);
+      // A stopping outcome leaves the row not-running: no running stamp.
+      expect(finished.runningSince).toBeNull();
       expect((await runtimeRow(pool, agentId))?.stop_intent).toBeNull();
 
       // A crashed holder's marker (lease gone) must still keep the accept

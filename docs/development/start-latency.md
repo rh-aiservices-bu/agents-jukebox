@@ -78,15 +78,16 @@ forces one completion kind. Its unit tests are
   the pod that terminated the hello; a second replica would need a cross-pod
   connected signal (the existing #271 limitation), and today its claim would
   see the row's phase without the local socket and emit no line.
-- **The split needs the running observation on an earlier tick** (#603).
-  The connected-tick line passes `runningAt = row.runningSince` from the
-  claim made *before* the converged `finish`, which writes
-  `running_since` together with `channel_state = 'connected'`. When the
-  running transition and the connect land in that one finish, `runningAt`
-  is null and `startToRunningMs`/`runningToChannelMs` are dropped —
-  `requestToChannelMs` stays exact. Measured 1/6 ocbox and 0/5 hmbox
-  wakes on the 2026-12-15 row below; #603 has the fix (the finish hands
-  back the stamp it wrote).
+- **A same-tick start carries the start→running split, not running→channel**
+  (#603). The connected-tick line takes `runningAt` from the `running_since`
+  its own `finish` wrote (the same `UPDATE` that records
+  `channel_state = 'connected'`, read back with `RETURNING`), so a start
+  whose running observation and channel hello land in one tick reports
+  `startToRunningMs` (tick-bounded, as above) and an exact
+  `requestToChannelMs`. In that same-tick ordering the recorded observation
+  postdates the hello, so running→channel is a negative delta that `delta`
+  omits by design; `runningToChannelMs` appears only when the reconciler
+  observed running on an earlier tick.
 - **TLS/network time is included** in each delta (the timestamps are the
   console's own clock).
 

@@ -693,18 +693,24 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         }
         return;
       }
-      const failedFinished = await lease.finish(deps.db, row.agentId, holder, intent, {
-        observedState: observed,
-        attempts: 'increment',
-        lastError: code,
-        channelState: row.channelState,
-        nextAttemptAt: new Date(
-          Date.now() +
-            (exhausted
-              ? RECONCILE_EXHAUSTED_RETRY_MS
-              : (RECONCILE_STEP_BACKOFF_MS[attempts - 1] ?? RECONCILE_EXHAUSTED_RETRY_MS)),
-        ),
-      });
+      const { finished: failedFinished } = await lease.finish(
+        deps.db,
+        row.agentId,
+        holder,
+        intent,
+        {
+          observedState: observed,
+          attempts: 'increment',
+          lastError: code,
+          channelState: row.channelState,
+          nextAttemptAt: new Date(
+            Date.now() +
+              (exhausted
+                ? RECONCILE_EXHAUSTED_RETRY_MS
+                : (RECONCILE_STEP_BACKOFF_MS[attempts - 1] ?? RECONCILE_EXHAUSTED_RETRY_MS)),
+          ),
+        },
+      );
       // #585 — the start's attempt bound is terminal: one failed line, only
       // for a COMMITTED finish (a stale holder's line would clear a newer
       // intent's stamps).
@@ -713,7 +719,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       }
       return;
     }
-    const finished = await lease.finish(deps.db, row.agentId, holder, intent, {
+    const { finished } = await lease.finish(deps.db, row.agentId, holder, intent, {
       observedState: settled.outcome.observedState,
       appliedGeneration: settled.outcome.appliedGeneration,
       attempts: 'reset',
@@ -767,7 +773,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       channelState: row.channelState,
     });
     if (hostAction === 'converged') {
-      const finished = await lease.finish(deps.db, agent.id, holder, intent, {
+      const { finished, runningSince } = await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,
         attempts: 'reset',
@@ -778,6 +784,9 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       // #585 — a chat start completes at the channel open; the line is
       // emitted here, by the pod that observes the connection (the same
       // projection the UI calls chat-ready), with the hello's exact stamp.
+      // #603 — the running stamp is the one this finish just wrote: the
+      // running observation and the hello can land in the same tick, so the
+      // claim's pre-finish snapshot may predate the transition.
       // Only a live start intent emits: once the line clears it, a later
       // reconnect is not a new start.
       if (
@@ -792,7 +801,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
           agent.harness,
           claimStartedAt,
           'channel',
-          row.runningSince ?? undefined,
+          runningSince ?? undefined,
           new Date(connectedAt),
           true,
         );
@@ -805,7 +814,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       // chat declaration, or a restore). Never exec, whatever the live
       // catalog now says; the phase records `none` and the durable flag stays
       // the gate.
-      const finished = await lease.finish(deps.db, agent.id, holder, intent, {
+      const { finished } = await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,
         attempts: 'reset',
@@ -858,7 +867,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       return;
     }
     if (hostAction === 'exhausted') {
-      const finished = await lease.finish(deps.db, agent.id, holder, intent, {
+      const { finished, runningSince } = await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,
         attempts: 'keep',
@@ -871,14 +880,16 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         keepStopIntent: row.stopIntentPending,
       });
       // #585 — the channel bound is terminal for the start only once: a
-      // later recheck that stays unavailable emits nothing.
+      // later recheck that stays unavailable emits nothing. #603 — the
+      // running stamp is the one this finish wrote, never the pre-finish
+      // claim snapshot.
       if (finished && row.channelState !== 'unavailable') {
         logStartTiming(
           row,
           agent.harness,
           claimStartedAt,
           'unavailable',
-          row.runningSince ?? undefined,
+          runningSince ?? undefined,
         );
       }
       return;
