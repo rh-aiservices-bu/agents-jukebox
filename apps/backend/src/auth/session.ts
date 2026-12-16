@@ -46,6 +46,26 @@ export function rolesOf(claims: SessionClaims, cfg: Pick<AuthConfig, 'adminGroup
   return isAdmin(claims, cfg) ? ['admin'] : [];
 }
 
+// #627 — may this identity use the console at all? Off (no allowedGroups) =
+// yes, the pre-#627 behaviour. On = a member of the admin group or of any
+// allowed group, compared as exact full paths like isAdmin and group shares
+// (a nested `/x/agents-jukebox-users` matches nothing configured). Takes the
+// GROUPS, not the claims: a delegated bearer caller (`via` set) is never an
+// administrator, but its token's admin-group membership still lets it in.
+export function mayUseConsole(
+  groups: readonly string[],
+  cfg: { adminGroup: string | undefined; allowedGroups?: readonly string[] | undefined },
+): boolean {
+  const allowed = cfg.allowedGroups;
+  if (allowed === undefined) {
+    return true;
+  }
+  return (
+    (cfg.adminGroup !== undefined && groups.includes(cfg.adminGroup)) ||
+    groups.some((group) => allowed.includes(group))
+  );
+}
+
 declare module '@fastify/jwt' {
   interface FastifyJWT {
     payload: SessionClaims;

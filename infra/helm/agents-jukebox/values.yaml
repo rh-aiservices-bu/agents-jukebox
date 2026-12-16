@@ -107,6 +107,14 @@ console:
     clientId: agents-jukebox-console
     publicUrl: "" # e.g. https://agents-jukebox-<namespace>.apps.<cluster> — origin only, no path
     adminGroup: /agents-jukebox-admins
+    # #627 — AUTH_ALLOWED_GROUPS: comma-separated FULL Keycloak group paths
+    # whose members may use the console (exact match, like adminGroup);
+    # administrators are always allowed. Empty (the default) = everyone the
+    # realm authenticates, as before. The backend refuses to start on a
+    # malformed path. Example: /agents-jukebox-users
+    # Several paths: a comma in `--set` must be escaped (\,), so use a values
+    # file (or --set-string with \,) rather than a plain --set.
+    allowedGroups: ""
     sessionHours: 8
     sessionSecret:
       secretName: agents-jukebox-session # oc create secret generic agents-jukebox-session --from-literal=session-secret="$(openssl rand -base64 48)"

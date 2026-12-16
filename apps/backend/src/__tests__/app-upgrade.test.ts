@@ -20,6 +20,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { createApp } from '../app.js';
 import { createAppExposure } from '../apps/exposure.js';
 import { RELAY_BACKPRESSURE_BYTES, relayFrames, safeCloseCode } from '../apps/proxy.js';
+import type { AuthConfig } from '../auth/config.js';
 import type { SessionClaims } from '../auth/session.js';
 import {
   APP_PROXY_DEFAULTS,
@@ -206,6 +207,7 @@ async function makeUpgradeApp(opts: {
   statusMapThrows?: boolean;
   /** Seed agent A owned by this sub (no shares) — an owner-admin probe. */
   ownerSub?: string;
+  authConfig?: Partial<AuthConfig>;
 }): Promise<UpgradeApp> {
   const store = createMemoryAgentStore();
   const { agentA } =
@@ -241,7 +243,7 @@ async function makeUpgradeApp(opts: {
     cacheMs: 60_000,
   });
   const config = makeConfig(opts.upstreamPort, opts.configOverrides);
-  const auth = await testAuthDeps();
+  const auth = await testAuthDeps(opts.authConfig ? { config: opts.authConfig } : undefined);
   const app = await createApp({
     term: { gateway: {} as GatewayClient, config },
     agents: {
@@ -408,6 +410,19 @@ describe('#113 app upgrade — authentication', () => {
     const response = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, STRANGER) }));
     expect(response.statusLine).toBe('HTTP/1.1 404 Not Found');
     expect(JSON.parse(response.body)).toEqual({ error: { code: 'agent_not_found' } });
+    expect(upstream.connections).toBe(0);
+  });
+
+  it('an owner outside the allowed groups is a raw 403 group_required before any upstream dial (#627)', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({
+      upstreamPort: upstream.port,
+      authConfig: { allowedGroups: ['/team-a'] },
+    });
+    const response = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, OWNER) }));
+    expect(response.statusLine).toBe('HTTP/1.1 403 Forbidden');
+    expect(JSON.parse(response.body)).toEqual({ error: { code: 'group_required' } });
     expect(upstream.connections).toBe(0);
   });
 

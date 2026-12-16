@@ -217,3 +217,36 @@ describe('loadAuthConfig', () => {
     }
   });
 });
+
+// #627 — AUTH_ALLOWED_GROUPS: optional, full group paths, fail loud.
+describe('loadAuthConfig — AUTH_ALLOWED_GROUPS (#627)', () => {
+  it('leaves allowedGroups undefined when absent or exactly empty', async () => {
+    expect(loadAuthConfig(await baseEnv()).allowedGroups).toBeUndefined();
+    expect(
+      loadAuthConfig(await baseEnv({ AUTH_ALLOWED_GROUPS: '' })).allowedGroups,
+    ).toBeUndefined();
+  });
+
+  it('loads, trims and de-duplicates the list', async () => {
+    const env = await baseEnv({ AUTH_ALLOWED_GROUPS: ' /a , /b/c,/a ' });
+    expect(loadAuthConfig(env).allowedGroups).toEqual(['/a', '/b/c']);
+  });
+
+  it.each([
+    ['a short name', '/a,users'],
+    ['a trailing slash', '/a/'],
+    ['a double slash', '/a//b'],
+    ['no group at all', ' , '],
+    ['whitespace only', '   '],
+  ])('rejects %s without echoing the value', async (_label, value) => {
+    const env = await baseEnv({ AUTH_ALLOWED_GROUPS: value });
+    let message = '';
+    try {
+      loadAuthConfig(env);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toMatch(/AUTH_ALLOWED_GROUPS/);
+    if (value.trim() !== '') expect(message).not.toContain(value.trim());
+  });
+});

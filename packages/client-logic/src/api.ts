@@ -11,6 +11,11 @@
  * route — a 401 there also ends the SPA session.
  */
 export const AUTH_UNAUTHORIZED_EVENT = 'auth:unauthorized';
+/** #627 — a 403 `group_required` mid-session: the console's allowed-groups
+ *  setting now refuses this person. Dispatched for that code only; any other
+ *  403 is an ordinary refusal and dispatches nothing. */
+export const AUTH_GROUP_REQUIRED_EVENT = 'auth:group-required';
+const GROUP_REQUIRED_CODE = 'group_required';
 
 export class ApiError extends Error {
   readonly status: number; // 0 for a network failure
@@ -106,7 +111,11 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
     window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT));
   }
   if (!res.ok) {
-    throw await toApiError(res);
+    const err = await toApiError(res);
+    if (res.status === 403 && err.code === GROUP_REQUIRED_CODE) {
+      window.dispatchEvent(new CustomEvent(AUTH_GROUP_REQUIRED_EVENT));
+    }
+    throw err;
   }
   return res;
 }

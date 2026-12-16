@@ -87,6 +87,89 @@ describe('auth gate', () => {
     await app.close();
   });
 
+  // #627 — the allowed-groups refusal on every non-public route.
+  describe('allowed groups (#627)', () => {
+    const ALLOWED = ['/agents-jukebox-users'];
+
+    it('every non-public /api route answers 403 group_required to a session outside the allowed groups', async () => {
+      const app = await createEnumerationApp({
+        auth: await testAuthDeps({ config: { allowedGroups: ALLOWED } }),
+      });
+      const apiRoutes = app.authRouteTable.filter(
+        (r) => r.url === '/api' || r.url.startsWith('/api/'),
+      );
+      const headers = sessionHeaders(app, TEST_USER);
+      let checked = 0;
+      for (const route of apiRoutes) {
+        if (PUBLIC_API_ROUTES.has(route.url)) continue;
+        const res = await app.inject({ method: route.method as 'GET', url: route.url, headers });
+        expect(res.statusCode, `${route.method} ${route.url}`).toBe(403);
+        if (route.method !== 'HEAD') {
+          expect(res.json().error.code, `${route.method} ${route.url}`).toBe('group_required');
+        }
+        checked += 1;
+      }
+      expect(checked).toBeGreaterThan(0);
+      await app.close();
+    });
+
+    it('a refused /api navigation is never redirected: the JSON 403 stays', async () => {
+      const app = await createApp({
+        auth: await testAuthDeps({ config: { allowedGroups: ALLOWED } }),
+      });
+      const res = await withSession(
+        app,
+        TEST_USER,
+      )({
+        method: 'GET',
+        url: '/api/agents',
+        headers: { 'sec-fetch-mode': 'navigate', accept: 'text/html' },
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.headers.location).toBeUndefined();
+      expect(res.json().error.code).toBe('group_required');
+      await app.close();
+    });
+
+    it('the same session is served once the user is a member, and an administrator always is', async () => {
+      const app = await createApp({
+        auth: await testAuthDeps({ config: { allowedGroups: ALLOWED } }),
+      });
+      const member = await withSession(app, { ...TEST_USER, groups: ALLOWED })({
+        method: 'GET',
+        url: '/api/auth/me',
+      });
+      expect(member.statusCode).toBe(200);
+      const admin = await withSession(app, TEST_ADMIN)({ method: 'GET', url: '/api/auth/me' });
+      expect(admin.statusCode).toBe(200);
+      await app.close();
+    });
+
+    it('a refused session can still sign out', async () => {
+      const app = await createApp({
+        auth: await testAuthDeps({ config: { allowedGroups: ALLOWED } }),
+      });
+      const res = await withSession(app, TEST_USER)({ method: 'POST', url: '/api/auth/logout' });
+      expect(res.statusCode).toBe(200);
+      await app.close();
+    });
+
+    it('a session issued before the setting is refused on its next request', async () => {
+      const before = await testAuthDeps();
+      const after = await testAuthDeps({ config: { allowedGroups: ALLOWED } });
+      const appBefore = await createApp({ auth: before });
+      const appAfter = await createApp({ auth: after });
+      const headers = sessionHeaders(appBefore, TEST_USER);
+      const ok = await appBefore.inject({ method: 'GET', url: '/api/auth/me', headers });
+      expect(ok.statusCode).toBe(200);
+      const refused = await appAfter.inject({ method: 'GET', url: '/api/auth/me', headers });
+      expect(refused.statusCode).toBe(403);
+      expect(refused.json().error.code).toBe('group_required');
+      await appBefore.close();
+      await appAfter.close();
+    });
+  });
+
   it('public routes are reachable anonymously', async () => {
     const app = await createApp({ auth: await testAuthDeps() });
     const health = await app.inject({ method: 'GET', url: '/api/health' });
@@ -636,6 +719,93 @@ describe('delegated bearer authentication (#364)', () => {
       const token = await auth.idp.signAccessToken(
         bearerClaims({ groups: ['/agents-jukebox-admins'] }),
       );
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/admin/harnesses',
+        headers: bearer(token),
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error.code).toBe('route_not_delegable');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a token outside the allowed groups answers 403 group_required before any upsert (#627)', async () => {
+    const auth = await testAuthDeps({
+      config: {
+        delegatedAudience: BEARER_AUDIENCE,
+        delegatedClients: [BEARER_CLIENT],
+        allowedGroups: ['/agents-jukebox-users'],
+      },
+    });
+    const upserts: unknown[] = [];
+    auth.stores.upsertUser = async (u) => {
+      upserts.push(u);
+      throw new Error('must not be reached');
+    };
+    const { app } = await bearerAgentsApp(auth);
+    try {
+      const token = await auth.idp.signAccessToken(bearerClaims({ groups: ['/other'] }));
+      const res = await app.inject({ method: 'GET', url: '/api/agents', headers: bearer(token) });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error.code).toBe('group_required');
+      expect(upserts).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('an admin-group token is let in under allowed groups but stays non-admin (#627)', async () => {
+    const auth = await testAuthDeps({
+      config: {
+        delegatedAudience: BEARER_AUDIENCE,
+        delegatedClients: [BEARER_CLIENT],
+        allowedGroups: ['/agents-jukebox-users'],
+      },
+    });
+    const { app } = await bearerAgentsApp(auth);
+    try {
+      const token = await auth.idp.signAccessToken(
+        bearerClaims({ groups: ['/agents-jukebox-admins'] }),
+      );
+      // Let in by the admin-group membership (not 403 group_required)...
+      const list = await app.inject({ method: 'GET', url: '/api/agents', headers: bearer(token) });
+      expect(list.statusCode).toBe(200);
+      // ...yet never an administrator.
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/admin/harnesses',
+        headers: bearer(token),
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error.code).toBe('route_not_delegable');
+      // A member of an allowed group is let in too.
+      const member = await auth.idp.signAccessToken(
+        bearerClaims({ groups: ['/agents-jukebox-users'] }),
+      );
+      const memberList = await app.inject({
+        method: 'GET',
+        url: '/api/agents',
+        headers: bearer(member),
+      });
+      expect(memberList.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('an off-list route still answers route_not_delegable first (#627)', async () => {
+    const auth = await testAuthDeps({
+      config: {
+        delegatedAudience: BEARER_AUDIENCE,
+        delegatedClients: [BEARER_CLIENT],
+        allowedGroups: ['/agents-jukebox-users'],
+      },
+    });
+    const app = await createEnumerationApp({ auth });
+    try {
+      const token = await auth.idp.signAccessToken(bearerClaims({ groups: ['/other'] }));
       const res = await app.inject({
         method: 'GET',
         url: '/api/admin/harnesses',

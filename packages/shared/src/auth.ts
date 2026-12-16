@@ -42,6 +42,7 @@ export const AUTH_ERROR_CODES = [
   'state_expired',
   'login_failed',
   'session_too_large',
+  'group_required',
 ] as const;
 
 export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[number];
@@ -51,3 +52,10 @@ export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[number];
 // consumer (#75's login UI) reads it from the contract instead of
 // hardcoding the string.
 export const AUTH_ERROR_QUERY_PARAM = 'auth_error';
+
+// #627 — the classic console's sign-in page posts a refused callback's code on
+// this same-origin channel so console-next's popup flow can show the refusal
+// (the popup lands on the classic page, which strips the query parameter).
+// Other pages under /apps share the origin: a receiver treats a message as
+// untrusted input and acts only on the exact `group_required` value.
+export const AUTH_ERROR_CHANNEL = 'agents-jukebox:auth-error';

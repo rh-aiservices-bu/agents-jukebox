@@ -26,7 +26,7 @@ import {
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { isSameOrigin } from '../auth/origin.js';
-import { isAdmin, SESSION_COOKIE, type SessionClaims } from '../auth/session.js';
+import { isAdmin, mayUseConsole, SESSION_COOKIE, type SessionClaims } from '../auth/session.js';
 import { APP_PROXY_DEFAULTS, type BackendConfig } from '../config.js';
 import { errorCode, type SandboxSummary } from '../gateway/client.js';
 import type { TermRevocation } from '../term/revocation.js';
@@ -73,6 +73,8 @@ export interface AppProxyDeps {
    *  `X-Forwarded-Proto`; the proxied app never sees the origin itself. */
   publicOrigin?: string;
   adminGroup: string | undefined;
+  /** #627 — `AUTH_ALLOWED_GROUPS`; absent = everyone the realm authenticates. */
+  allowedGroups?: readonly string[];
 }
 
 function appRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
@@ -312,6 +314,12 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
       const groups = Array.isArray(claims.groups) ? claims.groups : [];
       const admin =
         deps.adminGroup !== undefined && isAdmin(claims, { adminGroup: deps.adminGroup });
+      // #627 — the upgrade verifies the cookie itself (no `authenticate`), so it
+      // applies the same membership rule: a raw 403 before any lookup or dial.
+      if (!mayUseConsole(groups, deps)) {
+        rejectUpgrade(socket, 403, 'group_required');
+        return;
+      }
       // 2. The ONE parser both legs share (`prefix.ts`): the raw id keys the
       // cookie path and the upstream remainder, the decoded id keys the store
       // lookup, and a malformed id is the same 404 `route_not_found` the HTTP

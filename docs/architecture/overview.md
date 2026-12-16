@@ -1011,6 +1011,22 @@ amendment; realm setup in
   /api/auth/logout` clears the
   cookie and returns Keycloak's end-session URL (no `id_token_hint`, so
   Keycloak ≥ 18 asks for confirmation).
+- **Allowed groups (#627)** — optional `AUTH_ALLOWED_GROUPS` (full group
+  paths, exact match; administrators always allowed; absent = everyone the
+  realm authenticates). One pure check, `mayUseConsole`, runs where a person
+  becomes a principal: the sign-in callback (before the `users` upsert; the
+  refusal lands on `/?auth_error=group_required`), the `authenticate`
+  decorator (every cookie request, including `/apps` HTTP), the delegated
+  bearer branch (before its upsert) and the `/apps` WebSocket upgrade. The
+  code is `group_required` everywhere. Exempt: the Telegram channel service
+  credential (a service), `/term` tickets (minted only through a gated
+  route; a ticket minted just before a restart that turns the setting on
+  lives at most 30 s), `/agent-channel` and the usage ingest. A refusal does
+  not stop the person's running agents or Telegram link (see the
+  configuration page). console-next's sign-in popup lands on the classic
+  `/?auth_error=group_required`; that page posts the code on a same-origin
+  `BroadcastChannel` so the console-next tab shows the refusal. Configuration:
+  [`keycloak-configuration.md`](keycloak-configuration.md#who-may-sign-in-627).
 - **Gate** — one global `onRequest` hook, fail-closed: a request is
   `/api` if its raw path, its percent-decoded path or its matched route
   is under `/api`; only six exact routes are public (`/api/health`,

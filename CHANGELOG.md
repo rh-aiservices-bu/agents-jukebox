@@ -42,6 +42,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the console's strict body parsing) in
   [`lessons.md`](docs/project/lessons.md) and
   [`status.md`](docs/project/status.md).
+- feat(auth): a deployment can require membership of a Keycloak group to use
+  the console (#627). `console.auth.allowedGroups` (`AUTH_ALLOWED_GROUPS`,
+  dev-install `CONSOLE_ALLOWED_GROUPS`) lists full group paths;
+  administrators are always allowed. Off by default — existing installs are
+  unchanged; the stable example sets `/agents-jukebox-users`. A refused
+  sign-in creates no user row and lands on a page that says to ask an
+  administrator, with a "log in with another account" action; a session or
+  delegated token outside the groups answers `403 group_required`; an open
+  console page shows the refusal page at the next call, and console-next's
+  sign-in popup reports it.
 
 ### Security
 

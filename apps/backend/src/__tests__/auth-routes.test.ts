@@ -1,8 +1,9 @@
 import { Writable } from 'node:stream';
-import type { LightMyRequestResponse } from 'fastify';
+import type { FastifyServerOptions, LightMyRequestResponse } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../app.js';
+import type { AuthConfig } from '../auth/config.js';
 import { SESSION_COOKIE, STATE_COOKIE, STATE_TTL_SECONDS } from '../auth/session.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
@@ -19,12 +20,19 @@ function cookie(res: LightMyRequestResponse, name: string) {
 
 /** Drives a full login → authorize → callback round trip and returns the
  * app, idp and the callback response (cookies, redirect). */
-async function fullLogin(overrides?: { claims?: Record<string, unknown> }) {
-  const auth = await testAuthDeps();
+async function fullLogin(overrides?: {
+  claims?: Record<string, unknown>;
+  config?: Partial<AuthConfig>;
+  logger?: FastifyServerOptions['logger'];
+}) {
+  const auth = await testAuthDeps(overrides?.config ? { config: overrides.config } : undefined);
   if (overrides?.claims) {
     auth.idp.overrides.claims = overrides.claims;
   }
-  const app = await createApp({ auth });
+  const app = await createApp({
+    auth,
+    ...(overrides?.logger === undefined ? {} : { logger: overrides.logger }),
+  });
 
   const loginRes = await app.inject({
     method: 'GET',
@@ -244,6 +252,111 @@ describe('GET /api/auth/callback', () => {
     const hugeGroups = Array.from({ length: 400 }, (_, i) => `group-with-a-long-name-${i}`);
     const { callbackRes } = await fullLogin({ claims: { groups: hugeGroups } });
     expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=session_too_large`);
+  });
+});
+
+// #627 — the sign-in refusal. `captureStream` is declared further down; it is
+// a hoisted function declaration, so it is usable here.
+describe('GET /api/auth/callback — allowed groups (#627)', () => {
+  const allowed = { allowedGroups: ['/agents-jukebox-users'] };
+
+  it('a non-member is redirected to ?auth_error=group_required with no session cookie', async () => {
+    const { app, callbackRes } = await fullLogin({
+      claims: { groups: ['/somewhere-else'] },
+      config: allowed,
+    });
+    expect(callbackRes.statusCode).toBe(302);
+    expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=group_required`);
+    expect(cookie(callbackRes, SESSION_COOKIE)).toBeUndefined();
+    expect(cookie(callbackRes, STATE_COOKIE)?.value).toBe('');
+    await app.close();
+  });
+
+  it('writes no users row for a refused sign-in', async () => {
+    const auth = await testAuthDeps({ config: allowed });
+    auth.idp.overrides.claims = { groups: [] };
+    const upserts: unknown[] = [];
+    const real = auth.stores.upsertUser.bind(auth.stores);
+    auth.stores.upsertUser = async (u) => {
+      upserts.push(u);
+      return real(u);
+    };
+    const app = await createApp({ auth });
+    const loginRes = await app.inject({
+      method: 'GET',
+      url: '/api/auth/login',
+      headers: { origin: TEST_PUBLIC_URL },
+    });
+    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    if (stateCookie === undefined) throw new Error('no state cookie set by login');
+    const location = loginRes.headers.location as string;
+    const code = await auth.idp.authorize(location);
+    const state = new URL(location).searchParams.get('state') ?? '';
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      headers: { cookie: `${STATE_COOKIE}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
+    });
+    expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=group_required`);
+    expect(upserts).toEqual([]);
+    await app.close();
+  });
+
+  it('a member of an allowed group signs in', async () => {
+    const { app, callbackRes } = await fullLogin({
+      claims: { groups: ['/agents-jukebox-users'] },
+      config: allowed,
+    });
+    expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
+    expect(cookie(callbackRes, SESSION_COOKIE)).toBeDefined();
+    await app.close();
+  });
+
+  it('an administrator not in any allowed group signs in', async () => {
+    const { app, callbackRes } = await fullLogin({
+      claims: { groups: [TEST_ADMIN_GROUP] },
+      config: allowed,
+    });
+    expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
+    expect(cookie(callbackRes, SESSION_COOKIE)).toBeDefined();
+    await app.close();
+  });
+
+  it('a token without a groups claim is refused when the setting is on', async () => {
+    const { stream, text } = captureStream();
+    const { app, callbackRes } = await fullLogin({
+      claims: { groups: undefined },
+      config: allowed,
+      logger: buildLoggerOptions('info', stream),
+    });
+    expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=group_required`);
+    expect(text()).toContain('id token carries no groups claim');
+    expect(text()).toContain('sign-in refused');
+    await app.close();
+  });
+
+  it('the refusal logs a count and a code only', async () => {
+    const { stream, text } = captureStream();
+    const { app, code } = await fullLogin({
+      claims: { groups: ['/team-secret-name'] },
+      config: allowed,
+      logger: buildLoggerOptions('info', stream),
+    });
+    const out = text();
+    expect(code.length).toBeGreaterThan(0);
+    expect(out).not.toContain(code);
+    expect(out).toContain('group_required');
+    expect(out).toContain('groupCount');
+    for (const leaked of [
+      'alice',
+      'user-sub',
+      '/team-secret-name',
+      '/agents-jukebox-users',
+      'alice@example.com',
+    ]) {
+      expect(out, leaked).not.toContain(leaked);
+    }
+    await app.close();
   });
 });
 

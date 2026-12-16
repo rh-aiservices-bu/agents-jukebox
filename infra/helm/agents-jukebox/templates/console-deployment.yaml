@@ -382,6 +382,11 @@ spec:
               value: {{ .Values.console.auth.clientId | quote }}
             - name: AUTH_ADMIN_GROUP
               value: {{ .Values.console.auth.adminGroup | quote }}
+            {{- if .Values.console.auth.allowedGroups }}
+            # #627 — membership required to use the console; absent = off.
+            - name: AUTH_ALLOWED_GROUPS
+              value: {{ .Values.console.auth.allowedGroups | quote }}
+            {{- end }}
             - name: AUTH_SESSION_HOURS
               value: {{ .Values.console.auth.sessionHours | quote }}
             - name: AUTH_SESSION_SECRET_PATH

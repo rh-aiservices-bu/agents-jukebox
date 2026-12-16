@@ -1482,6 +1482,7 @@ export async function registerRoutes(
       allowedOrigin: auth.config.publicOrigin,
       publicOrigin: auth.config.publicOrigin,
       adminGroup: auth.config.adminGroup,
+      allowedGroups: auth.config.allowedGroups,
     });
   }
 

@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { type AppExposure, createAppExposure } from '../apps/exposure.js';
 import { rewriteSetCookie } from '../apps/proxy.js';
+import type { AuthConfig } from '../auth/config.js';
 import {
   APP_PROXY_DEFAULTS,
   type BackendConfig,
@@ -189,6 +190,7 @@ async function makeProxyApp(opts?: {
   statusMap?: Map<string, SandboxSummary>;
   statusMapThrows?: boolean;
   logStream?: Writable;
+  authConfig?: Partial<AuthConfig>;
 }): Promise<ProxyApp> {
   const store = createMemoryAgentStore();
   const { agentA } = await seedAgentFixture(store);
@@ -212,7 +214,7 @@ async function makeProxyApp(opts?: {
       cacheMs: 60_000,
     });
   const config = makeConfig(opts?.upstreamPort ?? 1, opts?.configOverrides);
-  const auth = await testAuthDeps();
+  const auth = await testAuthDeps(opts?.authConfig ? { config: opts.authConfig } : undefined);
   const app = await createApp({
     term: { gateway: {} as GatewayClient, config },
     agents: {
@@ -283,6 +285,44 @@ describe('#113 app proxy — authorization matrix', () => {
     expect(response.json()).toEqual({
       error: { code: 'agent_not_found', message: 'agent not found' },
     });
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+  });
+
+  it('the HTTP leg answers 403 group_required for an owner outside the allowed groups, before any exposure work (#627)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app, listServices } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      authConfig: { allowedGroups: ['/team-a'] },
+    });
+    const response = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    expect(response.statusCode).toBe(403);
+    expect(response.json().error.code).toBe('group_required');
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+  });
+
+  it('a refused /apps navigation is redirected to the fixed refusal URL, and HEAD too (#627)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app, listServices } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      authConfig: { allowedGroups: ['/team-a'] },
+    });
+    for (const method of ['GET', 'HEAD'] as const) {
+      const response = await withSession(
+        app,
+        OWNER,
+      )({
+        method,
+        url: `${APP_URL}x?secret=1`,
+        headers: { 'sec-fetch-mode': 'navigate' },
+      });
+      expect(response.statusCode).toBe(302);
+      // Fixed relative path: nothing from the request in it.
+      expect(response.headers.location).toBe('/?auth_error=group_required');
+    }
     expect(listServices).not.toHaveBeenCalled();
     expect(upstream.captures).toHaveLength(0);
   });
