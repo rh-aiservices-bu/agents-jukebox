@@ -42,17 +42,20 @@ Sandbox egress); `/api/ready` 200; OpenShell 0.1.11.
 
 ## Rows
 
-| Row | Command | Expected | Observed (verbatim) | Verdict |
+Run on the 0.8.1 release; row 9 on 0.9.0. The verbatim observations of
+rows 0 to 8 are in the gate comment on issue #371.
+
+| Row | Command | Expected | Observed | Verdict |
 | --- | --- | --- | --- | --- |
-| 0 | build + deploy | image/health | | |
-| 1 | egress preflight | `CONNECTED` + `POLICY_LOCAL` | | |
-| 2 | skill offering | provision 201; setup `skill_install_pending` | | |
-| 3 | skills before the prompt | agent reads `SKILL.md`; first task runs after it | | |
-| 4 | no source connection | sandbox cannot reach the skill source | | |
-| 5 | 300-file skill | installs at 100/s; one confirmation; prompt after | | |
-| 6 | first task once | one chat, one user message; reconnect adds none | | |
-| 7 | setup page | each missing kind closes; both themes | | |
-| 8 | reference client | delegated token provisions; key printed, token not | | |
+| 0 | build + deploy | image/health | two deploy-chain findings: stale ocbox catalog row, no offering sources configured | PASS with findings |
+| 1 | egress preflight | `CONNECTED` + `POLICY_LOCAL` | as expected | PASS |
+| 2 | skill offering | provision 201; setup `skill_install_pending` | as expected, after the catalog row was updated | PASS |
+| 3 | skills before the prompt | agent reads `SKILL.md`; first task runs after it | as expected | PASS |
+| 4 | no source connection | sandbox cannot reach the skill source | as expected | PASS |
+| 5 | 300-file skill | installs at 100/s; one confirmation; prompt after | run as 2 × 150 files, because one skill is capped at 200; the frame rate was not isolated | PASS (split) |
+| 6 | first task once | one chat, one user message; reconnect adds none | as expected | PASS |
+| 7 | setup page | each missing kind closes; both themes | as expected | PASS |
+| 8 | reference client | delegated token provisions; key printed, token not | as expected | PASS |
 | 9 | old-way agent | skills-free agent unchanged | 0.9.0 re-run (2026-12-08, console `dev-91f3273@sha256:438fb015…`): old-way `ocbox` agent (`1.19.3-37@sha256:9340b337…`, no recorded skills) started, channel open, chat round trip, zero `install_skills` frames, `GET /files/list` 200, save-points 409 `memory_unsupported` | PASS |
 
 ### 0. Build and deploy

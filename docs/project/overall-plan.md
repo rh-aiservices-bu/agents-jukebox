@@ -180,7 +180,7 @@ Record Store and work with it in a chat.
 
 | Milestone | Goal |
 |---|---|
-| **M29 — Coding orchestra workshop** | Runs first: a team of coding agents on Jukebox itself builds the rest of the phase. Stable namespace with its own gateway, tokens that expire within the hour, agent volumes on single-attach storage, the milestone skills in distributed mode. |
+| **M29 — Coding orchestra workshop** | A team of coding agents works on Jukebox itself. Planned to run first; it now follows M39. Tokens that expire within the hour, agent volumes on single-attach storage, the milestone skills in distributed mode. |
 | **M30 — Credential and audit guards** | Three defects from M18 and M21 on existing routes (audit line, credential variable collisions), fixed before the phase adds new routes and providers. |
 | **M31 — Dependency sweep** | The Dependabot updates open when the phase was planned, and one frontend test fix; the first load for the coding orchestra. |
 | **M32 — Harness images** | The harness image pipeline and base image, then the four coding harness images built here; a track of its own. |
@@ -192,6 +192,9 @@ Record Store and work with it in a chat.
 | **M26 — Declarative lifecycle** | Desired state and a reconciler, idle stop, wake on message. |
 | **M27 — Everyone** | Hermes harness, files, the My agents home, save points under git, a first non-coding offering; stable step 0.9.0. |
 | **M28 — Scale out** | Chat for the remaining harnesses, more than one console replica, usage metering, a first messaging channel (Telegram). |
+| **M39 — Consolidation and stable deployment 0.10.1** | Protect the repository and the database, then install a release on the stable cluster, with backups and the outstanding live rows. |
+| **M40 — Orchestra first load** | Small maintenance items, the first milestone the orchestra runs by itself. |
+| **M41 — console-next replaces the classic console** | One frontend: rollout, parity, removal of the classic console. |
 
 **Delivered in Phase 5, released as 0.10.0 (2026-12-09):** M22 (session
 spikes, PR #420), M32 (harness images, PR #422), M23 (session layer,
@@ -207,10 +210,9 @@ ccbox #385, qcbox #386, ompbox #387). M36's console-next spike (S25)
 landed beside the console at `/next/`. Migrations end at 046 and ADRs at
 020.
 
-**Outstanding after the phase, tracked outside 0.10.0:** M29's owner-run
-completion rows (#400, #402, #405); #537 (MaaS proxy usage attribution to
-the calling agent); the console-next follow-ups (#546–#548); M38 keeps
-upstream trackers (#393/OpenShell #6212) with no execution slot.
+**Remaining (re-cut 2026-12-16):** M39, then M29 with M40 as its first
+load, and M41. M38 tracks an upstream fix; M42 holds the candidates for
+Phase 6, which is not planned yet.
 
 ## Later (coarse, will change)
 

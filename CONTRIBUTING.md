@@ -9,7 +9,12 @@
 | `milestone/<name>` | One branch per milestone, cut from `dev`. All milestone work lands here through PRs, which CI gates like PRs into `dev`; merged back to `dev` via PR. |
 | `fix/<name>`, `spike/<name>` | Ad-hoc branches from `dev` for bug fixes and spikes; same PR path into `dev`. |
 
-- `main` and `dev` are protected: no direct pushes. Everything goes through PRs.
+- `main` and `dev` are protected by GitHub rulesets: a PR is required, the
+  CI jobs `Quality` and `Test` must pass, and deletion and force pushes are
+  refused. Nobody can bypass them. On a docs-only PR both jobs are skipped,
+  which counts as passed.
+- Secret scanning with push protection is on: a push that contains a known
+  secret format is refused. Dependabot alerts and security updates are on.
 - Never commit directly to `dev` or `main`.
 
 ## Workflow

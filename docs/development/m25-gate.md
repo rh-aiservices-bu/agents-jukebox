@@ -40,18 +40,24 @@ Sandbox egress); `/api/ready` 200; OpenShell 0.1.11.
 
 ## Rows
 
-| Row | Command | Expected | Observed (verbatim) | Verdict |
-| --- | --- | --- | --- | --- |
-| 0 | build + deploy | image/health | | |
-| 1 | realm | clients + scope | | |
-| 2 | egress preflight | `CONNECTED` + `POLICY_LOCAL` | | |
-| 3 | example offering | recorded | | |
-| a | delegated call | same id list | | |
-| b | provision | 201, release, pod image | | |
-| c | unsupported | 422 + rules | | |
-| d | recreate keeps release | same digest | | |
-| e | old way | starts | | |
-| n1–n5 | negatives | 409/401/401/401/403 | | |
+Run on 2026-12-06. The verbatim observations are in the gate comment on
+issue #417; this table carries the verdicts.
+
+| Row | Command | Expected | Verdict |
+| --- | --- | --- | --- |
+| 0 | build + deploy | image/health | PASS |
+| 1 | realm | clients + scope | PASS |
+| 2 | egress preflight | `CONNECTED` + `POLICY_LOCAL` | N/A — not run; no row of this gate claims the network works |
+| 3 | example offering | recorded | PASS |
+| a | delegated call | same id list | PASS |
+| b | provision | 201, release, pod image | PASS |
+| c | unsupported | 422 + rules | PASS — observed for an image outside the approved registry, not for the three documents below |
+| d | recreate keeps release | same digest | PASS |
+| e | old way | starts | PASS |
+| n1 | idempotency conflict | 409 | PASS |
+| n2 | wrong audience | 401 | PASS |
+| n3, n4 | unknown client, expired token | 401 | NOT RUN — covered by the route tests and S20 |
+| n5 | off-list route | 403 | PASS |
 
 ### 0. Build and deploy
 
