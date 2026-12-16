@@ -2086,7 +2086,8 @@ use. Do not set a custom `PUBLIC_URL` host — the Route would not serve it.
 to `logs/dev-install/<NS>.env`, fill the values, and pin `CONSOLE_DIGEST`
 to the release tag's console image digest. `stable-commands.sh -p <file>`
 prints the ordered `install.sh` invocations (it refuses without a suffix
-and a digest; it intentionally omits `controller`), and
+and a digest; it intentionally omits `controller`; the example sets
+`CONSOLE_ALLOWED_GROUPS=/agents-jukebox-users`, #627), and
 `check-stable.sh -p <file>` runs the recipe's `verify` against the
 instance — console health/ready, the login redirect to the realm, the
 gateway's OIDC log line, the six provider profiles, and the three
@@ -2543,6 +2544,7 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.issuer` | Keycloak realm issuer URL (`AUTH_ISSUER`) — no safe default; empty fails the console at startup |
 | `console.auth.publicUrl` | Console origin, no path (`AUTH_PUBLIC_URL`) — no safe default; empty fails the console at startup |
 | `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console`; dev-install overrides it with `agents-jukebox-console-web` when `CONSOLE_CLIENT_CONFIDENTIAL=true` |
+| `console.auth.allowedGroups` | Comma-separated full Keycloak group paths whose members may use the console (`AUTH_ALLOWED_GROUPS`, #627), default empty = everyone the realm authenticates; administrators are always allowed. The backend refuses to start on a malformed path. dev-install parameter `CONSOLE_ALLOWED_GROUPS` |
 | `console.auth.adminGroup` | Full Keycloak group path granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `/agents-jukebox-admins` — must start with `/`; the backend refuses to start otherwise (#196) |
 | `console.auth.sessionHours` | Session cookie lifetime in hours (`AUTH_SESSION_HOURS`), default `8`, range 1..24 |
 | `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
@@ -2633,6 +2635,8 @@ password prompt.
 | "The sign-in request could not be verified" (`state_mismatch`) | browser origin ≠ `console.auth.publicUrl` (state cookie not returned) |
 | Logged in but no admin | groups mapper *Add to ID token* off (log line: `id token carries no groups claim — check the console client groups mapper "Add to ID token" and "Full group path"`), *Full group path* off (log line: `id token groups carry short names — enable "Full group path" on the console client groups mapper`), or user not in `/agents-jukebox-admins`; groups refresh at next login |
 | Pod log `ERR: AUTH_ADMIN_GROUP must be a full Keycloak group path …` | `console.auth.adminGroup` set to a bare name or a malformed path — use the group's full path (`/agents-jukebox-admins`) |
+| Pod log `ERR: AUTH_ALLOWED_GROUPS must …` | `console.auth.allowedGroups` is malformed: use comma-separated full group paths (`/agents-jukebox-users`) |
+| Login page: "Your account is not in a group allowed…" (`?auth_error=group_required`) | the user is in no listed group, or the groups mapper is off (see the missing-claim warning); join the user to the group in Keycloak |
 | Logout ends on Keycloak "Invalid redirect uri" | `$PUBLIC_URL/` missing from Valid post-logout redirect URIs |
 | `403 origin_mismatch` on log out / terminal | page loaded from an origin other than `console.auth.publicUrl` |
 

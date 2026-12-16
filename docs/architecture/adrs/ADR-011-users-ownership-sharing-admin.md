@@ -447,3 +447,13 @@ owner's 2026-12-09 decision keeps conversation content owner/shared only,
 consistent with D1 and with the M29 "never read someone else's
 conversation" stance; an administrator who needs to read an agent's
 conversation must be given a share or the ownership.
+
+## Amendment 2026-12-16 (#627) — sign-in can require an allowed group
+
+Who may use the console was "anyone the realm authenticates". It can now be
+restricted by `AUTH_ALLOWED_GROUPS` (full paths, exact match; administrators
+are always allowed). The check is computed per request from the session's
+groups, like the admin role, so turning it on refuses existing sessions at
+their next request. It also applies to the delegated bearer subject (ADR-017
+unchanged: still never an administrator). The Telegram channel principal is
+not a person and is exempt. A refused sign-in creates no user row.
