@@ -4,10 +4,9 @@ Status: **revised with the owner on 2026-12-03 and mirrored to GitHub.**
 The owner settled the open decisions that day (see
 [Decisions](#decisions)). Milestones M22 to M31 and one issue per item
 exist, and each issue carries a spec comment revised to match, plus a
-decision comment where a decision applies. No `pipeline/*` label is
-applied yet: `plan-milestone` agrees the pipeline with the owner when a
-milestone starts and settles the technical questions the specs still
-list. A change to scope is made here first, then in the issues.
+decision comment where a decision applies. `plan-milestone` agrees the
+`pipeline/*` label with the owner when a milestone starts and settles the
+technical questions the specs still list. A change to scope is made here first, then in the issues.
 
 Re-cut the same evening, after the orchestra readiness review
 ([`phase-5-orchestra-readiness.md`](phase-5-orchestra-readiness.md)):
@@ -50,8 +49,10 @@ repository belongs to a milestone. #393 only tracks an upstream OpenShell
 fix and sits in the tracker milestone M38 (created 2026-12-08; see
 [Tracked, not scheduled](#tracked-not-scheduled)).
 
-Milestones added after this plan was mirrored (M34–M36) are recorded on
-the tracker and in `status.md`; M37 and M38 are below.
+Milestones added after this plan was mirrored: M34 to M36 are closed and
+recorded on the tracker and in `CHANGELOG.md`; M37 to M42 are below. The
+owner re-cut the remaining work on 2026-12-16, after an audit of 0.10.0
+(see [Decisions of 2026-12-16](#decisions-of-2026-12-16)).
 
 Read with:
 [`../../architecture/target-architecture.md`](../../architecture/target-architecture.md)
@@ -117,7 +118,23 @@ decision comment.
 | D8 | A ninth invariant: conversation content never appears in logs or audit lines | Accepted, without exception: message text, tool inputs and outputs, uploaded file names and contents, first-task text | 22.5, 23.8 |
 | D9 | Release points | Stable steps, not release ceremonies: 0.7.0 after M24, 0.8.0 after M33, 0.9.0 after M27, 0.10.0 after M28. A stable step is an immutable tag, pinned images, a demonstration scenario played end to end, and a deployment left in place | 24.5, 25.8, 27.6, 28.6 |
 
-### Further decisions taken the same day
+### Decisions of 2026-12-16
+
+Taken by the owner after the audit of 0.10.0. They override the older
+text of this plan where the two differ.
+
+| Subject | Decision |
+|---|---|
+| Users | The owner's team, for the next two to three months |
+| Stable instance | Runs on its own cluster, separate from the development cluster, with its own Keycloak deployed by hand (#611). It installs 0.10.1, because 0.10.0 lacks #581. Replaces "same cluster" and "same realm" in 29.2 |
+| Sign-in on the stable instance | Local users, to simulate people who are not administrators, plus company accounts through OpenShift or Google |
+| Backups | S3 or a local volume are both available; S3 is proposed (#612) |
+| Coding orchestra (M29) | Still a priority, after M39. Its first load is M40 |
+| console-next | Replaces the classic console (M41) |
+| D1, administrators and conversations | Hiding content from them in the console is enough for now. It becomes a deployment option later (#622): the law and union agreements require privacy in some organizations and administrator access in others. This amends "no exceptional access" |
+| Approvals | ompbox writing files without approval is accepted. Autonomous agents need it, and the sandbox limits the damage |
+
+### Further decisions taken on 2026-12-03
 
 #### Harness images
 
@@ -304,11 +321,15 @@ starts, since M21 or a fix may use one first.
 
 ### M29 — Coding orchestra workshop
 
-Runs first, in parallel with M22. Goal: a team of coding agents works on
-the rest of the phase, on Jukebox itself, between two owner decisions.
+Planned to run first; in the end the phase was built from the owner's
+workstation, and M29 now follows M39. Goal: a team of coding agents works
+on Jukebox itself, between two owner decisions.
 
-Gate: five agents run for 24 hours in the stable namespace and deliver
-one small milestone ready for the owner to merge into `dev`.
+Gate: five agents run for 24 hours on the stable instance and deliver
+M40 ready for the owner to merge into `dev`.
+
+Open: 29.4 (#402), the token service live rows (#615), then 29.7 (#405).
+29.2 (#400) moved to M39; the other items are closed.
 
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
@@ -551,6 +572,45 @@ approved rule matches no process; upstream
 ai-openshell/openshell#6212). Close an issue when the upstream fix lands
 and its re-test passes; close the milestone when empty.
 
+### M39 — Consolidation and stable deployment 0.10.1
+
+Make what was built trustworthy, then leave a release running.
+
+Gate: 0.10.1 runs on the stable cluster from the release tag, a restore
+has been rehearsed, the smoke check passes there, and every outstanding
+live row has a result or a written reason. Items land as single-issue PRs
+to `dev`.
+
+| Step | Issues |
+|---|---|
+| Before the install | #605 branch protection and scanners, #606 `/apps` off by default, #607 bound on stored session events, #608 who may attach a shared provider, #627 only members sign in, #628 vulnerable runtime dependencies, #603 start-timing split, then #610 the 0.10.1 release |
+| On the stable cluster | #611 Keycloak, #400 the install, #612 backup and restore, #613 the outstanding live rows |
+| Alongside | #609 the smoke check, #614 these documents |
+
+The cold-start rows of #613 come before the first agent is created: they
+need nodes that have never pulled the images.
+
+### M40 — Orchestra first load
+
+The first milestone the orchestra runs by itself (29.7): small,
+independent, low-risk items. If M29 is delayed they can be done from the
+workstation. #616 flaky tests, #617 Dependabot, #618 the data-analysis
+offering's image pin, #619 outdated operator documentation.
+
+### M41 — console-next replaces the classic console
+
+Gate: a user, an offering user and an administrator do their whole job in
+console-next on the stable instance, and `apps/frontend` is gone.
+
+Order: #546 rollout beside the classic console, #553 and #571 chat
+defects, #620 what only the classic console can do, #621 switch the
+default and remove the classic console (amends ADR-013).
+
+### M42 — Phase 6 candidates (not scheduled)
+
+A holding place, like M38 but for work of our own: no gate, no release,
+and it blocks nothing. #537, #550, #589, #590, #596, #622, #623.
+
 ### Tracked, not scheduled
 
 From 2026-12-08 these sit in **M38 — Upstream trackers (not scheduled)**,
@@ -610,49 +670,30 @@ runs, the work is done from the owner's workstation as before.
 - 29.3 must land before the orchestra moves to a cluster without shared
   storage.
 
-### Order of the open milestones (2026-12-08)
+### Order of the open milestones (2026-12-16)
 
-The phase plan above gives the original track order. With 0.9.0 released,
-the open milestones follow this order; `status.md` holds the live state.
+The sections above give the original track order. The work that remains
+follows this one; `status.md` holds the live state.
 
 ```mermaid
 flowchart LR
-  S((now)) --> M34["M34 — close 0.9.x<br/>fix #514 · decide #423"]
-  S --> W1["M37 wave 1<br/>#510 → #505 · #507 · #508"]
-  S -.-> M29["M29 — owner-run completion<br/>#389 · #400 · #402 · #405"]
-  W1 --> W2["M37 wave 2<br/>#506 · #509"]
-  W2 --> M28["M28 — remaining<br/>28.1 (after #505/#506) · 28.3 · 28.5"]
-  M29 -. "before an orchestra-run M28" .-> M28
-  M28 --> R["28.6 — 0.10.0"]
-  M36["M36 — S25 spike"] -. "parallel, no gate" .-> R
-  M38["M38 — upstream tracker"] -. "no execution slot" .-> R
+  P["M39, before the install<br/>#605 · #606 · #607 · #608 · #627 · #628 · #603"] --> R["#610<br/>release 0.10.1"]
+  K["#611<br/>Keycloak"] --> I["#400<br/>stable install"]
+  R --> I
+  I --> L["#612 backup<br/>#613 live rows"]
+  L --> M29["M29<br/>#402 → #615 → #405"]
+  M29 --> M40["M40<br/>first load"]
+  L --> M41["M41<br/>console-next"]
 ```
 
-Hard edges, not preferences:
-
-- **#510 before any cluster-heavy milestone.** It frees the 12 CPU
-  requests the past-due agents held; without it every live gate fights
-  the node.
-- **#505 and #506 before M28 28.1.** #505 moves the session-host start
-  into the image entrypoint and #506 defines the hello/ACP warm-up;
-  building the four new adapters first would make them rebase onto both.
-- **#509 after #505, ideally after 28.1.** The pre-pull DaemonSet should
-  render every catalog pin, including the four new harness images.
-- **M29 is owner-run and conditional.** Its gate is the 24-hour five-agent
-  run; it must close before the orchestra executes M28, but it does not
-  block manual M28 work.
-- **M36 is unsequenced.** Run it when the cluster and owner have capacity
-  (ideally after #510); it has no release and does not gate 0.10.0. Its
-  spike is **S25** (console-next, #522); **S24** is the 28.5 Telegram spike
-  (#390). The 2026-12-08 review fixed that numbering; `#522`'s title and the
-  milestone title carry S25, and #390's body keeps its stale S23 with a
-  correcting comment.
-- **M38 is not a step.** It stays open as the upstream tracker for
-  OpenShell #6212 and closes on a passing re-test.
-- **M28 is smaller than its issue count.** 28.2 (multi-replica, #271) is
-  merged on `dev` (PR #521); the remaining work is 28.1, 28.3, 28.5, then
-  28.6. 0.10.0 is the only release in this set; M34, M37 and M36 carry
-  none.
+- **#605 first.** M29 gives agents write access to this repository.
+- **#608 and #627 before company accounts arrive.** Without them anyone
+  who can sign in may create agents and attach the orchestra's GitHub
+  token.
+- **#615 before #405.** The 24-hour run depends on tokens that renew.
+- **M41 does not wait for M29.** It can run beside it, or be given to the
+  orchestra after M40.
+- **M38 and M42 are not steps.**
 
 ## Cross-repository work
 

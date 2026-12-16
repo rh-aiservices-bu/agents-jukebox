@@ -1,8 +1,9 @@
 # Target architecture — agents-jukebox (north star)
 
 Status: **proposed 2026-12-03, amended the same day** (see
-[Amendments](#amendments-of-2026-12-03)). This is where the system is going, not
-what is shipped. [`overview.md`](overview.md) describes the system as
+[Amendments](#amendments-of-2026-12-03)); largely delivered at 0.10.0 (see
+[Where Jukebox is today](#where-jukebox-is-today)). This is where the system
+is going, not a description of what is shipped. [`overview.md`](overview.md) describes the system as
 shipped; [`../project/plans/phase-5.md`](../project/plans/phase-5.md) is
 the plan that builds towards this document. Nothing here weakens an
 invariant in [`../../AGENTS.md`](../../AGENTS.md) or an ADR; where a
@@ -145,8 +146,8 @@ private volume mounted at `/sandbox/home`.
   reach (ADR-012).
 - Keycloak login, backend-enforced authorization (owner, shares, admin),
   quotas and the structured audit trail (ADR-011, ADR-015).
-- The digest-pinned harness catalog. Its five images move from the
-  owner's ccbox project to images built in this repository.
+- The digest-pinned harness catalog. Its six images are built in this
+  repository.
 - The tmux and xterm terminal bridge, which remains the developer
   interface (ADR-004).
 
@@ -555,7 +556,7 @@ sandbox it cannot widen.
 
 | Surface | Risk | Bound |
 |---|---|---|
-| Conversation history in PostgreSQL | A new store of sensitive content | Access follows the agent's owner and shares; retention is configurable; admin access to content is a policy decision to make; audit lines never carry message text |
+| Conversation history in PostgreSQL | A new store of sensitive content | Access follows the agent's owner and shares; retention is configurable; the console hides content from administrators (D1, #581), and a per-deployment choice is planned (#622); audit lines never carry message text |
 | Session channel from sandbox to console | An agent impersonating another agent | Per-agent credential substituted by the supervisor, bound to the session host binary and the console host; the channel accepts events only for its own agent |
 | Delegated tokens for Artie | A model choosing a different owner or wider scope | The owner comes from the token subject, never from a request field; scope is limited to provisioning; every call is audited with the calling client |
 | Offering-driven provisioning | A definition used to weaken policy | Jukebox validates the pinned definition itself; the network policy stays composer-owned; platform grants cannot be removed by an offering |
@@ -636,21 +637,13 @@ anything is built on top.
 - **Scope.** This is more product surface for the same team. Each step
   is cut to end on something a user can see.
 
-### To verify by spike
+### Verified by spike
 
-- Can a sandbox process hold a long-lived outbound connection to the
-  console Route, with the supervisor substituting its credential on the
-  handshake? In-cluster service names do not resolve from a sandbox, so
-  a Route is the target. Fallback: carry the session host's stdio over
-  the existing gRPC exec stream.
-- Does each harness restore a conversation after Stop and Start, from
-  state on the home volume alone?
-- How does each adapter's permission request map to allow once, allow
-  for this session and deny?
-- How are an offering's pinned skill directories made discoverable for
-  each harness, once delivered over the channel?
-- Does the deployed Keycloak build support standard token exchange for a
-  confidential client acting for a user?
+The questions listed here were answered before the features were built:
+the session channel (S18), session resume, permissions and skill
+discovery (S19, on OpenCode; the other harnesses were checked when their
+chat adapters were built), and token exchange (S20). The records are in
+[`../project/spikes/`](../project/spikes/).
 
 ### Decided
 
