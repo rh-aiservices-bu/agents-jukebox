@@ -50,7 +50,7 @@ export function Login() {
       loginTitle="Log in to agents-jukebox"
       loginSubtitle="Use your organization account to create, share and work with AI agents."
     >
-      {message && <Alert isInline variant={message.variant} title={message.title} />}
+      {message && <Alert isInline isLiveRegion variant={message.variant} title={message.title} />}
       <Button variant="primary" isBlock onClick={login} isDisabled={!canLogin}>
         Log in with SSO
       </Button>

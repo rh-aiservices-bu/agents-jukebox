@@ -13,8 +13,16 @@
  * never used.
  */
 
-import { AUTH_UNAUTHORIZED_EVENT } from '@agents-jukebox/client-logic/api';
-import type { AuthInfoResponse, CurrentUserResponse, LogoutResponse } from '@agents-jukebox/shared';
+import {
+  AUTH_GROUP_REQUIRED_EVENT,
+  AUTH_UNAUTHORIZED_EVENT,
+} from '@agents-jukebox/client-logic/api';
+import {
+  AUTH_ERROR_CHANNEL,
+  type AuthInfoResponse,
+  type CurrentUserResponse,
+  type LogoutResponse,
+} from '@agents-jukebox/shared';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 export const AUTH_INFO_PATH = '/api/auth/info';
@@ -127,6 +135,19 @@ export function useAuth(): AuthState {
     return () => window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, onUnauthorized);
   }, []);
 
+  // #627 — the allowed-groups setting now refuses this person mid-session.
+  useEffect(() => {
+    const onGroupRequired = (): void => {
+      if (statusRef.current !== 'signed-in') return;
+      setUser(null);
+      setStatus('signed-out');
+      setNotice('group_required');
+      setWaiting(false);
+    };
+    window.addEventListener(AUTH_GROUP_REQUIRED_EVENT, onGroupRequired);
+    return () => window.removeEventListener(AUTH_GROUP_REQUIRED_EVENT, onGroupRequired);
+  }, []);
+
   // The popup poll: one read per second plus a read on focus, closing the
   // popup on success. It stops on unmount, on a successful read, and after
   // the five-minute bound.
@@ -138,6 +159,22 @@ export function useAuth(): AuthState {
   }, []);
 
   useEffect(() => () => pollCleanup.current?.(), []);
+
+  // #627 — a refused callback lands the popup on the classic console, which
+  // posts the code here. Pages under /apps share the origin, so a message is
+  // untrusted: only the exact `group_required` value is acted on, and it only
+  // ever selects the fixed notice.
+  useEffect(() => {
+    if (status !== 'signed-out' || typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel(AUTH_ERROR_CHANNEL);
+    channel.onmessage = (event: MessageEvent): void => {
+      if (event.data !== 'group_required') return;
+      stopPolling(); // closes the popup
+      setPopupBlocked(false);
+      setNotice('group_required');
+    };
+    return () => channel.close();
+  }, [status, stopPolling]);
 
   const signIn = useCallback(() => {
     if (authInfo === null) {
@@ -154,6 +191,7 @@ export function useAuth(): AuthState {
     stopPolling();
     setWaiting(true);
     const startedAt = Date.now();
+    let lastRead: 'refused' | 'other' = 'other';
     let stopped = false;
     let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -170,12 +208,22 @@ export function useAuth(): AuthState {
       if (Date.now() - startedAt > SIGN_IN_MAX_MS) {
         cleanup();
         setWaiting(false);
-        setPopupBlocked(true);
+        if (lastRead === 'refused') {
+          setNotice('group_required');
+        } else {
+          setPopupBlocked(true);
+        }
         return;
       }
       try {
         const me = await readMe();
-        if (stopped || me === null || me === 'group_required') return;
+        if (stopped) return;
+        // A 403 from /me is NOT a reason to stop: a stale refused cookie
+        // answers 403 until the new sign-in replaces it, so stopping here
+        // would close the popup on someone just added to the group. The
+        // refusal itself arrives on the auth-error channel above.
+        lastRead = me === 'group_required' ? 'refused' : 'other';
+        if (me === null || me === 'group_required') return;
         cleanup();
         setUser(me);
         setStatus('signed-in');

@@ -8,8 +8,12 @@
  * item 1) ends the session the same way the expiry timer below does.
  */
 
-import { AUTH_UNAUTHORIZED_EVENT } from '@agents-jukebox/client-logic/api';
 import {
+  AUTH_GROUP_REQUIRED_EVENT,
+  AUTH_UNAUTHORIZED_EVENT,
+} from '@agents-jukebox/client-logic/api';
+import {
+  AUTH_ERROR_CHANNEL,
   AUTH_ERROR_CODES,
   AUTH_ERROR_QUERY_PARAM,
   type AuthErrorCode,
@@ -106,6 +110,18 @@ export function AuthProvider({ children, redirect = defaultRedirect }: AuthProvi
     const params = new URLSearchParams(location.search);
     if (!params.has(AUTH_ERROR_QUERY_PARAM) || location.pathname.startsWith('//')) {
       return;
+    }
+    // #627 — console-next's sign-in popup lands here; tell its tab why. Only a
+    // valid code goes out, and nothing else.
+    const code = params.get(AUTH_ERROR_QUERY_PARAM);
+    if (
+      code !== null &&
+      (AUTH_ERROR_CODES as readonly string[]).includes(code) &&
+      typeof BroadcastChannel !== 'undefined'
+    ) {
+      const channel = new BroadcastChannel(AUTH_ERROR_CHANNEL);
+      channel.postMessage(code);
+      channel.close();
     }
     params.delete(AUTH_ERROR_QUERY_PARAM);
     const rest = params.toString();
@@ -235,6 +251,20 @@ export function AuthProvider({ children, redirect = defaultRedirect }: AuthProvi
     };
     window.addEventListener(AUTH_UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, onUnauthorized);
+  }, []);
+
+  // #627 — the allowed-groups setting now refuses this person mid-session:
+  // show the same screen a reload would.
+  useEffect(() => {
+    const onGroupRequired = (): void => {
+      if (statusRef.current !== 'authenticated') {
+        return;
+      }
+      setUser(null);
+      setStatus('denied');
+    };
+    window.addEventListener(AUTH_GROUP_REQUIRED_EVENT, onGroupRequired);
+    return () => window.removeEventListener(AUTH_GROUP_REQUIRED_EVENT, onGroupRequired);
   }, []);
 
   const login = useCallback(() => {

@@ -1,8 +1,15 @@
+import { AUTH_GROUP_REQUIRED_EVENT } from '@agents-jukebox/client-logic/api';
 import type * as TransitionRefreshModule from '@agents-jukebox/client-logic/useTransitionRefresh';
-import type { AgentSummary, CurrentUserResponse, SessionSummary } from '@agents-jukebox/shared';
+import {
+  type AgentSummary,
+  AUTH_ERROR_CHANNEL,
+  type CurrentUserResponse,
+  type SessionSummary,
+} from '@agents-jukebox/shared';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { SIGN_IN_MAX_MS, SIGN_IN_POLL_MS } from './auth/useAuth';
 import { dismissNotice, notifyNotice } from './data/notices';
 import { WAKE_UPLOAD_CANCELLED_MESSAGE } from './lib/useWakeUpload';
 import { renderWithUi } from './test/renderApp';
@@ -172,6 +179,29 @@ describe('App auth', () => {
     );
   });
 
+  it('shows the refusal notice when a call reports auth:group-required mid-session (#627)', async () => {
+    installFetch({ me: 'signed-in', agents: [], sessions: [] });
+    renderWithUi(<App />);
+    expect(await screen.findByText('Mine')).toBeInTheDocument();
+    act(() => {
+      window.dispatchEvent(new CustomEvent(AUTH_GROUP_REQUIRED_EVENT));
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not in a group allowed/);
+    expect(
+      screen.getByRole('button', { name: 'Sign in with another account' }),
+    ).toBeInTheDocument();
+  });
+
+  it('ignores auth:group-required while signed out (#627)', async () => {
+    installFetch({ me: 'signed-out', agents: [], sessions: [] });
+    renderWithUi(<App />);
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    act(() => {
+      window.dispatchEvent(new CustomEvent(AUTH_GROUP_REQUIRED_EVENT));
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('returns to the sign-in screen when a call reports auth:unauthorized', async () => {
     installFetch({ me: 'signed-in', agents: [], sessions: [] });
     renderWithUi(<App />);
@@ -180,6 +210,77 @@ describe('App auth', () => {
       window.dispatchEvent(new CustomEvent('auth:unauthorized'));
     });
     expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+  });
+});
+
+// #627 — the popup lands on the classic console, which posts the refusal code
+// on a same-origin channel; the poll itself must keep ignoring a 403 from /me.
+describe('App sign-in popup refusal (#627)', () => {
+  it('a 403 from /me during the poll neither stops it nor closes the popup', async () => {
+    vi.useFakeTimers();
+    installFetch({ me: 'refused', agents: [], sessions: [] });
+    const close = vi.fn();
+    vi.spyOn(window, 'open').mockReturnValue({ close } as unknown as Window);
+    renderWithUi(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('after the time limit the last refused read shows the refusal, not popup blocked', async () => {
+    vi.useFakeTimers();
+    installFetch({ me: 'refused', agents: [], sessions: [] });
+    vi.spyOn(window, 'open').mockReturnValue({ close: vi.fn() } as unknown as Window);
+    renderWithUi(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // The bootstrap read already showed the notice; Sign in clears it.
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SIGN_IN_MAX_MS + 2 * SIGN_IN_POLL_MS);
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/not in a group allowed/);
+    expect(screen.queryByText(/popup/i)).not.toBeInTheDocument();
+  });
+
+  it('the auth-error channel closes the popup and shows the refusal, only for the exact code', async () => {
+    installFetch({ me: 'signed-out', agents: [], sessions: [] });
+    const close = vi.fn();
+    vi.spyOn(window, 'open').mockReturnValue({ close } as unknown as Window);
+    renderWithUi(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    const sender = new BroadcastChannel(AUTH_ERROR_CHANNEL);
+    sender.postMessage('login_failed');
+    sender.postMessage({ code: 'group_required' });
+    sender.postMessage('group_required ');
+    // Delivery is in order: once the exact code has been handled, the earlier
+    // ones have been too.
+    sender.postMessage('group_required');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not in a group allowed/);
+    expect(close).toHaveBeenCalledTimes(1);
+    sender.close();
+  });
+
+  it('ignores unknown channel messages', async () => {
+    installFetch({ me: 'signed-out', agents: [], sessions: [] });
+    const close = vi.fn();
+    vi.spyOn(window, 'open').mockReturnValue({ close } as unknown as Window);
+    renderWithUi(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    const sender = new BroadcastChannel(AUTH_ERROR_CHANNEL);
+    sender.postMessage('login_failed');
+    sender.postMessage('<b>x</b>');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(close).not.toHaveBeenCalled();
+    sender.close();
   });
 });
 

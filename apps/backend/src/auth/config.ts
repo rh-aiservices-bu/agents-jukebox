@@ -145,11 +145,12 @@ function parseDelegatedConfig(
   return { audience, clients };
 }
 
-/** #627 — AUTH_ALLOWED_GROUPS: comma-separated full group paths. Empty or
- *  absent = the setting is off. A value that names no group, or a malformed
- *  path, is a boot error (never silently "everyone"); messages never echo it. */
+/** #627 — AUTH_ALLOWED_GROUPS: comma-separated full group paths. Absent or
+ *  exactly empty = the setting is off. A value that names no group (commas or
+ *  whitespace only), or a malformed path, is a boot error (never silently
+ *  "everyone"); messages never echo it. */
 function parseAllowedGroups(env: Record<string, string | undefined>): string[] | undefined {
-  const raw = (env.AUTH_ALLOWED_GROUPS ?? '').trim();
+  const raw = env.AUTH_ALLOWED_GROUPS ?? '';
   if (raw.length === 0) {
     return undefined;
   }

@@ -303,6 +303,30 @@ describe('#113 app proxy — authorization matrix', () => {
     expect(upstream.captures).toHaveLength(0);
   });
 
+  it('a refused /apps navigation is redirected to the fixed refusal URL, and HEAD too (#627)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app, listServices } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      authConfig: { allowedGroups: ['/team-a'] },
+    });
+    for (const method of ['GET', 'HEAD'] as const) {
+      const response = await withSession(
+        app,
+        OWNER,
+      )({
+        method,
+        url: `${APP_URL}x?secret=1`,
+        headers: { 'sec-fetch-mode': 'navigate' },
+      });
+      expect(response.statusCode).toBe(302);
+      // Fixed relative path: nothing from the request in it.
+      expect(response.headers.location).toBe('/?auth_error=group_required');
+    }
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+  });
+
   it('a non-owner admin gets 403 admin_metadata_only before any exposure work (#581)', async () => {
     const upstream = await startUpstream();
     upstreams.push(upstream);

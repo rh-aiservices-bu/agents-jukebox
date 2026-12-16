@@ -49,7 +49,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   unchanged; the stable example sets `/agents-jukebox-users`. A refused
   sign-in creates no user row and lands on a page that says to ask an
   administrator, with a "log in with another account" action; a session or
-  delegated token outside the groups answers `403 group_required`.
+  delegated token outside the groups answers `403 group_required`; an open
+  console page shows the refusal page at the next call, and console-next's
+  sign-in popup reports it.
 
 ## [0.10.0] — 2026-12-09
 

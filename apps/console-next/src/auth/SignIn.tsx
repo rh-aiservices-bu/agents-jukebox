@@ -35,7 +35,7 @@ export function SignIn(props: SignInProps): ReactElement {
                   of this console to add you, or sign in with another account.
                 </p>
                 <div className="signin-actions">
-                  <button type="button" className="btn" onClick={onSignOut}>
+                  <button type="button" className="btn btn-quiet" onClick={onSignOut}>
                     Sign in with another account
                   </button>
                 </div>

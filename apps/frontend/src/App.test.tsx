@@ -1,5 +1,7 @@
+import { AUTH_GROUP_REQUIRED_EVENT } from '@agents-jukebox/client-logic/api';
 import { stubApi } from '@agents-jukebox/client-logic/testing';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { AUTH_ERROR_CHANNEL } from '@agents-jukebox/shared';
+import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { rememberLoginReturn } from './lib/loginReturn';
@@ -77,6 +79,34 @@ describe('App', () => {
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Log in with another account' }));
     await waitFor(() => expect(redirect).toHaveBeenCalledWith('https://kc.example/logout?x=1'));
+  });
+
+  it('a mid-session group_required ends the session on the Access denied screen (#627)', async () => {
+    stubApi(authenticatedApi());
+    renderWithProviders(<App />);
+    await screen.findByText('No agents yet');
+    act(() => {
+      window.dispatchEvent(new CustomEvent(AUTH_GROUP_REQUIRED_EVENT));
+    });
+    expect(await screen.findByRole('heading', { name: 'Access denied' })).toBeInTheDocument();
+    expect(screen.getByText(/not in a group allowed to use agents-jukebox/)).toBeInTheDocument();
+  });
+
+  it('posts a refused callback code on the auth-error channel, and only a valid code (#627)', async () => {
+    const received: unknown[] = [];
+    const listener = new BroadcastChannel(AUTH_ERROR_CHANNEL);
+    listener.onmessage = (event: MessageEvent) => received.push(event.data);
+    stubApi(anonymousApi());
+    renderWithProviders(<App />, { route: '/?auth_error=group_required' });
+    await screen.findByText(/not in a group allowed to use agents-jukebox/);
+    await waitFor(() => expect(received).toEqual(['group_required']));
+    cleanup();
+    stubApi(anonymousApi());
+    renderWithProviders(<App />, { route: '/?auth_error=%3Cb%3Ex' });
+    await screen.findByRole('heading', { name: 'Log in to agents-jukebox' });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(received).toEqual(['group_required']);
+    listener.close();
   });
 
   it('the other notices show no extra action (#627)', async () => {

@@ -113,6 +113,24 @@ describe('auth gate', () => {
       await app.close();
     });
 
+    it('a refused /api navigation is never redirected: the JSON 403 stays', async () => {
+      const app = await createApp({
+        auth: await testAuthDeps({ config: { allowedGroups: ALLOWED } }),
+      });
+      const res = await withSession(
+        app,
+        TEST_USER,
+      )({
+        method: 'GET',
+        url: '/api/agents',
+        headers: { 'sec-fetch-mode': 'navigate', accept: 'text/html' },
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.headers.location).toBeUndefined();
+      expect(res.json().error.code).toBe('group_required');
+      await app.close();
+    });
+
     it('the same session is served once the user is a member, and an administrator always is', async () => {
       const app = await createApp({
         auth: await testAuthDeps({ config: { allowedGroups: ALLOWED } }),
@@ -746,11 +764,15 @@ describe('delegated bearer authentication (#364)', () => {
         allowedGroups: ['/agents-jukebox-users'],
       },
     });
-    const app = await createEnumerationApp({ auth });
+    const { app } = await bearerAgentsApp(auth);
     try {
       const token = await auth.idp.signAccessToken(
         bearerClaims({ groups: ['/agents-jukebox-admins'] }),
       );
+      // Let in by the admin-group membership (not 403 group_required)...
+      const list = await app.inject({ method: 'GET', url: '/api/agents', headers: bearer(token) });
+      expect(list.statusCode).toBe(200);
+      // ...yet never an administrator.
       const res = await app.inject({
         method: 'GET',
         url: '/api/admin/harnesses',
@@ -758,6 +780,16 @@ describe('delegated bearer authentication (#364)', () => {
       });
       expect(res.statusCode).toBe(403);
       expect(res.json().error.code).toBe('route_not_delegable');
+      // A member of an allowed group is let in too.
+      const member = await auth.idp.signAccessToken(
+        bearerClaims({ groups: ['/agents-jukebox-users'] }),
+      );
+      const memberList = await app.inject({
+        method: 'GET',
+        url: '/api/agents',
+        headers: bearer(member),
+      });
+      expect(memberList.statusCode).toBe(200);
     } finally {
       await app.close();
     }
@@ -779,6 +811,7 @@ describe('delegated bearer authentication (#364)', () => {
         url: '/api/admin/harnesses',
         headers: bearer(token),
       });
+      expect(res.statusCode).toBe(403);
       expect(res.json().error.code).toBe('route_not_delegable');
     } finally {
       await app.close();

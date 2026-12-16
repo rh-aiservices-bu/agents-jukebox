@@ -112,6 +112,8 @@ console:
     # administrators are always allowed. Empty (the default) = everyone the
     # realm authenticates, as before. The backend refuses to start on a
     # malformed path. Example: /agents-jukebox-users
+    # Several paths: a comma in `--set` must be escaped (\,), so use a values
+    # file (or --set-string with \,) rather than a plain --set.
     allowedGroups: ""
     sessionHours: 8
     sessionSecret:

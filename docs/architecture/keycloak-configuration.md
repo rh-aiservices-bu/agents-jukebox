@@ -73,6 +73,11 @@ console, set `console.auth.allowedGroups` (`AUTH_ALLOWED_GROUPS`; dev-install
 for example `/agents-jukebox-users`. A group name containing a comma cannot
 be listed.
 
+dev-install (`CONSOLE_ALLOWED_GROUPS`) accepts only letters, digits, `.`, `_`
+and `-` in the names; for any other character set the chart value directly.
+In Helm a comma inside `--set` must be escaped (`\,`), so prefer a values
+file for a list.
+
 - Off by default (empty): existing installs are unchanged. The stable
   example parameters set `/agents-jukebox-users`.
 - Matching is exact on full paths, like the admin group: a subgroup is not
@@ -91,6 +96,9 @@ be listed.
   session carries its login-time groups, up to `AUTH_SESSION_HOURS`).
   Changing the setting applies to every session on its next request, once the
   console has restarted.
+- Refusing a person does not stop what they already have. Their running
+  agents keep using the model endpoint until an administrator stops them, and
+  their Telegram notifications continue until the link is revoked.
 - The refusal page offers "log in with another account", which ends the
   Keycloak session. A Google account chooser may still pre-select the same
   Google account: sign out of Google or pick another account there.

@@ -325,7 +325,7 @@ _param_validate() {
       # Stricter than the backend (no spaces, a safe charset) because the
       # value is rendered inside a double-quoted YAML string.
       [ -z "$value" ] || [[ "$value" =~ ^(/[A-Za-z0-9._-]+)+(,(/[A-Za-z0-9._-]+)+)*$ ]] ||
-        die "invalid CONSOLE_ALLOWED_GROUPS (expected comma-separated full group paths, e.g. /agents-jukebox-users): $value"
+        die "invalid CONSOLE_ALLOWED_GROUPS (expected comma-separated full group paths made of letters, digits, '.', '_' and '-', e.g. /agents-jukebox-users; for other characters set console.auth.allowedGroups in the chart values): $value"
       ;;
     CLIENT_ID_SUFFIX)
       # #400 (29.2) — suffix of the three OIDC client ids this instance owns

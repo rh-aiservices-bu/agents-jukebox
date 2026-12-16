@@ -344,4 +344,30 @@ describe('sessionApi files (#379)', () => {
       window.removeEventListener('auth:unauthorized', unauthorized);
     }
   });
+
+  it('uploadFile dispatches auth:group-required only for a 403 group_required (#627)', async () => {
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const refused = vi.fn();
+    window.addEventListener('auth:group-required', refused);
+    try {
+      for (const [code, expected] of [
+        ['forbidden', 0],
+        ['group_required', 1],
+      ] as const) {
+        const pending = uploadFile({
+          agentId: 'a',
+          path: 'x.txt',
+          sessionId: 's',
+          count: 1,
+          file: new Blob(['x']),
+        });
+        await Promise.resolve();
+        FakeXhr.last?.respond(403, { error: { code, message: 'no' } });
+        await expect(pending).rejects.toMatchObject({ status: 403, code });
+        expect(refused).toHaveBeenCalledTimes(expected);
+      }
+    } finally {
+      window.removeEventListener('auth:group-required', refused);
+    }
+  });
 });

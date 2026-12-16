@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, AUTH_UNAUTHORIZED_EVENT, apiFetch, jsonRequest } from './api';
+import {
+  ApiError,
+  AUTH_GROUP_REQUIRED_EVENT,
+  AUTH_UNAUTHORIZED_EVENT,
+  apiFetch,
+  jsonRequest,
+} from './api';
 
 function json(status: number, body: unknown): Response {
   return {
@@ -42,6 +48,49 @@ describe('apiFetch', () => {
     });
     expect(spy).toHaveBeenCalledTimes(1);
     window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, spy);
+  });
+
+  it('dispatches auth:group-required for a 403 group_required and nothing else (#627)', async () => {
+    const groupSpy = vi.fn();
+    const unauthorizedSpy = vi.fn();
+    window.addEventListener(AUTH_GROUP_REQUIRED_EVENT, groupSpy);
+    window.addEventListener(AUTH_UNAUTHORIZED_EVENT, unauthorizedSpy);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => json(403, { error: { code: 'group_required', message: 'no group' } })),
+    );
+    await expect(apiFetch('/api/agents')).rejects.toMatchObject({
+      status: 403,
+      code: 'group_required',
+    });
+    expect(groupSpy).toHaveBeenCalledTimes(1);
+    expect(unauthorizedSpy).not.toHaveBeenCalled();
+    window.removeEventListener(AUTH_GROUP_REQUIRED_EVENT, groupSpy);
+    window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, unauthorizedSpy);
+  });
+
+  it('dispatches nothing for any other 403 (#627)', async () => {
+    const groupSpy = vi.fn();
+    window.addEventListener(AUTH_GROUP_REQUIRED_EVENT, groupSpy);
+    for (const body of [
+      { error: { code: 'forbidden', message: 'admin role required' } },
+      { error: { code: 'admin_metadata_only', message: 'metadata only' } },
+      undefined,
+    ]) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => json(403, body)),
+      );
+      await expect(apiFetch('/api/agents')).rejects.toMatchObject({ status: 403 });
+    }
+    // The code on another status is no refusal either.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => json(409, { error: { code: 'group_required', message: 'x' } })),
+    );
+    await expect(apiFetch('/api/agents')).rejects.toMatchObject({ status: 409 });
+    expect(groupSpy).not.toHaveBeenCalled();
+    window.removeEventListener(AUTH_GROUP_REQUIRED_EVENT, groupSpy);
   });
 
   it('maps a structured 404 error body', async () => {

@@ -337,12 +337,14 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
 
   it('the refusal logs a count and a code only', async () => {
     const { stream, text } = captureStream();
-    const { app } = await fullLogin({
+    const { app, code } = await fullLogin({
       claims: { groups: ['/team-secret-name'] },
       config: allowed,
       logger: buildLoggerOptions('info', stream),
     });
     const out = text();
+    expect(code.length).toBeGreaterThan(0);
+    expect(out).not.toContain(code);
     expect(out).toContain('group_required');
     expect(out).toContain('groupCount');
     for (const leaked of [

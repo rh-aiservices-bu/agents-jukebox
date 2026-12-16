@@ -157,6 +157,10 @@ for bad in 'agents-jukebox-users' '/a/' '/a//b' '/a,' '/a b'; do
     printf 'ok: CONSOLE_ALLOWED_GROUPS %q is refused\n' "$bad"
   fi
 done
+# #627 — the refusal names the accepted characters (not just "format").
+{ cat "$PARAMS_DIR/valid.env"; printf 'CONSOLE_ALLOWED_GROUPS=/Team Alpha\n'; } >"$PARAMS_DIR/space-groups.env"
+check 'CONSOLE_ALLOWED_GROUPS error names the accepted characters' \
+  bash -c "source '$SCRIPT_DIR/common.sh'; load_params '$PARAMS_DIR/space-groups.env' 2>&1 | grep -q \"letters, digits, '.', '_' and '-'\""
 { cat "$PARAMS_DIR/valid.env"; printf 'CONSOLE_ALLOWED_GROUPS=/a,/b/c\n'; } >"$PARAMS_DIR/good-groups.env"
 check 'CONSOLE_ALLOWED_GROUPS=/a,/b/c is accepted' \
   bash -c "source '$SCRIPT_DIR/common.sh'; load_params '$PARAMS_DIR/good-groups.env'"

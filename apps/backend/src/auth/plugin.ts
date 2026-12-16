@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-
+import { AUTH_ERROR_QUERY_PARAM } from '@agents-jukebox/shared';
 import fastifyCookie from '@fastify/cookie';
 import fastifyJwt from '@fastify/jwt';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -241,6 +241,12 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       // groups, so this is a pure check, no store read.
       const groups = Array.isArray(request.user.groups) ? request.user.groups : [];
       if (deps !== undefined && !mayUseConsole(groups, deps.config)) {
+        // A refused /apps navigation gets the login page's refusal notice, not
+        // a bare JSON body. A fixed relative path: no request data in it.
+        if (opts?.redirectTo !== undefined && isNavigationRequest(request)) {
+          reply.header('location', `/?${AUTH_ERROR_QUERY_PARAM}=group_required`).code(302).send();
+          return;
+        }
         reply.code(403).send(GROUP_REQUIRED);
       }
     },

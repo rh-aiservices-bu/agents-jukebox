@@ -220,10 +220,10 @@ describe('loadAuthConfig', () => {
 
 // #627 — AUTH_ALLOWED_GROUPS: optional, full group paths, fail loud.
 describe('loadAuthConfig — AUTH_ALLOWED_GROUPS (#627)', () => {
-  it('leaves allowedGroups undefined when absent or blank', async () => {
+  it('leaves allowedGroups undefined when absent or exactly empty', async () => {
     expect(loadAuthConfig(await baseEnv()).allowedGroups).toBeUndefined();
     expect(
-      loadAuthConfig(await baseEnv({ AUTH_ALLOWED_GROUPS: '   ' })).allowedGroups,
+      loadAuthConfig(await baseEnv({ AUTH_ALLOWED_GROUPS: '' })).allowedGroups,
     ).toBeUndefined();
   });
 
@@ -237,6 +237,7 @@ describe('loadAuthConfig — AUTH_ALLOWED_GROUPS (#627)', () => {
     ['a trailing slash', '/a/'],
     ['a double slash', '/a//b'],
     ['no group at all', ' , '],
+    ['whitespace only', '   '],
   ])('rejects %s without echoing the value', async (_label, value) => {
     const env = await baseEnv({ AUTH_ALLOWED_GROUPS: value });
     let message = '';
@@ -246,6 +247,6 @@ describe('loadAuthConfig — AUTH_ALLOWED_GROUPS (#627)', () => {
       message = (err as Error).message;
     }
     expect(message).toMatch(/AUTH_ALLOWED_GROUPS/);
-    expect(message).not.toContain(value.trim());
+    if (value.trim() !== '') expect(message).not.toContain(value.trim());
   });
 });

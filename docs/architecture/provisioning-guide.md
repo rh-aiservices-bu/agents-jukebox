@@ -163,6 +163,7 @@ and the policy baseline must not weaken the platform policy.
 | 507 | `storage_quota_exceeded` | the deployment's storage quota is full |
 | 401 | `unauthenticated` | no valid session or bearer token |
 | 403 | `route_not_delegable` | a bearer token on a route outside `BEARER_API_ROUTES` |
+| 403 | `group_required` | the console restricts sign-in to groups (`AUTH_ALLOWED_GROUPS`) and the token's subject is in none of them (administrators always pass) |
 
 A refusal creates nothing. After the agent row commits, a failure is reported
 inside the 201 response as a setup entry with `state: 'failed'` and its code

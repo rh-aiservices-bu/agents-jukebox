@@ -1020,7 +1020,12 @@ amendment; realm setup in
   bearer branch (before its upsert) and the `/apps` WebSocket upgrade. The
   code is `group_required` everywhere. Exempt: the Telegram channel service
   credential (a service), `/term` tickets (minted only through a gated
-  route), `/agent-channel` and the usage ingest. Configuration:
+  route; a ticket minted just before a restart that turns the setting on
+  lives at most 30 s), `/agent-channel` and the usage ingest. A refusal does
+  not stop the person's running agents or Telegram link (see the
+  configuration page). console-next's sign-in popup lands on the classic
+  `/?auth_error=group_required`; that page posts the code on a same-origin
+  `BroadcastChannel` so the console-next tab shows the refusal. Configuration:
   [`keycloak-configuration.md`](keycloak-configuration.md#who-may-sign-in-627).
 - **Gate** — one global `onRequest` hook, fail-closed: a request is
   `/api` if its raw path, its percent-decoded path or its matched route

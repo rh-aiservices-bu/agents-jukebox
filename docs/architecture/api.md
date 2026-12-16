@@ -61,7 +61,10 @@ ignored. With the two settings unset the bearer path is off: every
 subject outside the allowed groups (and not an administrator) answers
 `403 group_required` on every non-public route, including `/api/auth/me`.
 Public routes (logout included) are unchanged. The `/apps` upgrade answers a
-raw 403 `group_required`.
+raw 403 `group_required`. A browser navigation to `/apps/<id>` by a refused
+session is redirected to `/?auth_error=group_required`. Both consoles treat a
+mid-session `group_required` as the end of the session and show the refusal
+page.
 
 **Telegram channel service credential (#390).** When the console is
 configured with `TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH` (chart
