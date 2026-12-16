@@ -3,17 +3,19 @@
  *  fields — the backend owns the code flow. */
 import type { AuthInfoResponse } from '@agents-jukebox/shared';
 import type { ReactElement } from 'react';
+import type { AuthNotice } from './useAuth';
 
 export interface SignInProps {
   authInfo: AuthInfoResponse | null;
-  notice: 'auth_unavailable' | null;
+  notice: AuthNotice | null;
   popupBlocked: boolean;
   waiting: boolean;
   onSignIn: () => void;
+  onSignOut: () => void;
 }
 
 export function SignIn(props: SignInProps): ReactElement {
-  const { authInfo, notice, popupBlocked, waiting, onSignIn } = props;
+  const { authInfo, notice, popupBlocked, waiting, onSignIn, onSignOut } = props;
   const unavailable = notice === 'auth_unavailable' || authInfo === null;
   return (
     <main className="signin">
@@ -26,6 +28,19 @@ export function SignIn(props: SignInProps): ReactElement {
           </p>
         ) : (
           <>
+            {notice === 'group_required' ? (
+              <>
+                <p role="alert">
+                  Your account is not in a group allowed to use Jukebox Next. Ask an administrator
+                  of this console to add you, or sign in with another account.
+                </p>
+                <div className="signin-actions">
+                  <button type="button" className="btn" onClick={onSignOut}>
+                    Sign in with another account
+                  </button>
+                </div>
+              </>
+            ) : null}
             <p>
               Sign in with your console account. The sign-in page opens in a separate tab; this tab
               continues on its own once the session cookie is set. Already signed in to the classic

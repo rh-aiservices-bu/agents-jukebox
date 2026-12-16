@@ -3,7 +3,13 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { rememberLoginReturn } from './lib/loginReturn';
-import { anonymousApi, authenticatedApi, ME_ADMIN, makeHarnessEntry } from './test/fixtures';
+import {
+  anonymousApi,
+  authenticatedApi,
+  ME_ADMIN,
+  ME_USER,
+  makeHarnessEntry,
+} from './test/fixtures';
 import { renderWithProviders } from './test/renderWithProviders';
 
 vi.mock('./term/Terminal', () => {
@@ -52,6 +58,41 @@ describe('App', () => {
       await screen.findByText(
         'Your account belongs to too many groups to start a session. Contact an administrator.',
       ),
+    ).toBeInTheDocument();
+  });
+
+  it('shows the group_required notice and the log-in-with-another-account action (#627)', async () => {
+    stubApi(
+      anonymousApi({
+        'POST /api/auth/logout': {
+          status: 200,
+          body: { status: 'success', endSessionUrl: 'https://kc.example/logout?x=1' },
+        },
+      }),
+    );
+    const redirect = vi.fn();
+    renderWithProviders(<App />, { route: '/?auth_error=group_required', redirect });
+    expect(
+      await screen.findByText(/not in a group allowed to use agents-jukebox/),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Log in with another account' }));
+    await waitFor(() => expect(redirect).toHaveBeenCalledWith('https://kc.example/logout?x=1'));
+  });
+
+  it('the other notices show no extra action (#627)', async () => {
+    stubApi(anonymousApi());
+    renderWithProviders(<App />, { route: '/?auth_error=state_expired' });
+    expect(await screen.findByText('The sign-in request expired. Try again.')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Log in with another account' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('a 403 /me shows the group refusal text on the full-page Access denied (#627)', async () => {
+    stubApi(authenticatedApi(ME_USER, { 'GET /api/auth/me': { status: 403 } }));
+    renderWithProviders(<App />);
+    expect(
+      await screen.findByText(/not in a group allowed to use agents-jukebox/),
     ).toBeInTheDocument();
   });
 

@@ -25,7 +25,7 @@ export const SIGN_IN_MAX_MS = 5 * 60 * 1_000;
 const POPUP_NAME = 'aj-next-signin';
 
 export type AuthStatus = 'loading' | 'signed-out' | 'signed-in';
-export type AuthNotice = 'auth_unavailable';
+export type AuthNotice = 'auth_unavailable' | 'group_required';
 
 export interface AuthState {
   status: AuthStatus;
@@ -40,13 +40,17 @@ export interface AuthState {
   signOut: () => Promise<void>;
 }
 
-async function readMe(): Promise<CurrentUserResponse | null> {
+async function readMe(): Promise<CurrentUserResponse | null | 'group_required'> {
   const response = await fetch(AUTH_ME_PATH, {
     credentials: 'same-origin',
     cache: 'no-store',
   });
   if (response.status === 401) {
     return null;
+  }
+  // #627 — a 403 on /me is only ever the allowed-groups refusal.
+  if (response.status === 403) {
+    return 'group_required';
   }
   if (!response.ok) {
     throw new Error(`me: HTTP ${response.status}`);
@@ -76,7 +80,10 @@ export function useAuth(): AuthState {
       try {
         const me = await readMe();
         if (cancelled) return;
-        if (me !== null) {
+        if (me === 'group_required') {
+          setStatus('signed-out');
+          setNotice('group_required');
+        } else if (me !== null) {
           setUser(me);
           setStatus('signed-in');
         } else {
@@ -168,7 +175,7 @@ export function useAuth(): AuthState {
       }
       try {
         const me = await readMe();
-        if (stopped || me === null) return;
+        if (stopped || me === null || me === 'group_required') return;
         cleanup();
         setUser(me);
         setStatus('signed-in');

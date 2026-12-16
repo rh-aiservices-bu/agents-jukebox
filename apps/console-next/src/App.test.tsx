@@ -1,6 +1,6 @@
 import type * as TransitionRefreshModule from '@agents-jukebox/client-logic/useTransitionRefresh';
 import type { AgentSummary, CurrentUserResponse, SessionSummary } from '@agents-jukebox/shared';
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { dismissNotice, notifyNotice } from './data/notices';
@@ -65,7 +65,7 @@ const SESSION: SessionSummary = {
 };
 
 interface FetchState {
-  me: 'signed-out' | 'signed-in';
+  me: 'signed-out' | 'signed-in' | 'refused';
   agents: AgentSummary[];
   sessions: SessionSummary[];
 }
@@ -78,7 +78,13 @@ function installFetch(state: FetchState): ReturnType<typeof vi.fn> {
       status,
       json: async () => body,
     });
+    if (url === '/api/auth/logout') {
+      return reply(200, { status: 'success' });
+    }
     if (url === '/api/auth/me') {
+      if (state.me === 'refused') {
+        return reply(403, { error: { code: 'group_required', message: 'not in a group' } });
+      }
       return state.me === 'signed-in'
         ? reply(200, USER)
         : reply(401, { error: { code: 'unauthenticated', message: 'not signed in' } });
@@ -151,6 +157,19 @@ describe('App auth', () => {
     });
     expect(screen.getByText('Jukebox')).toBeInTheDocument();
     expect(close).toHaveBeenCalled();
+  });
+
+  it('shows the group refusal on a 403 from /api/auth/me and signs out on request (#627)', async () => {
+    const fetchMock = installFetch({ me: 'refused', agents: [], sessions: [] });
+    renderWithUi(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not in a group allowed/);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with another account' }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/auth/logout',
+        expect.objectContaining({ method: 'POST' }),
+      ),
+    );
   });
 
   it('returns to the sign-in screen when a call reports auth:unauthorized', async () => {
