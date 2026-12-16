@@ -15,6 +15,7 @@ export {
 export { registerAuthRoutes } from './routes.js';
 export {
   isAdmin,
+  mayUseConsole,
   rolesOf,
   SESSION_AUDIENCE,
   SESSION_COOKIE,

@@ -19,6 +19,10 @@ export interface AuthConfig {
   // #380 — the public Record Store address the SPA links "New agent" to.
   // Non-secret operator configuration; absent = no link.
   recordStoreUrl?: string;
+  // #627 — the groups whose members may use the console, as full Keycloak
+  // group paths (exact match, like adminGroup). Absent = everyone the realm
+  // authenticates (the pre-#627 behaviour). Administrators are always allowed.
+  allowedGroups?: readonly string[]; // AUTH_ALLOWED_GROUPS, comma-separated
   // #390 — the Telegram channel service credential: the token the bot sends
   // as `Authorization: Jukebox-Channel …`. Material read from
   // TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH at boot (never logged); absent = the
@@ -141,6 +145,33 @@ function parseDelegatedConfig(
   return { audience, clients };
 }
 
+/** #627 — AUTH_ALLOWED_GROUPS: comma-separated full group paths. Empty or
+ *  absent = the setting is off. A value that names no group, or a malformed
+ *  path, is a boot error (never silently "everyone"); messages never echo it. */
+function parseAllowedGroups(env: Record<string, string | undefined>): string[] | undefined {
+  const raw = (env.AUTH_ALLOWED_GROUPS ?? '').trim();
+  if (raw.length === 0) {
+    return undefined;
+  }
+  const groups = [
+    ...new Set(
+      raw
+        .split(',')
+        .map((group) => group.trim())
+        .filter((group) => group.length > 0),
+    ),
+  ];
+  if (groups.length === 0) {
+    throw new Error('AUTH_ALLOWED_GROUPS must name at least one full Keycloak group path');
+  }
+  if (!groups.every((group) => isFullGroupPath(group))) {
+    throw new Error(
+      'AUTH_ALLOWED_GROUPS must list full Keycloak group paths beginning with "/", separated by commas (e.g. /agents-jukebox-users)',
+    );
+  }
+  return groups;
+}
+
 export function loadAuthConfig(env: Record<string, string | undefined>): AuthConfig {
   const issuer = parseIssuer(requiredEnv(env, 'AUTH_ISSUER'));
   const clientId = requiredEnv(env, 'AUTH_CLIENT_ID');
@@ -186,6 +217,7 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
     requiredEnv(env, 'AUTH_PUBLIC_URL'),
   );
   const delegated = parseDelegatedConfig(env);
+  const allowedGroups = parseAllowedGroups(env);
   const recordStoreRaw = (env.RECORD_STORE_URL ?? '').trim();
 
   const config: AuthConfig = {
@@ -207,6 +239,9 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
   if (delegated !== undefined) {
     config.delegatedAudience = delegated.audience;
     config.delegatedClients = delegated.clients;
+  }
+  if (allowedGroups !== undefined) {
+    config.allowedGroups = allowedGroups;
   }
   if (recordStoreRaw.length > 0) {
     config.recordStoreUrl = parseRecordStoreUrl(recordStoreRaw);

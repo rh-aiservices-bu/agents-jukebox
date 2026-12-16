@@ -42,6 +42,7 @@ export const AUTH_ERROR_CODES = [
   'state_expired',
   'login_failed',
   'session_too_large',
+  'group_required',
 ] as const;
 
 export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[number];

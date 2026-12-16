@@ -10,6 +10,7 @@ import { isSameOrigin } from './origin.js';
 import { registerAuthRoutes } from './routes.js';
 import {
   isAdmin,
+  mayUseConsole,
   SESSION_AUDIENCE,
   SESSION_COOKIE,
   SESSION_ISSUER,
@@ -89,6 +90,14 @@ function readChannelHeader(header: string | string[] | undefined): {
 }
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+/** #627 — the one refusal body for an identity outside the allowed groups. */
+const GROUP_REQUIRED = {
+  error: {
+    code: 'group_required',
+    message: 'your account is not in a group allowed to use this console',
+  },
+};
 
 /** #390 gate-1 — Fastify auto-registers HEAD for GET routes. The service
  *  routes are GET/POST only, and a HEAD on a GET route would run the
@@ -225,6 +234,14 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
           return;
         }
         reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
+        return;
+      }
+      // #627 — a session issued before the setting was turned on (or narrowed)
+      // is refused on its next request: the cookie carries its login-time
+      // groups, so this is a pure check, no store read.
+      const groups = Array.isArray(request.user.groups) ? request.user.groups : [];
+      if (deps !== undefined && !mayUseConsole(groups, deps.config)) {
+        reply.code(403).send(GROUP_REQUIRED);
       }
     },
   );
@@ -391,6 +408,13 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
             message: 'this route is not available to delegated callers',
           },
         });
+        return;
+      }
+      // #627 — the token's groups decide, as for a session; before the upsert so
+      // a refused subject never gets a users row. Admin-group membership lets
+      // the subject in even though a bearer caller is never an administrator.
+      if (!mayUseConsole(claims.groups, deps.config)) {
+        reply.code(403).send(GROUP_REQUIRED);
         return;
       }
       if (UNSAFE_METHODS.has(request.method)) {

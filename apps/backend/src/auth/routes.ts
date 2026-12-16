@@ -11,6 +11,7 @@ import { sha256CodeChallenge } from './oidc.js';
 import type { AuthDeps } from './plugin.js';
 import {
   MAX_SESSION_TOKEN_BYTES,
+  mayUseConsole,
   rolesOf,
   SESSION_COOKIE,
   STATE_COOKIE,
@@ -212,6 +213,16 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
           { shortNamedGroups },
           'id token groups carry short names — enable "Full group path" on the console client groups mapper',
         );
+      }
+
+      // #627 — refused before any users row or session is written. Count and
+      // code only: never a group name, the username or the sub.
+      if (!mayUseConsole(claims.groups, config)) {
+        request.log.warn(
+          { code: 'group_required', groupCount: claims.groups.length },
+          'sign-in refused: the account is in no allowed group',
+        );
+        return fail('group_required');
       }
 
       try {
