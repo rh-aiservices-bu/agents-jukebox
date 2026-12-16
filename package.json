@@ -19,6 +19,6 @@
     "@biomejs/biome": "^2.5.15",
     "markdownlint-cli2": "^0.23.3",
     "turbo": "^2.11.7",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.11"
   }
 }
