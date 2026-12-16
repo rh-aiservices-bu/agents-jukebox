@@ -153,7 +153,7 @@ PARAM_KEYS=(
   AGENT_VOLUME_STORAGE_CLASS AGENT_VOLUME_ACCESS_MODE AGENT_VOLUME_BINDING_MODE
   CONSOLE_TAG CONSOLE_DIGEST
   POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY POSTGRESQL_NETWORK_POLICY_ENABLED
-  CONSOLE_CLIENT_CONFIDENTIAL CLIENT_ID_SUFFIX
+  CONSOLE_CLIENT_CONFIDENTIAL CLIENT_ID_SUFFIX CONSOLE_ALLOWED_GROUPS
   MAAS_HOST MAAS_MODEL MAAS_PROXY_ENABLED MAAS_PROXY_HOST TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
   STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
@@ -318,6 +318,14 @@ _param_validate() {
       # #255 — opt-in confidential console OIDC client; default false.
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
         die "invalid CONSOLE_CLIENT_CONFIDENTIAL (expected true or false): $value"
+      ;;
+    CONSOLE_ALLOWED_GROUPS)
+      # #627 — console.auth.allowedGroups: comma-separated full Keycloak
+      # group paths (no spaces); empty = everyone the realm authenticates.
+      # Stricter than the backend (no spaces, a safe charset) because the
+      # value is rendered inside a double-quoted YAML string.
+      [ -z "$value" ] || [[ "$value" =~ ^(/[A-Za-z0-9._-]+)+(,(/[A-Za-z0-9._-]+)+)*$ ]] ||
+        die "invalid CONSOLE_ALLOWED_GROUPS (expected comma-separated full group paths, e.g. /agents-jukebox-users): $value"
       ;;
     CLIENT_ID_SUFFIX)
       # #400 (29.2) — suffix of the three OIDC client ids this instance owns

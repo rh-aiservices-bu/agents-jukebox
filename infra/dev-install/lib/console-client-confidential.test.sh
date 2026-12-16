@@ -524,6 +524,8 @@ fi
 render_console_case() {
   (
     CONSOLE_CLIENT_CONFIDENTIAL="$1"
+    # #627 — optional second argument: the allowed-groups parameter.
+    CONSOLE_ALLOWED_GROUPS="${2:-}"
     NS_UID="1000000000"
     CONSOLE_TAG="test-tag"
     CONSOLE_DIGEST=""
@@ -584,6 +586,34 @@ if [ "$status" -eq 0 ] &&
   ok "render flag off: public clientId, no clientSecret key, byte-identical line flow, no secret value on disk"
 else
   bad "render flag off misbehaved (status=$status)"
+fi
+
+# #627 — the allowed-groups value renders as console.auth.allowedGroups, with
+# the client flag off and on; empty renders no line (the flag-off case above
+# is the byte-identity proof).
+reset_case
+status=0
+render_console_case false /agents-jukebox-users 2>"$CASE/log" || status=$?
+VALUES="$CASE/console-values.yaml"
+if [ "$status" -eq 0 ] &&
+  yq -e '.console.auth.allowedGroups == "/agents-jukebox-users"' "$VALUES" >/dev/null &&
+  yq -e '.console.auth | has("clientSecret") | not' "$VALUES" >/dev/null; then
+  ok "render flag off + CONSOLE_ALLOWED_GROUPS: console.auth.allowedGroups is set"
+else
+  bad "render flag off + CONSOLE_ALLOWED_GROUPS misbehaved (status=$status)"
+fi
+
+reset_case
+printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
+status=0
+render_console_case true '/agents-jukebox-users,/team/devs' 2>"$CASE/log" || status=$?
+VALUES="$CASE/console-values.yaml"
+if [ "$status" -eq 0 ] &&
+  yq -e '.console.auth.clientSecret.secretName == "agents-jukebox-console-client"' "$VALUES" >/dev/null &&
+  yq -e '.console.auth.allowedGroups == "/agents-jukebox-users,/team/devs"' "$VALUES" >/dev/null; then
+  ok "render flag on + CONSOLE_ALLOWED_GROUPS: clientSecret and allowedGroups both parse"
+else
+  bad "render flag on + CONSOLE_ALLOWED_GROUPS misbehaved (status=$status)"
 fi
 
 # Defensive guard: flag on but no Secret yet (an `install.sh console`

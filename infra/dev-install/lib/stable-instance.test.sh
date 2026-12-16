@@ -139,6 +139,33 @@ check 'the gateway-audience mapper carries the suffix' mapped_aud_ok "$mapped"
 # 6. The shipped stable example loads.
 check 'params.stable.env.example loads' loads_with_suffix "$SCRIPT_DIR/../params.stable.env.example"
 
+# #627 — the stable example requires the users group; the value validates as
+# comma-separated full paths; a file that omits the key loads with it empty
+# even when exported (like CLIENT_ID_SUFFIX in 3b).
+loads_with_allowed_groups() {
+  ( load_params "$1" && [ "${CONSOLE_ALLOWED_GROUPS:-}" = '/agents-jukebox-users' ] )
+}
+check 'params.stable.env.example sets CONSOLE_ALLOWED_GROUPS=/agents-jukebox-users' \
+  loads_with_allowed_groups "$SCRIPT_DIR/../params.stable.env.example"
+
+for bad in 'agents-jukebox-users' '/a/' '/a//b' '/a,' '/a b'; do
+  { cat "$PARAMS_DIR/valid.env"; printf 'CONSOLE_ALLOWED_GROUPS=%s\n' "$bad"; } >"$PARAMS_DIR/bad-groups.env"
+  if (load_params "$PARAMS_DIR/bad-groups.env") >/dev/null 2>&1; then
+    printf 'FAIL: CONSOLE_ALLOWED_GROUPS %q was accepted\n' "$bad" >&2
+    fail=1
+  else
+    printf 'ok: CONSOLE_ALLOWED_GROUPS %q is refused\n' "$bad"
+  fi
+done
+{ cat "$PARAMS_DIR/valid.env"; printf 'CONSOLE_ALLOWED_GROUPS=/a,/b/c\n'; } >"$PARAMS_DIR/good-groups.env"
+check 'CONSOLE_ALLOWED_GROUPS=/a,/b/c is accepted' \
+  bash -c "source '$SCRIPT_DIR/common.sh'; load_params '$PARAMS_DIR/good-groups.env'"
+loads_groups_clean_exported() {
+  ( export CONSOLE_ALLOWED_GROUPS='/agents-jukebox-users'; load_params "$1" && [ -z "${CONSOLE_ALLOWED_GROUPS:-}" ] )
+}
+check 'an exported allowed-groups value does not leak into a file that omits it' \
+  loads_groups_clean_exported "$PARAMS_DIR/valid.env"
+
 # 7. stable-commands.sh: digest and suffix are enforced, and the shared
 #    controller step is absent.
 if (bash "$SCRIPT_DIR/../stable-commands.sh" -p "$PARAMS_DIR/valid.env") >/dev/null 2>&1; then

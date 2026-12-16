@@ -512,6 +512,10 @@
           "type": ["object", "null"],
           "additionalProperties": true,
           "properties": {
+            "allowedGroups": {
+              "type": "string",
+              "description": "AUTH_ALLOWED_GROUPS (#627): comma-separated full Keycloak group paths whose members may use the console (e.g. /agents-jukebox-users); administrators are always allowed. Empty = everyone the realm authenticates. The backend validates each path at startup (the schema accepts any string)."
+            },
             "delegatedAudience": {
               "type": "string",
               "description": "AUTH_DELEGATED_AUDIENCE (#364): the ONE audience a delegated bearer token must carry (e.g. agents-jukebox-api). Empty (with delegatedClients) = the bearer path is off. Must be set together with delegatedClients; the chart fails the render on a lone setting and the backend refuses to start."
