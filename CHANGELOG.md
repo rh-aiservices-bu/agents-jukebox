@@ -43,6 +43,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   [`lessons.md`](docs/project/lessons.md) and
   [`status.md`](docs/project/status.md).
 
+### Security
+
+- fix(deps): clear the Dependabot alerts on runtime dependencies (#628).
+  `ws` 8.22.0 → 8.23.3 in the backend and the session host (automatic pong
+  replies are now capped at 60 pending, so a peer that floods pings while
+  not reading is cut off instead of exhausting memory, though the `/apps`
+  relay forwards pings and pongs itself and is not covered, see #606; 8.23.2
+  also fixes two further remote DoS advisories), `fastify` 5.12.5 → 5.12.10 (header-schema
+  validation fixes, plus 5.12.9's fix for an authentication bypass through
+  an early client disconnect during an async hook), `react-router` 7.18.4 →
+  7.18.8 in both consoles (the two advisories only affect server rendering
+  and Framework mode, which neither single-page console uses), and the
+  indirect `fast-uri` 3.1.9 / 4.2.4, `semver` 7.8.6 and Vitest's own `vite`
+  7.3.8. The session host reaches the sandboxes only with the next
+  session-host image and pin. The remaining development-only alerts are
+  recorded in #617: `vitest`, `@vitest/mocker` and `tinypool` need Vitest 4,
+  `markdown-it` and `smol-toml` need markdownlint-cli2 0.24, and `katex`
+  waits on an upstream package.
+
 ## [0.10.0] — 2026-12-09
 
 ### Added
