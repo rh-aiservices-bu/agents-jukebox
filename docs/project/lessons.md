@@ -1848,6 +1848,14 @@ model serves which role is the launch profile's business
   so an auth hook that checks only the raw `request.url` prefix lets
   `/%61pi/…` reach a protected `/api` handler (reproduced, #74 security
   r1). Gate on the matched route as well as the decoded path.
+- Fastify 5.12.10: an async hook that calls `reply.send()` and returns
+  nothing lets the chain run the route handler whenever an `onSend` hook
+  waits (`reply.sent` is still false until `res.end`); the client still
+  gets the refusal. Measured with a 10 ms `onSend`: the handler ran for
+  every refusal of the auth gate and `/apps` (#632). `return reply`
+  waits for the end, and since 5.12.9 never resolves when the client
+  disconnects first, so the handler never runs. An async handler that
+  returns nothing after a send sends a second time (two `onSend` runs).
 - A bash here-string always appends a newline (`cat <<< abc | od -c` →
   `a b c \n`), and `oc`/`kubectl create secret --from-file=k=/dev/stdin`
   stores the bytes verbatim (both reproduced locally, `kubectl

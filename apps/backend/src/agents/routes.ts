@@ -2051,7 +2051,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // sweep op exists to reclaim it. Accepted residual, the same class the
       // create path accepted (review-180-boundary-r1).
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
-      if (replied) return; // the ensure already answered (500/502/507)
+      if (replied) return reply; // the ensure already answered (500/502/507)
       // #372 — write the intent and answer with the durable projection; the
       // reconciler converges the sandbox (ADR-018, bound: 0 ms). A row that
       // vanished between the auth read and the intent write answers 404.
@@ -2254,7 +2254,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // #180 — the same heal as start above (after the cap block; the
       // start site's comment carries the shared out-of-lock race note).
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
-      if (replied) return; // the ensure already answered
+      if (replied) return reply; // the ensure already answered
       // #372 — the generation bump commits atomically with
       // `desired_state='running'` and a baseline one generation behind, so
       // the reconciler's step is a delete-then-create at the bumped

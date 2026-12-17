@@ -12,12 +12,13 @@ import type { TLSSocket } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
 import { type Agent, agentSandboxName, type HarnessCatalogEntry } from '@agents-jukebox/shared';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { type AppExposure, createAppExposure } from '../apps/exposure.js';
 import { rewriteSetCookie } from '../apps/proxy.js';
 import type { AuthConfig } from '../auth/config.js';
+import type { SessionClaims } from '../auth/session.js';
 import {
   APP_PROXY_DEFAULTS,
   type BackendConfig,
@@ -1059,5 +1060,151 @@ describe('#113 app proxy — streaming and abort', () => {
     upstream.setResponder(defaultResponder);
     const after = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
     expect(after.statusCode).toBe(200);
+  });
+});
+
+// #632 — a refusal (or an answer) from the /apps handlers stops there even
+// while an onSend hook waits: the handler must not run, nothing is proxied and
+// the response hooks run once.
+describe('/apps with a waiting onSend hook (#632)', () => {
+  function waitingOnSend(app: FastifyInstance): { count: () => number } {
+    let sent = 0;
+    app.addHook('onSend', async (_request, _reply, payload) => {
+      sent += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return payload;
+    });
+    return { count: () => sent };
+  }
+  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+  const REFUSED = { allowedGroups: ['/team-a'] };
+  const NAVIGATE = { 'sec-fetch-mode': 'navigate' };
+
+  type Case = {
+    name: string;
+    refused?: boolean;
+    run: (app: FastifyInstance) => Promise<LightMyRequestResponse>;
+    status: number;
+    code?: string;
+    location?: string;
+  };
+  const cases: Case[] = [
+    {
+      name: 'anonymous POST',
+      run: (app) =>
+        app.inject({ method: 'POST', url: `${APP_URL}x`, headers: { origin: TEST_PUBLIC_URL } }),
+      status: 401,
+      code: 'unauthenticated',
+    },
+    {
+      name: 'anonymous navigation',
+      run: (app) => app.inject({ method: 'GET', url: `${APP_URL}x`, headers: NAVIGATE }),
+      status: 302,
+      location: '/api/auth/login',
+    },
+    {
+      name: 'refused POST',
+      refused: true,
+      run: (app) => withSession(app, OWNER)({ method: 'POST', url: `${APP_URL}x` }),
+      status: 403,
+      code: 'group_required',
+    },
+    {
+      name: 'refused navigation',
+      refused: true,
+      run: (app) =>
+        withSession(app, OWNER)({ method: 'GET', url: `${APP_URL}x`, headers: NAVIGATE }),
+      status: 302,
+      location: '/?auth_error=group_required',
+    },
+    {
+      name: 'foreign Origin',
+      run: (app) =>
+        app.inject({
+          method: 'POST',
+          url: `${APP_URL}x`,
+          headers: { ...sessionHeaders(app, OWNER), origin: 'https://evil.example.com' },
+        }),
+      status: 403,
+      code: 'origin_mismatch',
+    },
+    {
+      name: 'cookie without groups',
+      run: (app) =>
+        app.inject({
+          method: 'GET',
+          url: APP_URL,
+          headers: {
+            cookie: `aj_session=${app.jwt.sign({ sub: OWNER.sub, username: OWNER.username } as unknown as SessionClaims)}`,
+          },
+        }),
+      status: 401,
+      code: 'unauthenticated',
+    },
+    {
+      name: 'redirect route, anonymous',
+      run: (app) => app.inject({ method: 'GET', url: `/apps/${AGENT_ID}` }),
+      status: 401,
+    },
+    {
+      name: 'redirect route, refused',
+      refused: true,
+      run: (app) => withSession(app, OWNER)({ method: 'GET', url: `/apps/${AGENT_ID}` }),
+      status: 403,
+      code: 'group_required',
+    },
+  ];
+
+  it.each(cases)('$name', async (c) => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app, listServices } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      ...(c.refused === true ? { authConfig: REFUSED } : {}),
+    });
+    const onSend = waitingOnSend(app);
+    const res = await c.run(app);
+    await settle();
+    expect(res.statusCode).toBe(c.status);
+    if (c.code !== undefined) expect(res.json().error.code).toBe(c.code);
+    if (c.location !== undefined) expect(res.headers.location).toBe(c.location);
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+    expect(onSend.count()).toBe(1);
+  });
+
+  it('a harness without the exposure pair answers 404 once', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app } = await makeProxyApp({ upstreamPort: upstream.port, row: null });
+    const onSend = waitingOnSend(app);
+    const res = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('app_not_found');
+    expect(upstream.captures).toHaveLength(0);
+    expect(onSend.count()).toBe(1);
+  });
+
+  it('an unreachable upstream answers 502 once', async () => {
+    const { app } = await makeProxyApp();
+    const onSend = waitingOnSend(app);
+    const res = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(res.statusCode).toBe(502);
+    expect(res.json().error.code).toBe('app_unavailable');
+    expect(onSend.count()).toBe(1);
+  });
+
+  it('a proxied request still answers (hijacked: no onSend)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app } = await makeProxyApp({ upstreamPort: upstream.port });
+    const onSend = waitingOnSend(app);
+    const res = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(res.statusCode).toBe(200);
+    expect(upstream.captures).toHaveLength(1);
+    expect(onSend.count()).toBe(0);
   });
 });

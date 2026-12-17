@@ -9534,6 +9534,41 @@ describe('#180 start/recreate PVC self-heal', () => {
     }
   });
 
+  it('failure: a heal failure is answered once while an onSend hook waits (#632)', async () => {
+    const { app, runtime, agentA } = await setup({ failGetPvc: true });
+    try {
+      let sent = 0;
+      app.addHook('onSend', async (_request, _reply, payload) => {
+        sent += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return payload;
+      });
+      for (const [action, op] of [
+        ['start', 'requestStart'],
+        ['recreate', 'requestRecreate'],
+      ] as const) {
+        sent = 0;
+        const res = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: `/api/agents/${agentA.id}/${action}`,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(res.statusCode, action).toBe(500);
+        expectErrorBody(res.json(), 'internal');
+        expect(sent, action).toBe(1);
+        expect(
+          runtime.calls.some((c) => c.op === op),
+          action,
+        ).toBe(false);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it('failure: re-provision fails -> 502, the row is kept (no rollback)', async () => {
     const { app, store, volumes, runtime, agentA } = await setup({
       missingAgentPvc: true,

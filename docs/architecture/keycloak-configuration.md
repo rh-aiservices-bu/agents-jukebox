@@ -93,8 +93,8 @@ file for a list.
   joined to the group when it is created. Do not add a "hardcoded group"
   mapper to the identity provider unless the owner decides so (#611).
 - Timing: removing a person from the group applies at their next sign-in (the
-  session carries its login-time groups, up to `AUTH_SESSION_HOURS`).
-  Changing the setting applies to every session on its next request, once the
+  session carries its login-time groups, up to `AUTH_SESSION_HOURS`). A
+  refused sign-in also ends the session the browser still held. Changing the setting applies to every session on its next request, once the
   console has restarted.
 - Refusing a person does not stop what they already have. Their running
   agents keep using the model endpoint until an administrator stops them, and

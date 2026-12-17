@@ -1015,7 +1015,8 @@ amendment; realm setup in
   paths, exact match; administrators always allowed; absent = everyone the
   realm authenticates). One pure check, `mayUseConsole`, runs where a person
   becomes a principal: the sign-in callback (before the `users` upsert; the
-  refusal lands on `/?auth_error=group_required`), the `authenticate`
+  refusal lands on `/?auth_error=group_required` and clears an older
+  `aj_session` cookie, #632), the `authenticate`
   decorator (every cookie request, including `/apps` HTTP), the delegated
   bearer branch (before its upsert) and the `/apps` WebSocket upgrade. The
   code is `group_required` everywhere. Exempt: the Telegram channel service
@@ -1035,7 +1036,10 @@ amendment; realm setup in
   route answers 401 (the backend also refuses to start without a complete
   `AUTH_*` block). Unsafe methods additionally need an `Origin` equal to
   `AUTH_PUBLIC_URL` (or `Sec-Fetch-Site: same-origin`), else 403
-  `origin_mismatch`. After `authenticate` succeeds the gate rebinds
+  `origin_mismatch`. Every refusal (the gate, `authenticate`, `requireAdmin`,
+  the bearer and channel branches, the `/apps` handlers) returns the reply, so
+  the request stops there even if an `onSend` hook waits; a session cookie
+  without a `groups` array is not a session (401) (#632). After `authenticate` succeeds the gate rebinds
   `request.log` and `reply.log` to one child logger carrying `{ actor,
   actorName, admin }` (#194, § Audit logging), so every handler line and
   Fastify's own completion lines name the acting user; public routes carry

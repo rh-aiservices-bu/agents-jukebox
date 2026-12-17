@@ -139,12 +139,20 @@ declare module 'fastify' {
     channelService?: boolean;
   }
   interface FastifyInstance {
+    /** Resolves `undefined` when the request may go on. On a refusal it sends
+     *  the answer and returns the reply, so an `await` resolves only once the
+     *  response has ended (and never if the client disconnects first). A caller
+     *  then checks `reply.sent` and returns the reply (#632). */
     authenticate: (
       request: FastifyRequest,
       reply: FastifyReply,
       opts?: AuthenticateOptions,
-    ) => Promise<void>;
-    requireAdmin: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
+    ) => Promise<FastifyReply | undefined>;
+    /** Same contract as `authenticate`. */
+    requireAdmin: (
+      request: FastifyRequest,
+      reply: FastifyReply,
+    ) => Promise<FastifyReply | undefined>;
     authRouteTable: Array<{ method: string; url: string }>;
   }
 }
@@ -225,43 +233,64 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
 
   app.decorate(
     'authenticate',
-    async (request: FastifyRequest, reply: FastifyReply, opts?: AuthenticateOptions) => {
+    async (
+      request: FastifyRequest,
+      reply: FastifyReply,
+      opts?: AuthenticateOptions,
+    ): Promise<FastifyReply | undefined> => {
+      let verified: boolean;
       try {
         await request.jwtVerify();
+        // #632 — the callback always signs a `groups` array; a cookie without
+        // one is not a console session (it used to reach `isAdmin` and 500).
+        verified = Array.isArray(request.user.groups);
       } catch {
+        verified = false;
+      }
+      if (!verified) {
         if (opts?.redirectTo !== undefined && isNavigationRequest(request)) {
-          reply.header('location', opts.redirectTo).code(302).send();
-          return;
+          return reply.header('location', opts.redirectTo).code(302).send();
         }
-        reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
-        return;
+        return reply
+          .code(401)
+          .send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
       }
       // #627 — a session issued before the setting was turned on (or narrowed)
       // is refused on its next request: the cookie carries its login-time
       // groups, so this is a pure check, no store read.
-      const groups = Array.isArray(request.user.groups) ? request.user.groups : [];
-      if (deps !== undefined && !mayUseConsole(groups, deps.config)) {
+      if (deps !== undefined && !mayUseConsole(request.user.groups, deps.config)) {
         // A refused /apps navigation gets the login page's refusal notice, not
         // a bare JSON body. A fixed relative path: no request data in it.
         if (opts?.redirectTo !== undefined && isNavigationRequest(request)) {
-          reply.header('location', `/?${AUTH_ERROR_QUERY_PARAM}=group_required`).code(302).send();
-          return;
+          return reply
+            .header('location', `/?${AUTH_ERROR_QUERY_PARAM}=group_required`)
+            .code(302)
+            .send();
         }
-        reply.code(403).send(GROUP_REQUIRED);
+        return reply.code(403).send(GROUP_REQUIRED);
       }
+      return undefined;
     },
   );
 
-  app.decorate('requireAdmin', async (request: FastifyRequest, reply: FastifyReply) => {
-    await app.authenticate(request, reply);
-    if (reply.sent) {
-      return;
-    }
-    if (!deps || !isAdmin(request.user, deps.config)) {
-      reply.code(403).send({ error: { code: 'forbidden', message: 'admin role required' } });
-    }
-  });
+  app.decorate(
+    'requireAdmin',
+    async (request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply | undefined> => {
+      await app.authenticate(request, reply);
+      if (reply.sent) {
+        return reply;
+      }
+      if (!deps || !isAdmin(request.user, deps.config)) {
+        return reply
+          .code(403)
+          .send({ error: { code: 'forbidden', message: 'admin role required' } });
+      }
+      return undefined;
+    },
+  );
 
+  // #632 — every refusal below ends `return reply…send(…)`: an async hook that
+  // only calls send() lets Fastify run the handler while an onSend hook waits.
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
     // Two path views, each with one job:
     //
@@ -343,21 +372,20 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
     if (channel.present && deps !== undefined && !isPublic) {
       const presented = createHash('sha256').update(channel.token, 'utf8').digest();
       if (channelTokenHash === undefined || !timingSafeEqual(presented, channelTokenHash)) {
-        reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
-        return;
+        return reply
+          .code(401)
+          .send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
       }
       if (!channelServiceRoute) {
-        reply.code(403).send({
+        return reply.code(403).send({
           error: {
             code: 'route_not_delegable',
             message: 'this route is not available to this service credential',
           },
         });
-        return;
       }
       if (request.method === 'HEAD') {
-        reply.code(405).header('allow', 'GET').send(HEAD_NOT_ALLOWED);
-        return;
+        return reply.code(405).header('allow', 'GET').send(HEAD_NOT_ALLOWED);
       }
       request.user = {
         sub: 'service:telegram-channel',
@@ -400,28 +428,27 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       try {
         claims = await deps.oidc.verifyDelegatedToken(bearer.token);
       } catch {
-        reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
-        return;
+        return reply
+          .code(401)
+          .send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
       }
       const delegable =
         routeUrl !== undefined &&
         rawPath === decodedPath &&
         BEARER_API_ROUTES[`${request.method} ${routeUrl}`] === true;
       if (!delegable) {
-        reply.code(403).send({
+        return reply.code(403).send({
           error: {
             code: 'route_not_delegable',
             message: 'this route is not available to delegated callers',
           },
         });
-        return;
       }
       // #627 — the token's groups decide, as for a session; before the upsert so
       // a refused subject never gets a users row. Admin-group membership lets
       // the subject in even though a bearer caller is never an administrator.
       if (!mayUseConsole(claims.groups, deps.config)) {
-        reply.code(403).send(GROUP_REQUIRED);
-        return;
+        return reply.code(403).send(GROUP_REQUIRED);
       }
       if (UNSAFE_METHODS.has(request.method)) {
         delegatedUnsafe.add(request);
@@ -435,8 +462,7 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
         });
       } catch (err) {
         request.log.error({ err }, 'failed to upsert delegated user');
-        reply.code(500).send({ error: { code: 'internal', message: 'internal error' } });
-        return;
+        return reply.code(500).send({ error: { code: 'internal', message: 'internal error' } });
       }
       // The principal mirrors a session user, minus ambient authority: `via`
       // marks the caller as delegated, and `isAdmin` reads it as never-admin.
@@ -468,12 +494,13 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
 
     if (!isPublic) {
       if (!deps) {
-        reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
-        return;
+        return reply
+          .code(401)
+          .send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
       }
       await app.authenticate(request, reply);
       if (reply.sent) {
-        return;
+        return reply;
       }
       // #390 acceptance gate-1 — the channel service routes are NEVER
       // reachable with an ambient (cookie/bearer) principal: the handlers
@@ -492,16 +519,14 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       // credential/allow-list mismatch.
       if (channelServiceRoute) {
         if (request.method === 'HEAD') {
-          reply.code(405).header('allow', 'GET').send(HEAD_NOT_ALLOWED);
-          return;
+          return reply.code(405).header('allow', 'GET').send(HEAD_NOT_ALLOWED);
         }
-        reply.code(403).send({
+        return reply.code(403).send({
           error: {
             code: 'route_not_delegable',
             message: 'this route requires the channel service credential',
           },
         });
-        return;
       }
       // #194 — one child logger per session-bearing request: every line a
       // handler writes (`req.log`) and Fastify's own completion/error lines
@@ -527,10 +552,9 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       // The ONE same-origin rule — shared with the upgrade dispatcher
       // (`auth/origin.ts`), so the two surfaces cannot drift.
       if (!isSameOrigin(request, deps?.config.publicOrigin)) {
-        reply
+        return reply
           .code(403)
           .send({ error: { code: 'origin_mismatch', message: 'origin check failed' } });
-        return;
       }
     }
   });
@@ -553,7 +577,7 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
     }
     const record = body as Record<string, unknown>;
     if (Object.hasOwn(record, 'owner') || Object.hasOwn(record, 'ownerSub')) {
-      reply.code(400).send({
+      return reply.code(400).send({
         error: {
           code: 'owner_not_allowed',
           message: 'the owner is the verified token subject; a request body cannot name it',

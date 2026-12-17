@@ -6,6 +6,7 @@ import type { AgentRuntime } from '../agents/runtime.js';
 import { createApp } from '../app.js';
 import { registerAuth } from '../auth/index.js';
 import { PUBLIC_API_ROUTES } from '../auth/plugin.js';
+import type { SessionClaims } from '../auth/session.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
   createFakeAgentRuntime,
@@ -111,6 +112,29 @@ describe('auth gate', () => {
       }
       expect(checked).toBeGreaterThan(0);
       await app.close();
+    });
+
+    it('a session cookie without a groups array answers 401 unauthenticated, setting on or off (#632)', async () => {
+      for (const config of [{}, { allowedGroups: ALLOWED }]) {
+        const app = await createApp({ auth: await testAuthDeps({ config }) });
+        for (const groups of [undefined, '/agents-jukebox-admins']) {
+          const token = app.jwt.sign({
+            sub: 'user-sub',
+            username: 'alice',
+            ...(groups === undefined ? {} : { groups }),
+          } as unknown as SessionClaims);
+          for (const url of ['/api/auth/me', '/api/agents']) {
+            const res = await app.inject({
+              method: 'GET',
+              url,
+              headers: { cookie: `aj_session=${token}` },
+            });
+            expect(res.statusCode, `${url} ${JSON.stringify(config)} ${String(groups)}`).toBe(401);
+            expect(res.json().error.code).toBe('unauthenticated');
+          }
+        }
+        await app.close();
+      }
     });
 
     it('a refused /api navigation is never redirected: the JSON 403 stays', async () => {

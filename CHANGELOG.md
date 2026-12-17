@@ -71,6 +71,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   recorded in #617: `vitest`, `@vitest/mocker` and `tinypool` need Vitest 4,
   `markdown-it` and `smol-toml` need markdownlint-cli2 0.24, and `katex`
   waits on an upstream package.
+- fix(auth): every refusal of the auth gate, `authenticate`, `requireAdmin`,
+  the delegated-bearer and channel branches and the `/apps` handlers now
+  returns the reply, so a refused request can never reach its handler if a
+  response hook ever waits (#632; not exploitable before, a source guard
+  test now fails on the unsafe form). A refused sign-in also clears an older
+  session cookie, and a session cookie without groups answers 401 instead
+  of 500.
 
 ## [0.10.0] — 2026-12-09
 
