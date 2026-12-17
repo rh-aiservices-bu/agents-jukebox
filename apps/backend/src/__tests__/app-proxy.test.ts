@@ -1196,6 +1196,32 @@ describe('/apps with a waiting onSend hook (#632)', () => {
     expect(onSend.count()).toBe(1);
   });
 
+  it('an unexpected error answers 500 once, frees the in-flight slot and ends the request', async () => {
+    const decide = vi.fn(async () => {
+      throw new Error('boom');
+    });
+    const { app } = await makeProxyApp({
+      exposure: {
+        decide,
+        ensure: vi.fn(async () => undefined),
+        forget: vi.fn(),
+        invalidateCatalog: vi.fn(),
+      },
+      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxInflightPerAgent: 1 } },
+    });
+    const onSend = waitingOnSend(app);
+    const first = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(first.statusCode).toBe(500);
+    expect(onSend.count()).toBe(1);
+    // A leaked slot would answer 429 here instead of reaching the decision.
+    const second = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(second.statusCode).toBe(500);
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(onSend.count()).toBe(2);
+  });
+
   it('a proxied request still answers (hijacked: no onSend)', async () => {
     const upstream = await startUpstream();
     upstreams.push(upstream);

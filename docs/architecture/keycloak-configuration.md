@@ -94,11 +94,15 @@ file for a list.
   mapper to the identity provider unless the owner decides so (#611).
 - Timing: removing a person from the group applies at their next sign-in (the
   session carries its login-time groups, up to `AUTH_SESSION_HOURS`). A
-  refused sign-in also ends the session the browser still held. Changing the setting applies to every session on its next request, once the
-  console has restarted.
-- Refusing a person does not stop what they already have. Their running
-  agents keep using the model endpoint until an administrator stops them, and
-  their Telegram notifications continue until the link is revoked.
+  refused sign-in also ends the session the browser still held. Changing
+  the setting applies to every session on its next request, once the console
+  has restarted.
+- Refusing a person does not stop what they already have. Their idle agents
+  stop by themselves after their class's idle period (defaults: 30 minutes
+  for chat, 120 for terminal; an administrator can change or turn it off),
+  but a web-only agent does not, and an agent in use runs until an
+  administrator stops it. Their Telegram notifications continue until the
+  link is revoked.
 - The refusal page offers "log in with another account", which ends the
   Keycloak session. A Google account chooser may still pre-select the same
   Google account: sign out of Google or pick another account there.

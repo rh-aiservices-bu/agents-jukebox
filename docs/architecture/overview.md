@@ -1039,7 +1039,8 @@ amendment; realm setup in
   `origin_mismatch`. Every refusal (the gate, `authenticate`, `requireAdmin`,
   the bearer and channel branches, the `/apps` handlers) returns the reply, so
   the request stops there even if an `onSend` hook waits; a session cookie
-  without a `groups` array is not a session (401) (#632). After `authenticate` succeeds the gate rebinds
+  without a `groups` array is not a session (401) (#632). After
+  `authenticate` succeeds the gate rebinds
   `request.log` and `reply.log` to one child logger carrying `{ actor,
   actorName, admin }` (#194, § Audit logging), so every handler line and
   Fastify's own completion lines name the acting user; public routes carry

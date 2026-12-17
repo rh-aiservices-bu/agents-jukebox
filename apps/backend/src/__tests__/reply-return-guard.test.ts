@@ -1,9 +1,11 @@
 // #632 — Fastify runs the handler after an async hook or handler that only
 // calls `reply.send()` whenever an onSend hook waits. Every async function must
 // `return reply…send(…)` and, after awaiting `authenticate`/`requireAdmin`,
-// `return reply` when `reply.sent`. Ceiling: matches the identifier `reply`
-// only, and does not follow helpers that send (their callers are covered by the
-// runtime tests in auth-refusal-return.test.ts and app-proxy.test.ts).
+// `return reply` when `reply.sent`. Flags a bare `reply.send`, `redirect`,
+// `sendFile` or `callNotFound`. Ceiling: matches the identifier `reply` only
+// and does not follow helpers that send; their callers are covered by the
+// runtime tests in auth-refusal-return.test.ts, app-proxy.test.ts and
+// agent-routes.test.ts (`ensureAgentPvc`).
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,10 +41,13 @@ function functionName(fn: ts.SignatureDeclaration): string {
   return '<anonymous>';
 }
 
+const SENDING_METHODS = new Set(['send', 'redirect', 'sendFile', 'callNotFound']);
+
 function isBareSend(node: ts.Node): boolean {
   if (!ts.isExpressionStatement(node) || !ts.isCallExpression(node.expression)) return false;
   const callee = node.expression.expression;
-  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'send') return false;
+  if (!ts.isPropertyAccessExpression(callee) || !SENDING_METHODS.has(callee.name.text))
+    return false;
   let root: ts.Expression = callee;
   while (ts.isCallExpression(root) || ts.isPropertyAccessExpression(root)) root = root.expression;
   return ts.isIdentifier(root) && root.text === 'reply';
