@@ -222,6 +222,10 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
           { code: 'group_required', groupCount: claims.groups.length },
           'sign-in refused: the account is in no allowed group',
         );
+        // #632 — the browser's older session (possibly of the same person, from
+        // before they left the group) must not outlive the refusal. Same
+        // attributes as sign-out (POST /api/auth/logout below).
+        reply.clearCookie(SESSION_COOKIE, { path: '/' });
         return fail('group_required');
       }
 

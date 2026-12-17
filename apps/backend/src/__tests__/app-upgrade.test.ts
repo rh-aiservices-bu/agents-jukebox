@@ -403,6 +403,20 @@ describe('#113 app upgrade — authentication', () => {
     expect(response.statusLine).toBe('HTTP/1.1 401 Unauthorized');
   });
 
+  it('a cookie without a groups array is a raw 401 before any upstream dial (#632)', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({ upstreamPort: upstream.port });
+    const token = app.jwt.sign({
+      sub: OWNER.sub,
+      username: OWNER.username,
+    } as unknown as SessionClaims);
+    const response = parseRaw(await rawUpgrade(port, { cookie: `aj_session=${token}` }));
+    expect(response.statusLine).toBe('HTTP/1.1 401 Unauthorized');
+    expect(JSON.parse(response.body)).toEqual({ error: { code: 'unauthenticated' } });
+    expect(upstream.connections).toBe(0);
+  });
+
   it('a stranger is a raw 404 agent_not_found', async () => {
     const upstream = await startWsUpstream();
     wsUpstreams.push(upstream);

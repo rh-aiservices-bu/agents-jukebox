@@ -260,15 +260,84 @@ describe('GET /api/auth/callback', () => {
 describe('GET /api/auth/callback — allowed groups (#627)', () => {
   const allowed = { allowedGroups: ['/agents-jukebox-users'] };
 
-  it('a non-member is redirected to ?auth_error=group_required with no session cookie', async () => {
+  it('a non-member is redirected to ?auth_error=group_required and the session cookie is cleared', async () => {
     const { app, callbackRes } = await fullLogin({
       claims: { groups: ['/somewhere-else'] },
       config: allowed,
     });
     expect(callbackRes.statusCode).toBe(302);
     expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=group_required`);
-    expect(cookie(callbackRes, SESSION_COOKIE)).toBeUndefined();
+    expect(cookie(callbackRes, SESSION_COOKIE)?.value).toBe('');
+    expect(cookie(callbackRes, SESSION_COOKIE)?.path).toBe('/');
     expect(cookie(callbackRes, STATE_COOKIE)?.value).toBe('');
+    await app.close();
+  });
+
+  it('a refused sign-in clears an older session cookie in the browser (#632)', async () => {
+    const auth = await testAuthDeps({ config: allowed });
+    auth.idp.overrides.claims = { groups: [] };
+    const app = await createApp({ auth });
+    const loginRes = await app.inject({
+      method: 'GET',
+      url: '/api/auth/login',
+      headers: { origin: TEST_PUBLIC_URL },
+    });
+    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    if (stateCookie === undefined) throw new Error('no state cookie set by login');
+    const location = loginRes.headers.location as string;
+    const code = await auth.idp.authorize(location);
+    const state = new URL(location).searchParams.get('state') ?? '';
+    const older = app.jwt.sign({
+      sub: 'user-sub',
+      username: 'alice',
+      groups: allowed.allowedGroups,
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      headers: {
+        cookie: `${STATE_COOKIE}=${stateCookie.value}; ${SESSION_COOKIE}=${older}`,
+        origin: TEST_PUBLIC_URL,
+      },
+    });
+    expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=group_required`);
+    const cleared = cookie(res, SESSION_COOKIE);
+    expect(cleared?.value).toBe('');
+    expect(cleared?.path).toBe('/');
+    expect(cleared?.expires?.getTime()).toBeLessThan(Date.now());
+    await app.close();
+  });
+
+  it('other callback failures leave the session cookie alone (#632)', async () => {
+    const auth = await testAuthDeps();
+    const app = await createApp({ auth });
+    const older = app.jwt.sign({ sub: 'user-sub', username: 'alice', groups: [] });
+    const session = `${SESSION_COOKIE}=${older}`;
+    const providerError = await app.inject({
+      method: 'GET',
+      url: '/api/auth/callback?error=access_denied',
+      headers: { cookie: session },
+    });
+    expect(providerError.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=provider_error`);
+    const noParams = await app.inject({
+      method: 'GET',
+      url: '/api/auth/callback',
+      headers: { cookie: session },
+    });
+    expect(noParams.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=invalid_callback`);
+    const loginRes = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    const location = loginRes.headers.location as string;
+    const code = await auth.idp.authorize(location);
+    const state = new URL(location).searchParams.get('state') ?? '';
+    const mismatch = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${code}&state=${state}`,
+      headers: { cookie: `${STATE_COOKIE}=not-the-real-state-cookie; ${session}` },
+    });
+    expect(mismatch.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=state_mismatch`);
+    for (const res of [providerError, noParams, mismatch]) {
+      expect(cookie(res, SESSION_COOKIE)).toBeUndefined();
+    }
     await app.close();
   });
 
