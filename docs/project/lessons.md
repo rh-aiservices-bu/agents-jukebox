@@ -1852,7 +1852,7 @@ model serves which role is the launch profile's business
   nothing lets the chain run the route handler whenever an `onSend` hook
   waits (`reply.sent` is still false until `res.end`); the client still
   gets the refusal. Measured with a 10 ms `onSend`: the handler ran for
-  every refusal of the auth gate and `/apps` (#632). `return reply`
+  almost every refusal of the auth gate and `/apps` (#632). `return reply`
   waits for the end, and since 5.12.9 never resolves when the client
   disconnects first, so the handler never runs. An async handler that
   returns nothing after a send sends a second time (two `onSend` runs).
