@@ -621,7 +621,9 @@ describe('#113 app upgrade — handshake and relay', () => {
     wsUpstreams.push(upstream);
     const { app, port } = await makeUpgradeApp({
       upstreamPort: upstream.port,
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, wsMaxPayloadBytes: 128 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, wsMaxPayloadBytes: 128 },
+      },
     });
     const ws = await connect(port, { cookie: cookieFor(app, OWNER) });
     const closed = waitForClose(ws);
@@ -765,7 +767,9 @@ describe('#113 app upgrade — socket caps', () => {
     wsUpstreams.push(upstream);
     const { app, port } = await makeUpgradeApp({
       upstreamPort: upstream.port,
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxSocketsPerAgent: 1 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxSocketsPerAgent: 1 },
+      },
     });
     const first = await connect(port, { cookie: cookieFor(app, OWNER) });
     const response = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, SHARED_USER) }));
@@ -787,7 +791,12 @@ describe('#113 app upgrade — socket caps', () => {
       upstreamPort: upstream.port,
       ownerSub: TEST_ADMIN.sub,
       configOverrides: {
-        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxSocketsPerUser: 1, maxSocketsPerAgent: 24 },
+        appProxy: {
+          ...APP_PROXY_DEFAULTS,
+          enabled: true,
+          maxSocketsPerUser: 1,
+          maxSocketsPerAgent: 24,
+        },
       },
     });
     const first = await connect(port, { cookie: cookieFor(app, TEST_ADMIN) });
@@ -805,7 +814,12 @@ describe('#113 app upgrade — socket caps', () => {
     const { app, port } = await makeUpgradeApp({
       upstreamPort: upstream.port,
       configOverrides: {
-        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxSocketsPerUser: 1, maxSocketsPerAgent: 24 },
+        appProxy: {
+          ...APP_PROXY_DEFAULTS,
+          enabled: true,
+          maxSocketsPerUser: 1,
+          maxSocketsPerAgent: 24,
+        },
       },
     });
     const first = await connect(port, { cookie: cookieFor(app, OWNER) });
@@ -822,7 +836,9 @@ describe('#113 app upgrade — socket caps', () => {
     plainUpstreams.push(upstream);
     const { app, port } = await makeUpgradeApp({
       upstreamPort: upstream.port,
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxSocketsPerAgent: 2 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxSocketsPerAgent: 2 },
+      },
     });
     const cookie = cookieFor(app, OWNER);
     // Four upgrades arrive together; none has opened its browser socket yet,
