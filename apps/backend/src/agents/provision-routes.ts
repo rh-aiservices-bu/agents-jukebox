@@ -444,6 +444,11 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
                 listCredentialEnvVars,
                 store,
                 sessionChannel,
+                caller: {
+                  sub: caller.sub,
+                  groups: caller.groups ?? [],
+                  admin: caller.admin,
+                },
                 logError: (obj, message) => req.log.error(obj, message),
               },
               row.agent,

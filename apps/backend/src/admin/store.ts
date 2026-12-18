@@ -9,6 +9,7 @@ import type {
   Harness,
   HarnessCatalogEntry,
   SharedProvider,
+  SharedProviderAccessRule,
   SharedProviderSummary,
   SharedVolume,
   SharedVolumeSummary,
@@ -47,6 +48,7 @@ import {
   type UpdateQuotasInput,
   updateHarness,
   updateQuotas,
+  updateSharedProviderAccessRule,
 } from '../db/index.js';
 
 export interface HarnessStore {
@@ -119,6 +121,11 @@ export interface SharedRegistryStore {
   listAttachedSharedProviders(agentId: string): Promise<SharedProviderSummary[]>;
   listAvailableSharedProviders(agentId: string, harness: Harness): Promise<SharedProviderSummary[]>;
   replaceAgentSharedProviders(agentId: string, providerNames: readonly string[]): Promise<void>;
+  /** #608 — ACL update. */
+  updateSharedProviderAccessRule(
+    providerName: string,
+    accessRule: SharedProviderAccessRule,
+  ): Promise<SharedProvider | undefined>;
 }
 
 export function bindSharedRegistryStore(db: TransactionalDb): SharedRegistryStore {
@@ -139,5 +146,7 @@ export function bindSharedRegistryStore(db: TransactionalDb): SharedRegistryStor
       listAvailableSharedProviders(db, agentId, harness),
     replaceAgentSharedProviders: (agentId, providerNames) =>
       replaceAgentSharedProviders(db, agentId, providerNames),
+    updateSharedProviderAccessRule: (providerName, accessRule) =>
+      updateSharedProviderAccessRule(db, providerName, accessRule),
   };
 }

@@ -50,6 +50,7 @@ export function createMemorySharedRegistryStore(): MemorySharedRegistryStore {
       envVar: row.envVar,
       platformEnvConflicts: platformEnvConflicts(row.envVar),
       bindingRefs: [...row.bindingRefs],
+      accessRule: row.accessRule,
     };
   }
 
@@ -102,6 +103,7 @@ export function createMemorySharedRegistryStore(): MemorySharedRegistryStore {
         createdBy: input.createdBy,
         createdAt: nextTimestamp(),
         bindingRefs,
+        accessRule: input.accessRule ?? { kind: 'everyone' },
       };
       providers.set(row.providerName, row);
       return { ...row, hosts: [...row.hosts] };
@@ -188,6 +190,13 @@ export function createMemorySharedRegistryStore(): MemorySharedRegistryStore {
         )
         .sort((a, b) => a.providerName.localeCompare(b.providerName))
         .map(toSummary);
+    },
+
+    async updateSharedProviderAccessRule(providerName, accessRule) {
+      const row = providers.get(providerName);
+      if (row === undefined) return undefined;
+      row.accessRule = accessRule;
+      return { ...row, hosts: [...row.hosts], bindingRefs: [...row.bindingRefs] };
     },
 
     async replaceAgentSharedProviders(agentId, providerNames) {

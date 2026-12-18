@@ -2458,6 +2458,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                 listCredentialEnvVars,
                 store,
                 sessionChannel,
+                caller: {
+                  sub: req.user.sub,
+                  groups: req.user.groups ?? [],
+                  admin: lookup.role === 'admin',
+                },
                 logError: (obj, message) => req.log.error(obj, message),
               },
               lookup.agent,

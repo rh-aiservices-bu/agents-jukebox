@@ -249,6 +249,7 @@ export {
   SharedBindingTakenError,
   SharedProviderMissingError,
   SharedRegistryConflictError,
+  updateSharedProviderAccessRule,
 } from './shared-registry-store.js';
 export {
   type AgentSkillInstallInput,
