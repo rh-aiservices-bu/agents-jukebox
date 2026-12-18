@@ -284,6 +284,7 @@ export function makeSharedProvider(over: Partial<SharedProvider> = {}): SharedPr
     ...over,
     // #454 — after the spread so the optional override cannot widen the type.
     bindingRefs: over.bindingRefs ?? [],
+    accessRule: over.accessRule ?? { kind: 'everyone' },
   };
 }
 

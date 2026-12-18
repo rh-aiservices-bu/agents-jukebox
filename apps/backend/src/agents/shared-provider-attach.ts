@@ -7,6 +7,7 @@
 // Extracted from agents/routes.ts when #367 needed the same guard: a second
 // copy is exactly the drift the blueprint's non-goal forbids. A refusal is a
 // typed throw; the route maps it to the shipped status + unified body.
+import type { SharedProviderAccessRule } from '@agents-jukebox/shared';
 import {
   type Agent,
   type Harness,
@@ -83,6 +84,17 @@ export class SharedProviderAttachRefusal extends Error {
   }
 }
 
+export const SHARED_PROVIDER_ACCESS_DENIED: AgentErrorBody = agentError(
+  'provider_access_denied',
+  'you do not have access to this shared provider',
+);
+
+export interface AttachCaller {
+  sub: string;
+  groups: readonly string[];
+  admin: boolean;
+}
+
 export interface SharedProviderAttachDeps {
   sharedRegistry: Pick<SharedRegistryStore, 'getSharedProvidersByNames'>;
   harnessStore?: Pick<HarnessStore, 'getHarness'>;
@@ -93,6 +105,8 @@ export interface SharedProviderAttachDeps {
   listCredentialEnvVars?: (agentId: string) => Promise<readonly { name: string; envVar: string }[]>;
   store: Pick<AgentStore, 'getConfig' | 'listApprovedNetworkRules'>;
   sessionChannel?: { publicOrigin: string };
+  /** #608 — who is attaching; when present the ACL is enforced. */
+  caller?: AttachCaller;
   /** Best-effort diagnostic sink (the caller's request logger); never a
    *  body or a value. */
   logError?: (obj: Record<string, unknown>, message: string) => void;
@@ -115,6 +129,21 @@ export async function checkSharedProviderAttach(
   );
   if (mismatched) {
     throw new SharedProviderAttachRefusal(400, SHARED_PROVIDER_HARNESS_MISMATCH);
+  }
+  // #608 — ACL: every provider in the replace-set must allow this caller.
+  // Admins bypass (invariant 8's admin leg); everyone else must be in the
+  // restricted list. Groups are exact full-path compare, same as agent shares.
+  if (deps.caller !== undefined) {
+    for (const row of registered) {
+      const rule = (row as { accessRule: SharedProviderAccessRule }).accessRule ?? {
+        kind: 'everyone' as const,
+      };
+      if (rule.kind === 'everyone') continue;
+      if (deps.caller.admin) continue;
+      if (rule.users.includes(deps.caller.sub)) continue;
+      if (rule.groups.some((group: string) => deps.caller?.groups.includes(group))) continue;
+      throw new SharedProviderAttachRefusal(403, SHARED_PROVIDER_ACCESS_DENIED);
+    }
   }
   const harnessRow =
     deps.harnessStore === undefined ? undefined : await deps.harnessStore.getHarness(agent.harness);

@@ -80,6 +80,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   recorded in #617: `vitest`, `@vitest/mocker` and `tinypool` need Vitest 4,
   `markdown-it` and `smol-toml` need markdownlint-cli2 0.24, and `katex`
   waits on an upstream package.
+- feat(shared-providers): an administrator can restrict who may attach a shared provider — `everyone` or a list of users and groups (exact full-path group compare, same as agent shares); a `github-https` provider defaults to restricted to its creator; the backend enforces the rule on direct attaches and provisioning from an offering; already-attached agents keep their provider until they re-attach (#608). Migration 049 stores `{kind, users, groups}` in `shared_providers.access_rule` (default `everyone`, so existing rows keep working after the upgrade); the admin `POST` now accepts `accessRule` and a new `PATCH /api/admin/shared-providers/:providerName` changes it; both are audited as `shared-provider.create/update` (provider + kind only, never user lists). Documented in `api.md`.
+
 - fix(auth): every refusal of the auth gate, `authenticate`, `requireAdmin`,
   the delegated-bearer and channel branches and the `/apps` handlers now
   returns the reply, so a refused request can never reach its handler if a

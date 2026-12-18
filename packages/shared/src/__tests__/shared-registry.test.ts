@@ -63,10 +63,12 @@ describe('SharedProviderSummary wire shape (invariant 3)', () => {
     envVar: 'ANTHROPIC_AUTH_TOKEN',
     platformEnvConflicts: ['ccbox'],
     bindingRefs: ['org-model-default'],
+    accessRule: { kind: 'everyone' },
   };
 
-  it('carries exactly the providerName/displayName/harness/hosts/envVar/platformEnvConflicts/bindingRefs keys', () => {
+  it('carries exactly the providerName/displayName/harness/hosts/envVar/platformEnvConflicts/bindingRefs/accessRule keys', () => {
     expect(Object.keys(summary).sort()).toEqual([
+      'accessRule',
       'bindingRefs',
       'displayName',
       'envVar',

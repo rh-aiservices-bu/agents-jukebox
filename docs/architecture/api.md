@@ -2281,12 +2281,20 @@ without recomposing, so it does not re-check the admission (see
 Success: 200 `AgentSharedProvidersResponse` — a fresh read of attached +
 available, so the UI re-renders from the response.
 
+Every attach enforces the provider's `accessRule` (#608): `everyone` is
+open, `restricted` allows only listed users (by sub) or groups (exact
+full-path) and administrators (admin bypass); mismatch is
+`403 provider_access_denied`. Already-attached providers keep working —
+a rule change is not retroactive (matches the volume precedent); only
+new attaches are refused. Provisioning from an offering enforces the same
+rule.
+
 Errors (check order): 401; 403 `origin_mismatch`; 404 `agent_not_found`;
 403 `agent_owner_required`; 503 `shared_registry_unavailable`; 400
 `invalid_shared_providers`; 409 `agent_busy` (the lock wait); 404
 `agent_not_found` (the in-lock liveness re-check); 400
 `shared_provider_not_registered` / `shared_provider_harness_mismatch`;
-502 `shared_provider_env_check_unavailable` (the live env-var read runs
+403 `provider_access_denied` (ACL); 502 `shared_provider_env_check_unavailable` (the live env-var read runs
 before the conflict check — fail-closed, nothing written); 400
 `shared_provider_env_var_conflict`; 400 `console_host_reserved`; 409
 `shared_provider_rule_budget_exceeded`; 400
@@ -2820,7 +2828,12 @@ provider instance name — the registry key; ≤ 255 characters),
 `displayName` (≤ 63),
 `harness` (absent or null = any harness, else one of the fixed five),
 `hosts` (1..100 exact hostnames — `*.domain` wildcards refused;
-normalized and deduped) and `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128).
+normalized and deduped), `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128) and
+`accessRule` (#608 optional; `{kind:'everyone'}` or
+`{kind:'restricted', users:[...], groups:[...]}` — exact full-path group
+compare, same as agent shares; absent = `everyone` except when the
+profile is `github-https`, where absent defaults to restricted to the
+creator; admins always pass the ACL regardless of the list).
 
 The backend resolves the named provider instance on the gateway and
 validates against the profile that instance was created from: an
@@ -2863,6 +2876,20 @@ no matching platform profile); 400 `invalid_shared_provider` (a host
 that is not an endpoint host of the profile on port 443, or an env var
 its credentials do not carry); 409 `shared_provider_exists` (either
 unique constraint — provider name or display name); 500.
+
+### `PATCH /api/admin/shared-providers/:providerName` (#608)
+
+Who: administrator. Update who may attach this provider. Body
+`{ accessRule }` (`UpdateSharedProviderRequest`): `{kind:'everyone'}` or
+`{kind:'restricted', users:[...sub…], groups:[...'/full/path'…]}` — same
+validation as POST; `restricted` needs ≥1 user or group. Already-attached
+agents keep their provider (documented in `PUT /api/agents/:id/shared-providers`);
+only new attaches are refused.
+
+Audited `shared-provider.update` (provider - kind only).
+
+Success: 200 `SharedProvider`; 400 `invalid_shared_provider`; 404
+`shared_provider_not_found`; 500.
 
 ### `DELETE /api/admin/shared-providers/:providerName` (#92)
 
