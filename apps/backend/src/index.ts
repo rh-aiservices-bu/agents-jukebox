@@ -410,6 +410,7 @@ async function run(): Promise<void> {
   // agent gets its push rule without a recreate.
   let applyMemoryRemotePolicy = async (_agentId: string): Promise<void> => {};
   const app = await createApp({
+    config: { appProxy: config.appProxy },
     term: { gateway, config, attachments: termAttachments },
     agents: {
       store: agentStore,
@@ -658,6 +659,7 @@ async function run(): Promise<void> {
       store: usageStore,
       ...(config.usageIngestSecret === undefined ? {} : { ingestSecret: config.usageIngestSecret }),
     },
+    config: { appProxy: config.appProxy },
     staticDir: config.staticDir,
     db,
     // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a

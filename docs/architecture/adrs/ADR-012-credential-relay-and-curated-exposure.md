@@ -967,8 +967,31 @@ Decision:
   guide-presence row; a console-delivered guide would need its own issue
   and a feasibility checkpoint.
 
-Consequences: operators must not expect `/etc/openshell/**` or
-`/AGENTS.md` in any sandbox; #335 and the deployment known-limit note
-carry the operator-facing statement, and #112 owns the Administration
-copy and the `overview.md` text. Closing the gap requires upstream work
-or a future console-delivery issue.
+## Amendment 2026-12-18 — the /apps proxy is off by default (#606)
+
+Context: a harness web UI proxied under `/apps` runs on the console's
+own origin, so page JavaScript on `/apps/:agentId/` can `fetch('/api/*')`
+as the viewer. The owner accepted this for 0.6.0 when agents required
+manual approval, skills came only from the catalog, and shares were
+limited. Since then agents run without approval by design, skills arrive
+from offering repositories, and agents are shared widely: the sandbox
+is the protection and this surface is a way around it. No shipped
+harness declares an `exposedPort`, so the surface only opens when an
+administrator adds one to a catalog row.
+
+Decision: the chart value `console.apps.enabled` (env `APPS_ENABLED`)
+defaults to `false`. When off the backend answers every `/apps/*`
+HTTP/websocket request with `404 app_not_found` before any catalog or
+gateway work, `agentExposure` never emits an `appPath`, and the frontend
+offers no \"Open app\". Turning it on restores today's behaviour.
+A deployment that needs the feature must first move the proxied app to
+its own host with its own sign-in handoff — a separate design tracked
+as future work. Until that host exists the console default stays off.
+
+Consequences: with the proxy off the console sends no app bytes and
+the page's origin threat is absent; a deployment that enables it
+accepts that a page under the console origin can call the console API
+as the viewer. The separate-host design removes that origin sharing and
+must land before the default ever flips. The previous installation
+note (\"must not expect `/etc/openshell/**` …\") still applies for the
+policy-advisor gap and is owned by #335/#112.

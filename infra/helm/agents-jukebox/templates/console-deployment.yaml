@@ -413,6 +413,10 @@ spec:
             - name: AUTH_DELEGATED_CLIENTS
               value: {{ .Values.console.auth.delegatedClients | quote }}
             {{- end }}
+            {{- if .Values.console.apps.enabled }}
+            - name: APPS_ENABLED
+              value: "true"
+            {{- end }}
             - name: LOG_LEVEL
               value: {{ .Values.console.logLevel | quote }}
             # #380 — the public Record Store address the Agents page links

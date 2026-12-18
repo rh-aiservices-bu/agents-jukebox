@@ -5,6 +5,7 @@
 // mid-stream).
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { EventEmitter } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import { Writable } from 'node:stream';
@@ -16,6 +17,7 @@ import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { type AppExposure, createAppExposure } from '../apps/exposure.js';
+import { RELAY_BACKPRESSURE_BYTES, relayFrames } from '../apps/proxy.js';
 import { rewriteSetCookie } from '../apps/proxy.js';
 import type { AuthConfig } from '../auth/config.js';
 import type { SessionClaims } from '../auth/session.js';
@@ -1232,5 +1234,59 @@ describe('/apps with a waiting onSend hook (#632)', () => {
     expect(res.statusCode).toBe(200);
     expect(upstream.captures).toHaveLength(1);
     expect(onSend.count()).toBe(0);
+  });
+
+  it('#606 — when APPS_ENABLED is off every /apps request answers 404 without dialing (even with exposedPort)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, enabled: false } },
+    });
+    const res = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    expect(res.statusCode).toBe(404);
+    expect(JSON.parse(res.body).error.code).toBe('app_not_found');
+    expect(upstream.captures).toHaveLength(0);
+  });
+
+  it('#606 — when APPS_ENABLED is on the proxy still forwards (unchanged)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, enabled: true } },
+    });
+    const res = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    expect(res.statusCode).toBe(200);
+    expect(upstream.captures).toHaveLength(1);
+  });
+
+  it('#606 — ping/pong backpressure: when target is backpressured they are dropped', () => {
+    const { EventEmitter: EE } = require('node:events') as typeof import('node:events');
+    const browser = new EE() as unknown as WebSocket;
+    (browser as unknown as { OPEN: number }).OPEN = 1;
+    const upstream = new EE() as unknown as WebSocket & {
+      bufferedAmount: number;
+      OPEN: number;
+      ping: () => void;
+      pong: () => void;
+    };
+    (upstream as unknown as { OPEN: number }).OPEN = 1;
+    (upstream as unknown as { bufferedAmount: number }).bufferedAmount = RELAY_BACKPRESSURE_BYTES;
+    let pinged = false;
+    let ponged = false;
+    (upstream as unknown as { ping: () => void }).ping = () => {
+      pinged = true;
+    };
+    (upstream as unknown as { pong: () => void }).pong = () => {
+      ponged = true;
+    };
+    (browser as unknown as { readyState: number }).readyState = 1;
+    (upstream as unknown as { readyState: number }).readyState = 1;
+    relayFrames(browser as unknown as WebSocket, upstream as unknown as WebSocket);
+    (browser as unknown as EE).emit('ping', Buffer.alloc(0));
+    (browser as unknown as EE).emit('pong', Buffer.alloc(0));
+    expect(pinged).toBe(false);
+    expect(ponged).toBe(false);
   });
 });

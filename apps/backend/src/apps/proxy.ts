@@ -313,18 +313,16 @@ export function relayFrames(browser: WebSocket, upstream: WebSocket): void {
   };
   browser.on('message', (data, isBinary) => forward(upstream, data, isBinary));
   upstream.on('message', (data, isBinary) => forward(browser, data, isBinary));
-  browser.on('ping', (data) => {
-    if (upstream.readyState === upstream.OPEN) upstream.ping(data);
-  });
-  upstream.on('ping', (data) => {
-    if (browser.readyState === browser.OPEN) browser.ping(data);
-  });
-  browser.on('pong', (data) => {
-    if (upstream.readyState === upstream.OPEN) upstream.pong(data);
-  });
-  upstream.on('pong', (data) => {
-    if (browser.readyState === browser.OPEN) browser.pong(data);
-  });
+  const forwardControl = (target: WebSocket, data: Buffer, method: 'ping' | 'pong'): void => {
+    if (target.readyState !== target.OPEN) return;
+    if (target.bufferedAmount >= RELAY_BACKPRESSURE_BYTES) return;
+    if (method === 'ping') target.ping(data);
+    else target.pong(data);
+  };
+  browser.on('ping', (data) => forwardControl(upstream, data, 'ping'));
+  upstream.on('ping', (data) => forwardControl(browser, data, 'ping'));
+  browser.on('pong', (data) => forwardControl(upstream, data, 'pong'));
+  upstream.on('pong', (data) => forwardControl(browser, data, 'pong'));
   const closePeer = (peer: WebSocket, code: number, reason: Buffer): void => {
     try {
       peer.close(safeCloseCode(code), reason);

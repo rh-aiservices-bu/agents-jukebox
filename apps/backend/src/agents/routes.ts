@@ -53,6 +53,7 @@ import {
   SharedVolumeRegistryMissingError,
   type UserDirectory,
 } from '../db/index.js';
+import type { AppProxyConfig } from '../config.js';
 import type { GatewayClient } from '../gateway/client.js';
 import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/network.js';
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
@@ -242,6 +243,11 @@ export interface AgentRouteDeps {
   // `presence` field stays absent). Production always wires it (index.ts).
   presencePollMs?: number;
   quotas?: QuotasStore;
+  // #606 — the /apps proxy gate; off by default (the console origin risk).
+  // Present = the detail/list gate the spec requires; absent = legacy test
+  // apps behave as enabled.
+  appProxy?: Pick<AppProxyConfig, 'enabled'>;
+
   // #179 — the per-agent lifecycle/config lock's bounded wait
   // (`AGENT_LOCK_WAIT_TIMEOUT_MS`). Optional-with-default (30000) — the
   // deliberate asymmetry vs the runtime's required field: ~40
@@ -867,10 +873,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         const status = statusOfAgent(agent);
         const catalogRow = catalogByHarness?.get(agent.harness);
         const primaryInterface = primaryInterfaceOf(agent, catalogRow);
-        const appPath =
-          primaryInterface === 'web' && agentExposure(agent, catalogRow) !== undefined
-            ? appPathFor(agent.id)
-            : undefined;
+        const appsEnabled = deps.appProxy?.enabled;
+        const hasWebExposure =
+          primaryInterface === 'web' && agentExposure(agent, catalogRow) !== undefined;
+        const appPath = appsEnabled === false ? undefined : hasWebExposure ? appPathFor(agent.id) : undefined;
         return {
           ...toAgentSummary(
             agent,
@@ -1150,6 +1156,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           );
         }
       }
+      // #606 — when the /apps proxy is disabled the list never offers
+      // an app path: the feature is off for everyone, so no button.
       // #113 — the "Open app" path is SERVER-owned: one catalog read here
       // (the detail route only) feeds the exposure decision, and `null` means
       // no web UI. #366 — an offering agent's recorded interface is the
@@ -1171,8 +1179,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           );
         }
       }
+      const appsEnabledForDetail = deps.appProxy?.enabled;
+      const hasExposureForDetail = agentExposure(lookup.agent, catalogRow) !== undefined;
       const detailAppPath =
-        agentExposure(lookup.agent, catalogRow) !== undefined ? appPathFor(lookup.agent.id) : null;
+        appsEnabledForDetail === false ? null : hasExposureForDetail ? appPathFor(lookup.agent.id) : null;
       return reply.code(200).send({
         ...(await namedDetail(
           req,
