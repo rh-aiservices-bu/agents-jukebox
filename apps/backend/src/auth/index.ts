@@ -24,8 +24,8 @@ export {
   SESSION_COOKIE,
   SESSION_ISSUER,
   type SessionClaims,
-  sessionCookieName,
   STATE_COOKIE,
+  sessionCookieName,
   stateCookieName,
 } from './session.js';
 export { type AuthStores, bindAuthStores } from './stores.js';
