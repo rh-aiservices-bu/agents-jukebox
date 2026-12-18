@@ -16,7 +16,7 @@ import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { type AppExposure, createAppExposure } from '../apps/exposure.js';
-import { rewriteSetCookie } from '../apps/proxy.js';
+import { filterRequestCookie, rewriteSetCookie } from '../apps/proxy.js';
 import type { AuthConfig } from '../auth/config.js';
 import type { SessionClaims } from '../auth/session.js';
 import {
@@ -796,6 +796,42 @@ describe('#113 app proxy — path, headers and cookies', () => {
     expect(rewriteSetCookie(['plain=1; Path=/; Domain=evil.test'], `/apps/${AGENT_ID}/`)).toEqual([
       `plain=1; Path=/apps/${AGENT_ID}/`,
     ]);
+  });
+
+  it.each([
+    ['aj_session', 'aj_session=abc; app=1', 'app=1'],
+    ['AJ_SESSION uppercased', 'AJ_SESSION=abc; app=1', 'app=1'],
+    ['Aj_Session mixed case', 'Aj_Session=abc; app=1', 'app=1'],
+    ['__Host-aj_session', '__Host-aj_session=abc; app=1', 'app=1'],
+    ['__HOST-AJ_SESSION uppercased', '__HOST-AJ_SESSION=abc; app=1', 'app=1'],
+    ['__Host-Aj_Session mixed case', '__Host-Aj_Session=abc; app=1', 'app=1'],
+    ['aj_oauth_state', 'aj_oauth_state=state; app=1', 'app=1'],
+    ['__Host-aj_oauth_state', '__Host-aj_oauth_state=state; app=1', 'app=1'],
+    ['__HOST-AJ_OAUTH_STATE uppercased', '__HOST-AJ_OAUTH_STATE=state; app=1', 'app=1'],
+    ['plain app cookie kept', 'app=1; other=2', 'app=1; other=2'],
+  ])('filterRequestCookie strips %s case-insensitively (#634)', (_label, header, expected) => {
+    expect(filterRequestCookie(header)).toBe(expected);
+  });
+
+  it.each([
+    ['aj_session plain', 'aj_session=abc; Path=/; HttpOnly'],
+    ['__Host-aj_session', '__Host-aj_session=abc; Path=/; Secure'],
+    ['AJ_SESSION uppercased', 'AJ_SESSION=abc; Path=/'],
+    ['__HOST-AJ_SESSION uppercased', '__HOST-AJ_SESSION=abc; Path=/; Secure'],
+    ['aj_oauth_state plain', 'aj_oauth_state=state; Path=/api/auth/callback'],
+    ['__Host-aj_oauth_state', '__Host-aj_oauth_state=state; Path=/; Secure'],
+    ['__HOST-AJ_OAUTH_STATE uppercased', '__HOST-AJ_OAUTH_STATE=state; Path=/'],
+  ])('rewriteSetCookie drops console cookie %s (#634)', (_label, value) => {
+    expect(rewriteSetCookie([value], `/apps/${AGENT_ID}/`)).toEqual([]);
+    // mixed with app cookies: only console ones dropped
+    expect(rewriteSetCookie([value, 'app=1; Path=/'], `/apps/${AGENT_ID}/`)).toEqual([
+      `app=1; Path=/apps/${AGENT_ID}/`,
+    ]);
+  });
+
+  it('rewriteSetCookie never adds Domain even for Host cookies', () => {
+    expect(rewriteSetCookie(['app=1; Path=/'], `/apps/${AGENT_ID}/`)[0]).not.toContain('Domain');
+    expect(rewriteSetCookie(['__Host-aj_session=abc; Path=/; Domain=evil.test'], `/apps/${AGENT_ID}/`)).toEqual([]);
   });
 });
 

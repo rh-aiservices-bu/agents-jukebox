@@ -26,7 +26,13 @@ import {
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { isSameOrigin } from '../auth/origin.js';
-import { isAdmin, mayUseConsole, SESSION_COOKIE, type SessionClaims } from '../auth/session.js';
+import {
+  HOST_SESSION_COOKIE,
+  isAdmin,
+  mayUseConsole,
+  SESSION_COOKIE,
+  type SessionClaims,
+} from '../auth/session.js';
 import { APP_PROXY_DEFAULTS, type BackendConfig } from '../config.js';
 import { errorCode, type SandboxSummary } from '../gateway/client.js';
 import type { TermRevocation } from '../term/revocation.js';
@@ -299,7 +305,14 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
       // 1. Session cookie — a proxied third-party UI cannot mint a /term
       // ticket, so the upgrade authenticates with what a browser sends
       // automatically, verified with the REAL registered verify options.
-      const token = scope.parseCookie(req.headers.cookie ?? '')[SESSION_COOKIE];
+      // #634 — accept either cookie name on the upgrade so a rolling deploy
+      // does not break open WebSockets; the next sign-in overwrites with the
+      // correct name.
+      const parsedCookies = scope.parseCookie(req.headers.cookie ?? '') as Record<
+        string,
+        string | undefined
+      >;
+      const token = parsedCookies[SESSION_COOKIE] ?? parsedCookies[HOST_SESSION_COOKIE];
       if (typeof token !== 'string' || token === '') {
         rejectUpgrade(socket, 401, 'unauthenticated');
         return;
