@@ -3,9 +3,10 @@
 // SAN DNS:localhost, IP:127.0.0.1). `app.inject` drives the request matrix;
 // streaming/abort use a real listener (inject cannot destroy a connection
 // mid-stream).
+
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { EventEmitter } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import { Writable } from 'node:stream';
@@ -17,8 +18,7 @@ import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { type AppExposure, createAppExposure } from '../apps/exposure.js';
-import { RELAY_BACKPRESSURE_BYTES, relayFrames } from '../apps/proxy.js';
-import { rewriteSetCookie } from '../apps/proxy.js';
+import { RELAY_BACKPRESSURE_BYTES, relayFrames, rewriteSetCookie } from '../apps/proxy.js';
 import type { AuthConfig } from '../auth/config.js';
 import type { SessionClaims } from '../auth/session.js';
 import {
