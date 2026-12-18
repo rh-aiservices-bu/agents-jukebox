@@ -14,6 +14,9 @@ export {
 } from './plugin.js';
 export { registerAuthRoutes } from './routes.js';
 export {
+  CONSOLE_COOKIE_LOWER_SET,
+  HOST_SESSION_COOKIE,
+  HOST_STATE_COOKIE,
   isAdmin,
   mayUseConsole,
   rolesOf,
@@ -21,7 +24,9 @@ export {
   SESSION_COOKIE,
   SESSION_ISSUER,
   type SessionClaims,
+  sessionCookieName,
   STATE_COOKIE,
+  stateCookieName,
 } from './session.js';
 export { type AuthStores, bindAuthStores } from './stores.js';
 export {
