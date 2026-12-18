@@ -1061,6 +1061,12 @@ candidate selection keeps the content), and one session's failure is
 counted, its id excluded for the rest of the tick (retried next tick), never
 an aborted tick.
 
+### `sessions.eventLimitBytes` (#607)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.eventLimitBytes` | `SESSION_EVENT_LIMIT_BYTES` | `52428800` (50 MiB) | Per-agent byte cap for stored session events (sum of `payload::text` bytes across all sessions of one agent). Reaching it refuses new turns with `409 session_limit_reached` — existing history stays readable, deleting a session frees its share, other agents are unaffected. `0` = no cap. Accepted range 0–1 GiB (`1073741824`); the backend fails loud outside it (`loadSessionEventLimitBytes` pattern `^(0&#124;[1-9][0-9]{0,9})$` + max check) and `values.schema.json` rejects it before render. Nil-safe chart key: a release predating it renders nothing and the compiled default applies. Operator sizing: `postgresql.persistence.size` must cover `2Gi infra + agents*eventLimitBytes + headroom`; the shipped `1Gi` fits the 50 MiB default (e.g. 5 agents × 50 MiB ≈ 250 MiB + infra). |
+
 ### `sessions.filesMaxBytes`, `sessions.filesMaxPerRequest`, `sessions.filesRatePerMinute` (#379)
 
 | Value | Env var | Default | Notes |

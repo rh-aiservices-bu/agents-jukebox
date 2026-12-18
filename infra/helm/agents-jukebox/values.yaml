@@ -509,6 +509,17 @@ sessions:
   filesMaxBytes: 104857600
   filesMaxPerRequest: 20
   filesRatePerMinute: 60
+  # #607 — per-agent byte cap for stored session events (SESSION_EVENT_LIMIT_BYTES).
+  # Default 50 MiB (52428800); `0` = no cap. The console refuses new turns at
+  # the cap (409 `session_limit_reached`, existing history stays readable,
+  # deleting a session frees its share). Other agents are unaffected.
+  # Operator sizing: postgresql.persistence.size must cover
+  # `2Gi infra + agents*eventLimitBytes + headroom`; the shipped `1Gi` fits
+  # the 50 MiB default for a single-user install, raise it for multi-user
+  # installs (e.g. 5 users × 5 agents × 50 MiB ≈ 1.25 GiB payload + headroom).
+  # Nil-safe: a release predating the key renders nothing and the backend's
+  # compiled default applies; the backend fails loud outside 0–1 GiB.
+  eventLimitBytes: 52428800
 
 # Offerings (M25 item 25.2, #365). The approved Record Store source
 # repositories and the trusted discovery location are PLATFORM configuration:

@@ -10,6 +10,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- fix(backend): per-agent session event byte cap (`SESSION_EVENT_LIMIT_BYTES` 50 MiB, chart `sessions.eventLimitBytes`) — reaching it refuses new turns with `409 session_limit_reached`; existing history stays readable, deleting a session frees its share, other agents unaffected; holds with two replicas via advisory lock (#607). Migration 048 is inert; operator sizes `postgresql.persistence.size` as `2Gi + agents*max(limit, count*avgBytes) + headroom`.
 - perf(backend): one content-free start-timing line per agent start/wake at
   completion (`agentId`, `harness`, `trigger`, `outcome`, phase deltas in ms)
   plus `scripts/start-latency.mjs` (p50/p90 per harness) and

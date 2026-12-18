@@ -345,6 +345,8 @@ export interface CreateAppOptions {
      *  app wires the same expression every other live apply uses). Absent =
      *  no live apply (a DB-free test app). */
     applyMemoryRemotePolicy?: (agentId: string) => Promise<void>;
+    /** #607 — per-agent byte cap (0 = no cap). */
+    sessionEventLimitBytes?: number;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,

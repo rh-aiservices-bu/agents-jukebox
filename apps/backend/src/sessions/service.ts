@@ -42,6 +42,7 @@ import {
   type AppendSessionOptions,
   type SessionAppendEffects,
   SessionEndedError,
+  SessionEventLimitError,
   SessionNotFoundError,
 } from '../db/stores/session-event-store.js';
 import type {
@@ -84,6 +85,12 @@ export const INVALID_MESSAGE: AgentErrorBody = agentError(
 export const INVALID_AFTER: AgentErrorBody = agentError(
   'invalid_after',
   'after must be a non-negative integer',
+);
+/** #607 — per-agent byte cap exceeded; existing history stays readable, delete
+ *  a session to free its share. IDs and sizes only on the log line (invariant 9). */
+export const SESSION_LIMIT_REACHED: AgentErrorBody = agentError(
+  'session_limit_reached',
+  'agent storage limit reached — delete a session to free space',
 );
 
 export type SessionResult<T> =
@@ -196,6 +203,10 @@ export interface SessionApiStores {
   ): Promise<SessionRow>;
   get(agentId: string, sessionId: string): Promise<SessionRow | undefined>;
   list(agentId: string, limit: number): Promise<SessionRow[]>;
+  /** #607 — per-agent byte cap resolver (ids+sizes only). Absent = no cap. */
+  eventLimitForAgent?(
+    agentId: string,
+  ): Promise<{ agentId: string; limitBytes: number } | undefined>;
   /** #374 (fix r8) — the message accept passes `agentLock`: the transaction
    *  locks that agent's intent row before the projection read, appends under
    *  it, and returns the projection as `acceptedAgent`. */
@@ -453,6 +464,10 @@ export function createSessionService(deps: {
       const sessionTitle = session.title === '' ? sessionTitleFromMessage(input.text) : undefined;
       const textBytes = Buffer.byteLength(input.text, 'utf8');
       let appended: AppendSessionEventResult;
+      // #607 — resolve the per-agent byte limit: the store's append checks it
+      // inside the same transaction (advisory lock + sum query). When absent
+      // (0 = no cap) the check is skipped.
+      const enforceLimit = await stores.eventLimitForAgent?.(input.agent.id);
       try {
         appended = await stores.appendEvent(
           draft,
@@ -474,9 +489,13 @@ export function createSessionService(deps: {
             // old read-before-append could commit the prompt AFTER the stop
             // and still answer 202 `running` with no wake (stranded prompt).
             agentLock: { agentId: input.agent.id },
+            ...(enforceLimit !== undefined ? { enforceLimit } : {}),
           },
         );
       } catch (err) {
+        if (err instanceof SessionEventLimitError) {
+          return failure(409, SESSION_LIMIT_REACHED);
+        }
         if (err instanceof SessionEndedError) {
           return failure(409, SESSION_ENDED);
         }
