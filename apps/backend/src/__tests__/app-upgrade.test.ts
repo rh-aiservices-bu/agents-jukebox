@@ -150,7 +150,7 @@ afterEach(async () => {
 
 function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {}): BackendConfig {
   const overrideProxy2 = (overrides as { appProxy?: Record<string, unknown> })?.appProxy;
-  const _appProxy2 = {
+  const computedAppProxy = {
     ...APP_PROXY_DEFAULTS,
     ...overrideProxy2,
     enabled: !(
@@ -185,6 +185,7 @@ function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {})
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
     ...overrides,
+    appProxy: computedAppProxy,
   };
 }
 
