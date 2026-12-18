@@ -831,7 +831,9 @@ describe('#113 app proxy — path, headers and cookies', () => {
 
   it('rewriteSetCookie never adds Domain even for Host cookies', () => {
     expect(rewriteSetCookie(['app=1; Path=/'], `/apps/${AGENT_ID}/`)[0]).not.toContain('Domain');
-    expect(rewriteSetCookie(['__Host-aj_session=abc; Path=/; Domain=evil.test'], `/apps/${AGENT_ID}/`)).toEqual([]);
+    expect(
+      rewriteSetCookie(['__Host-aj_session=abc; Path=/; Domain=evil.test'], `/apps/${AGENT_ID}/`),
+    ).toEqual([]);
   });
 });
 
