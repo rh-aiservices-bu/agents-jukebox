@@ -60,6 +60,34 @@ export class SessionContentDeletedError extends Error {
   }
 }
 
+/** #607 — per-agent byte cap exceeded. Carries ids and sizes only (invariant
+ *  9): never a payload, title, or file name. Thrown inside the same
+ *  transaction as the insert so concurrent appends serialize in Postgres. */
+export class SessionEventLimitError extends Error {
+  public readonly agentId: string;
+  public readonly sessionId: string;
+  public readonly currentBytes: number;
+  public readonly limitBytes: number;
+  public readonly incomingBytes: number;
+  constructor(input: {
+    agentId: string;
+    sessionId: string;
+    currentBytes: number;
+    limitBytes: number;
+    incomingBytes: number;
+  }) {
+    super(
+      `session event limit reached for agent ${input.agentId}: ${input.currentBytes} + ${input.incomingBytes} > ${input.limitBytes}`,
+    );
+    this.name = 'SessionEventLimitError';
+    this.agentId = input.agentId;
+    this.sessionId = input.sessionId;
+    this.currentBytes = input.currentBytes;
+    this.limitBytes = input.limitBytes;
+    this.incomingBytes = input.incomingBytes;
+  }
+}
+
 export interface AppendSessionEventResult {
   seq: number;
   /** True when `(session_id, host_event_id)` already existed. */
@@ -85,6 +113,13 @@ export interface AppendSessionEventResult {
 export interface AppendSessionOptions {
   requireActive?: boolean;
   requireContent?: boolean;
+  /** #607 — enforce the per-agent cap. When set, the append checks the
+   *  stored event count and byte sum for this agent inside the same
+   *  transaction (advisory lock per agent) and throws
+   *  `SessionEventLimitError` when either dimension would exceed its cap.
+   *  `0` for a dimension is handled by the caller (no `enforceLimit` = no
+   *  check). */
+  enforceLimit?: { agentId: string; limitBytes: number; maxCount?: number };
   /** #374 (fix r8) — the message accept's serialization against the
    *  lifecycle intents: lock this agent's `agents` row BEFORE the projection
    *  read and hold the lock through the commit. `FOR NO KEY UPDATE` (the
@@ -136,6 +171,46 @@ export async function appendSessionEventTo(
   draft: SessionEventDraft,
   options?: AppendSessionOptions,
 ): Promise<AppendSessionEventResult> {
+  // #607 — per-agent cap: check count and byte sum inside this transaction.
+  // The transaction already holds the advisory lock (appendSessionEventWithEffect).
+  // A duplicate hostEventId never stores new bytes and skips the check.
+  if (options?.enforceLimit !== undefined) {
+    const { agentId, limitBytes, maxCount } = options.enforceLimit;
+    const dupCheck = await client.query<{ exists: boolean }>(
+      'SELECT true AS exists FROM session_events WHERE session_id = $1 AND host_event_id = $2',
+      [draft.sessionId, draft.hostEventId],
+    );
+    if (dupCheck.rows[0] === undefined) {
+      const payloadBytes = Buffer.byteLength(JSON.stringify(draft.payload), 'utf8');
+      const current = await client.query<{ total: string; count: string }>(
+        `SELECT COALESCE(sum(octet_length(payload::text)), 0)::text AS total,
+                count(*)::text AS count
+           FROM session_events
+          WHERE session_id IN (SELECT id FROM sessions WHERE agent_id = $1)`,
+        [agentId],
+      );
+      const currentBytes = Number(current.rows[0]?.total ?? 0);
+      const currentCount = Number(current.rows[0]?.count ?? 0);
+      if (limitBytes > 0 && currentBytes + payloadBytes > limitBytes) {
+        throw new SessionEventLimitError({
+          agentId,
+          sessionId: draft.sessionId,
+          currentBytes,
+          limitBytes,
+          incomingBytes: payloadBytes,
+        });
+      }
+      if (maxCount !== undefined && maxCount > 0 && currentCount + 1 > maxCount) {
+        throw new SessionEventLimitError({
+          agentId,
+          sessionId: draft.sessionId,
+          currentBytes: currentCount,
+          limitBytes: maxCount,
+          incomingBytes: 1,
+        });
+      }
+    }
+  }
   const requireActive = options?.requireActive === true;
   const requireContent = options?.requireContent === true;
   const predicates = ['id = $1'];
@@ -275,7 +350,11 @@ async function lockAgentAndProject(client: Queryable, agentId: string): Promise<
  *  `requireContent` defaults ON here (and in both other production
  *  wrappers): a host replay after reconnect may not repopulate a
  *  content-deleted session. The permission store's own transactions call
- *  `appendSessionEventTo` directly and stay tolerant. */
+ *  `appendSessionEventTo` directly and stay tolerant.
+ *  #607 — `enforceLimit` is resolved BEFORE the projection lock: the limit
+ *  check's advisory lock must not contend with the agents-row lock. When
+ *  `enforceLimit.agentId` is absent (channel path) the caller already knows
+ *  the agent from the hello; the service path passes it explicitly. */
 export async function appendSessionEventWithEffect(
   db: TransactionalDb,
   draft: SessionEventDraft,
@@ -288,6 +367,14 @@ export async function appendSessionEventWithEffect(
   try {
     await client.query('BEGIN');
     try {
+      // #607 — take the advisory lock before the projection lock to avoid
+      // lock-order inversion with the agents row lock (both are xact-scoped,
+      // held until COMMIT).
+      if (guarded.enforceLimit !== undefined) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          guarded.enforceLimit.agentId,
+        ]);
+      }
       // #374 (fix r8) — the lock BEFORE the projection read and the append:
       // a concurrent stop either waits here and re-reads the committed
       // prompt, or commits first and is what this read sees.

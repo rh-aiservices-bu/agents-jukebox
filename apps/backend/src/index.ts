@@ -211,13 +211,14 @@ async function run(): Promise<void> {
   // #87 — the credential relay: built once, passed to both the routes block
   // and the runtime's `listCredentialProviders`.
   const credentialStore = bindCredentialStore(db);
-  // #353 — the session channel stores, bound once (the credentialStore
-  // pattern) and shared by the runtime's credential ensure and the channel
-  // endpoint.
-  const sessionStores = bindSessionStores(db);
-  // #355 — the session API's store slice (the two `…WithOutbox` functions
-  // keep the exactly-once writes atomic).
-  const sessionApiStores = bindSessionApiStores(db);
+  // #607 — per-agent caps: closed over by both store slices (channel path
+  // resolves agent via session row; HTTP path via eventLimitForAgent).
+  const sessionStores = bindSessionStores(db, {
+    sessionEventLimitBytes: config.sessionEventLimitBytes,
+  });
+  const sessionApiStores = bindSessionApiStores(db, {
+    sessionEventLimitBytes: config.sessionEventLimitBytes,
+  });
   // #356 — the permission state rows and the two shared singletons the
   // decision route, the sweeper and the channel all read: the in-process
   // event bus and the live-channel registry (built once, not per surface).

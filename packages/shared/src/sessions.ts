@@ -144,6 +144,9 @@ export const SESSION_CLOSE_FRAME_TOO_LARGE = 4411;
 export const SESSION_CLOSE_RATE_LIMIT = 4412;
 export const SESSION_CLOSE_FOREIGN = 4413;
 export const SESSION_CLOSE_REPLACED = 4414;
+/** #607 — per-agent byte cap exceeded */
+export const SESSION_CLOSE_LIMIT = 4415;
+export const SESSION_EVENT_LIMIT_REACHED = 'session_limit_reached';
 
 export interface SessionEventBase {
   sessionId: string; // console session uuid
