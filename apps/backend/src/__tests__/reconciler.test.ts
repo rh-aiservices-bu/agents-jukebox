@@ -196,7 +196,9 @@ interface Harness {
     channelState: string | null,
     hostStart?: SessionHostStart,
   ): void;
-  setChannel(agentId: string, connected: boolean): void;
+  /** `at` pins the hello stamp (the same-tick ordering needs it older than
+   *  the finish's running stamp). Defaults to now. */
+  setChannel(agentId: string, connected: boolean, at?: Date): void;
   bumpGeneration(agentId: string): void;
   addAgent(agent: Agent): void;
   newLoop(opts?: {
@@ -270,7 +272,8 @@ function makeHarness(opts?: {
   const finishCalls: Harness['finishCalls'] = [];
   const stats = { claims: 0 };
   const events: string[] = [];
-  const connected = new Set<string>();
+  // The registry's `connectedSince` is epoch ms, not a Date.
+  const connected = new Map<string, number>();
   let renewCalls = 0;
   let idleSweeps = 0;
   const seedState = { marked: false };
@@ -522,11 +525,20 @@ function makeHarness(opts?: {
     finish: (async (_db, agentId, holder, intent, outcome) => {
       const row = rows.get(agentId);
       if (row === undefined || row.holder !== holder) {
-        return false;
+        return { finished: false, runningSince: null };
       }
       row.holder = null;
       row.leaseExpiresAt = null;
+      // lease.ts:564-569 — the transition stamps, a repeated running outcome
+      // keeps the stored stamp, leaving running clears it (a SET expression
+      // reads the old row, so the capture must come before the write).
+      const wasObserved = row.observed;
       row.observed = outcome.observedState;
+      if (outcome.observedState === 'running' && wasObserved !== 'running') {
+        row.runningSince = new Date();
+      } else if (outcome.observedState !== 'running') {
+        row.runningSince = null;
+      }
       // The production merge (lease.ts finishClaim): only an unchanged
       // intent takes the outcome's budget/code/next due time; the applied
       // generation names the step's own generation and is recorded
@@ -556,7 +568,7 @@ function makeHarness(opts?: {
         row.nextAt = outcome.nextAttemptAt.getTime();
       }
       finishCalls.push({ agentId, intent, outcome });
-      return true;
+      return { finished: true, runningSince: row.runningSince };
     }) as LeaseFns['finish'],
   };
 
@@ -576,7 +588,7 @@ function makeHarness(opts?: {
       runtimeStore,
       runtime,
       channels: {
-        connectedSince: (agentId: string) => (connected.has(agentId) ? Date.now() : undefined),
+        connectedSince: (agentId: string) => connected.get(agentId),
         requestDrain: (agentId: string) => {
           drainRequests.push(agentId);
           return connected.has(agentId);
@@ -685,9 +697,9 @@ function makeHarness(opts?: {
         row.channelState = channelState;
       }
     },
-    setChannel(agentId, isConnected) {
+    setChannel(agentId, isConnected, at = new Date()) {
       if (isConnected) {
-        connected.add(agentId);
+        connected.set(agentId, at.getTime());
       } else {
         connected.delete(agentId);
       }
@@ -2181,6 +2193,62 @@ describe('reconciler loop (unit)', () => {
     harness.due(A);
     await harness.loop.tickOnce();
     expect(harness.timingLogs.filter((line) => line.msg === 'agent start timing')).toHaveLength(1);
+  });
+
+  // #603 — the same-tick ordering: the claim saw `starting` (no running
+  // stamp), the tick's own observation reports running and the hello already
+  // arrived, so one finish writes both. The line must carry the running
+  // split from the stamp that finish wrote, never the pre-finish snapshot.
+  it('#603: a chat start whose running observation lands in the connected tick carries the running split', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    const intentAt = new Date(Date.now() - 3_000);
+    addRow(harness, A, {
+      desired: 'running',
+      observed: 'starting',
+      chatComposed: true,
+      hostStart: 'image',
+      channelState: null,
+      startIntentAt: intentAt,
+      startIntentTrigger: 'manual',
+      startAcceptedAt: new Date(Date.now() - 2_000),
+      runningSince: null,
+    });
+    harness.setPhase(A, 'ready');
+    harness.setChannel(A, true, new Date(Date.now() - 1_000));
+    await harness.loop.tickOnce();
+
+    const lines = harness.timingLogs.filter((line) => line.msg === 'agent start timing');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.fields).toMatchObject({
+      agentId: A,
+      harness: 'ccbox',
+      trigger: 'manual',
+      outcome: 'channel',
+    });
+    const fields: Record<string, unknown> = lines[0]?.fields ?? {};
+    // The written stamp is the tick's `now()`, so it postdates the hello by
+    // the 1 s set above: `delta` refuses the impossible order and omits it.
+    expect(fields).not.toHaveProperty('runningToChannelMs');
+    // The defect signature: every retained phase is present AND nonnegative.
+    // A dropped phase (the pre-fix snapshot) or a clamped/negative one fails
+    // on its own key, not on a shared matcher.
+    expect(fields.intentToStartMs as number).toBeGreaterThanOrEqual(0);
+    expect(fields.startToRunningMs as number).toBeGreaterThanOrEqual(0);
+    expect(fields.requestToRunningMs as number).toBeGreaterThanOrEqual(0);
+    expect(fields.requestToChannelMs as number).toBeGreaterThanOrEqual(0);
+
+    // One emission, one clear. The fake clear is a spy (a no-op store), and a
+    // duplicate clear would wipe whatever intent a later start writes: the
+    // store clears by agent id alone (agent-runtime-store.ts clearStartIntent).
+    expect(harness.runtimeStore.clearStartIntent).toHaveBeenCalledTimes(1);
+    expect(harness.runtimeStore.clearStartIntent).toHaveBeenCalledWith(A);
+
+    // The intent is cleared and the phase recorded: a later connected tick
+    // emits no line and clears nothing (a second clear is the regression).
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.timingLogs.filter((line) => line.msg === 'agent start timing')).toHaveLength(1);
+    expect(harness.runtimeStore.clearStartIntent).toHaveBeenCalledTimes(1);
   });
 
   it('#585: a chat connect with no start intent logs nothing (a reconcile/reconnect)', async () => {

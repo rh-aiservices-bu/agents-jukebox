@@ -54,6 +54,29 @@ it('omits a phase whose endpoint is missing or out of order', () => {
   expect(fields).toMatchObject({ outcome: 'running', trigger: 'manual' });
 });
 
+it('omits only the segment whose endpoints are reversed', () => {
+  // #603: a recorded running observation that postdates the hello (the same
+  // tick) keeps the start -> running split and drops the impossible
+  // running -> channel one. Never negative, never clamped.
+  const fields = startTimingFields({
+    agentId: 'agent-1',
+    harness: 'ocbox',
+    trigger: 'manual',
+    outcome: 'channel',
+    intentAt: T0,
+    acceptedAt: at(400),
+    runningAt: at(3_500),
+    channelAt: at(3_000),
+  });
+  expect(fields).toMatchObject({
+    intentToStartMs: 400,
+    startToRunningMs: 3_100,
+    requestToRunningMs: 3_500,
+    requestToChannelMs: 3_000,
+  });
+  expect(fields).not.toHaveProperty('runningToChannelMs');
+});
+
 it('maps the stored trigger to the closed vocabulary', () => {
   expect(wireStartTrigger('manual')).toBe('manual');
   expect(wireStartTrigger('wake')).toBe('wake');

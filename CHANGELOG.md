@@ -90,6 +90,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   session cookie, and a session cookie without groups answers 401 instead
   of 500.
 
+### Fixed
+
+- fix(backend): the chat start-timing line now carries the start→running
+  split whenever the reconciler observes running at the connected tick —
+  the reconciler's finish returns the `running_since` it wrote (`RETURNING`,
+  no extra statement) instead of reading the pre-finish claim snapshot, so
+  `startToRunningMs` stops disappearing when the observation and the hello
+  share a tick (#603).
+
 ## [0.10.0] — 2026-12-09
 
 ### Added

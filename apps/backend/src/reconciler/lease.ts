@@ -495,12 +495,25 @@ interface FinishRow {
   intent_version: string;
 }
 
+/** The finish's answer: whether this claim's outcome was written, and the
+ *  row's `running_since` AFTER that write (read from the write itself). */
+export interface FinishResult {
+  /** true = the outcome was written; false = a stale holder's outcome was
+   *  discarded and nothing was written. */
+  finished: boolean;
+  /** The `running_since` this finish left on the row: the `now()` an
+   *  observed -> running transition stamped, the stamp a repeated running
+   *  outcome kept, or NULL when the outcome did not leave the row running
+   *  (or the row had no stamp). NULL when `finished` is false. */
+  runningSince: Date | null;
+}
+
 /** Holder-checked: clears the lease, records the observed outcome and the
  *  next due time. Runs in one transaction: the row is re-locked and the
  *  intent re-read, so the compare-then-write cannot interleave with a route
  *  write (the intent's own `agent_runtime` write waits on this lock and
- *  re-applies after it, or committed before the read). `false` = a stale
- *  holder's outcome was discarded. */
+ *  re-applies after it, or committed before the read). `finished === false`
+ *  = a stale holder's outcome was discarded. */
 export async function finishClaim(
   db: TransactionalDb,
   agentId: string,
@@ -524,7 +537,7 @@ export async function finishClaim(
      *  it. */
     keepStopIntent?: boolean;
   },
-): Promise<boolean> {
+): Promise<FinishResult> {
   const client = await db.connect();
   let destroy = false;
   try {
@@ -542,7 +555,7 @@ export async function finishClaim(
       const row = current.rows[0];
       if (row === undefined) {
         await client.query('ROLLBACK');
-        return false;
+        return { finished: false, runningSince: null };
       }
       const intentUnchanged =
         row.desired_state === intent.desiredState &&
@@ -552,7 +565,7 @@ export async function finishClaim(
       // undefined = no phase from this outcome; keep whatever the step wrote
       // (the create's composition record) or the intent's own reset.
       const writeChannelState = intentUnchanged && outcome.channelState !== undefined;
-      const result = await client.query(
+      const result = await client.query<{ running_since: Date | null }>(
         `UPDATE agent_runtime
             SET lease_holder = NULL,
                 lease_expires_at = NULL,
@@ -577,7 +590,8 @@ export async function finishClaim(
                 -- keeps the hint for the next claim).
                 stop_intent = CASE WHEN $10::boolean THEN stop_intent ELSE NULL END,
                 updated_at = now()
-          WHERE agent_id = $1 AND lease_holder = $2`,
+          WHERE agent_id = $1 AND lease_holder = $2
+          RETURNING running_since`,
         [
           agentId,
           holder,
@@ -599,7 +613,10 @@ export async function finishClaim(
         ],
       );
       await client.query('COMMIT');
-      return (result.rowCount ?? 0) > 0;
+      return {
+        finished: (result.rowCount ?? 0) > 0,
+        runningSince: result.rows[0]?.running_since ?? null,
+      };
     } catch (err) {
       try {
         await client.query('ROLLBACK');
