@@ -134,6 +134,16 @@ afterEach(async () => {
 });
 
 function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {}): BackendConfig {
+  const overrideProxy = (overrides as { appProxy?: Record<string, unknown> })?.appProxy;
+  const appProxy = {
+    ...APP_PROXY_DEFAULTS,
+    ...overrideProxy,
+    // Implicit ...APP_PROXY_DEFAULTS in override carries enabled:false — default to true unless caller set it
+    enabled:
+      overrideProxy !== undefined && 'enabled' in overrideProxy
+        ? (overrideProxy as { enabled: boolean }).enabled
+        : true,
+  } as unknown as typeof APP_PROXY_DEFAULTS & { enabled: boolean };
   return {
     gateway: `https://127.0.0.1:${gatewayPort}`,
     clientCert: Buffer.alloc(0),
@@ -160,11 +170,7 @@ function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {})
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
     ...overrides,
-    appProxy: {
-      ...APP_PROXY_DEFAULTS,
-      enabled: true,
-      ...(overrides as { appProxy?: Record<string, unknown> })?.appProxy,
-    },
+    appProxy,
   };
 }
 
