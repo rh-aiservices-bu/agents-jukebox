@@ -142,7 +142,7 @@ function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {})
   const appProxy = {
     ...APP_PROXY_DEFAULTS,
     ...overrideProxy,
-    enabled: hasExplicitEnabled ? false : true,
+    enabled: !hasExplicitEnabled,
   } as unknown as typeof APP_PROXY_DEFAULTS & { enabled: boolean };
   return {
     gateway: `https://127.0.0.1:${gatewayPort}`,

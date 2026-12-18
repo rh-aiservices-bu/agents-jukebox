@@ -150,15 +150,14 @@ afterEach(async () => {
 
 function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {}): BackendConfig {
   const overrideProxy2 = (overrides as { appProxy?: Record<string, unknown> })?.appProxy;
-  const appProxy2 = {
+  const _appProxy2 = {
     ...APP_PROXY_DEFAULTS,
     ...overrideProxy2,
-    enabled:
+    enabled: !(
       overrideProxy2 !== undefined &&
       'enabled' in overrideProxy2 &&
       (overrideProxy2 as { enabled: boolean }).enabled === false
-        ? false
-        : true,
+    ),
   } as unknown as typeof APP_PROXY_DEFAULTS & { enabled: boolean };
   return {
     gateway: `https://127.0.0.1:${gatewayPort}`,
