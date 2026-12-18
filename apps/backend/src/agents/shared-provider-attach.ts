@@ -141,7 +141,7 @@ export async function checkSharedProviderAttach(
       if (rule.kind === 'everyone') continue;
       if (deps.caller.admin) continue;
       if (rule.users.includes(deps.caller.sub)) continue;
-      if (rule.groups.some((group: string) => deps.caller!.groups.includes(group))) continue;
+      if (rule.groups.some((group: string) => deps.caller?.groups.includes(group))) continue;
       throw new SharedProviderAttachRefusal(403, SHARED_PROVIDER_ACCESS_DENIED);
     }
   }
