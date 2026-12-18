@@ -9,12 +9,14 @@ import type { DelegatedClaims, OidcClient } from './oidc.js';
 import { isSameOrigin } from './origin.js';
 import { registerAuthRoutes } from './routes.js';
 import {
+  HOST_SESSION_COOKIE,
   isAdmin,
   mayUseConsole,
   SESSION_AUDIENCE,
   SESSION_COOKIE,
   SESSION_ISSUER,
   type SessionClaims,
+  sessionCookieName,
 } from './session.js';
 import type { AuthStores } from './stores.js';
 import type { TicketStore } from './tickets.js';
@@ -213,9 +215,10 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
 
   if (deps) {
     await app.register(fastifyCookie);
+    // #634 — cookie name follows secureCookies: https uses __Host- prefix.
     await app.register(fastifyJwt, {
       secret: deps.config.sessionSecret,
-      cookie: { cookieName: SESSION_COOKIE, signed: false },
+      cookie: { cookieName: sessionCookieName(deps.config.secureCookies), signed: false },
       sign: {
         algorithm: 'HS256',
         iss: SESSION_ISSUER,
@@ -246,6 +249,30 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
         verified = Array.isArray(request.user.groups);
       } catch {
         verified = false;
+      }
+      // #634 — rolling-deploy tolerance: if jwtVerify fails, try the other
+      // cookie name's token so an old cookie (plain) still works under the
+      // new code (Host) and vice versa until the next sign-in.
+      if (!verified && deps !== undefined) {
+        const wanted = sessionCookieName(deps.config.secureCookies);
+        const alternate = wanted === HOST_SESSION_COOKIE ? SESSION_COOKIE : HOST_SESSION_COOKIE;
+        const cookies = request.cookies as Record<string, string | undefined>;
+        const altToken = cookies[alternate];
+        if (typeof altToken === 'string' && altToken.length > 0) {
+          try {
+            const claims = app.jwt.verify<SessionClaims>(altToken);
+            if (Array.isArray(claims.groups)) {
+              // authenticate fallback: jwtVerify missed the alternate cookie name
+              const authenticatedRequest = request as FastifyRequest & {
+                user: SessionClaims & { exp: number; iat: number };
+              };
+              authenticatedRequest.user = claims as SessionClaims & { exp: number; iat: number };
+              verified = true;
+            }
+          } catch {
+            // keep verified = false
+          }
+        }
       }
       if (!verified) {
         if (opts?.redirectTo !== undefined && isNavigationRequest(request)) {
