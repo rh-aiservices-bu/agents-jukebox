@@ -157,7 +157,7 @@ function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {})
     credentialMaxPerAgent: 20,
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
-    appProxy: { ...APP_PROXY_DEFAULTS },
+    appProxy: { ...APP_PROXY_DEFAULTS, enabled: true },
     ...overrides,
   };
 }
