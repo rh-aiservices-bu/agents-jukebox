@@ -1262,10 +1262,9 @@ describe('/apps with a waiting onSend hook (#632)', () => {
   });
 
   it('#606 — ping/pong backpressure: when target is backpressured they are dropped', () => {
-    const { EventEmitter: EE } = require('node:events') as typeof import('node:events');
-    const browser = new EE() as unknown as WebSocket;
+    const browser = new EventEmitter() as unknown as WebSocket;
     (browser as unknown as { OPEN: number }).OPEN = 1;
-    const upstream = new EE() as unknown as WebSocket & {
+    const upstream = new EventEmitter() as unknown as WebSocket & {
       bufferedAmount: number;
       OPEN: number;
       ping: () => void;
@@ -1283,9 +1282,10 @@ describe('/apps with a waiting onSend hook (#632)', () => {
     };
     (browser as unknown as { readyState: number }).readyState = 1;
     (upstream as unknown as { readyState: number }).readyState = 1;
+    // @ts-expect-error — EventEmitter mock for backpressure unit test; real ws satisfies this at runtime
     relayFrames(browser as unknown as WebSocket, upstream as unknown as WebSocket);
-    (browser as unknown as EE).emit('ping', Buffer.alloc(0));
-    (browser as unknown as EE).emit('pong', Buffer.alloc(0));
+    (browser as unknown as EventEmitter).emit('ping', Buffer.alloc(0));
+    (browser as unknown as EventEmitter).emit('pong', Buffer.alloc(0));
     expect(pinged).toBe(false);
     expect(ponged).toBe(false);
   });

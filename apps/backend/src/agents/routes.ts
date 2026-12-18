@@ -41,6 +41,7 @@ import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/in
 import { appPath as appPathFor } from '../apps/prefix.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { TicketStore } from '../auth/tickets.js';
+import type { AppProxyConfig } from '../config.js';
 import { type TeardownStep, teardownCredentialProvider } from '../credentials/teardown.js';
 import {
   AgentLimitReachedError,
@@ -53,7 +54,6 @@ import {
   SharedVolumeRegistryMissingError,
   type UserDirectory,
 } from '../db/index.js';
-import type { AppProxyConfig } from '../config.js';
 import type { GatewayClient } from '../gateway/client.js';
 import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/network.js';
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
@@ -876,7 +876,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         const appsEnabled = deps.appProxy?.enabled;
         const hasWebExposure =
           primaryInterface === 'web' && agentExposure(agent, catalogRow) !== undefined;
-        const appPath = appsEnabled === false ? undefined : hasWebExposure ? appPathFor(agent.id) : undefined;
+        const appPath =
+          appsEnabled === false ? undefined : hasWebExposure ? appPathFor(agent.id) : undefined;
         return {
           ...toAgentSummary(
             agent,
@@ -1182,7 +1183,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       const appsEnabledForDetail = deps.appProxy?.enabled;
       const hasExposureForDetail = agentExposure(lookup.agent, catalogRow) !== undefined;
       const detailAppPath =
-        appsEnabledForDetail === false ? null : hasExposureForDetail ? appPathFor(lookup.agent.id) : null;
+        appsEnabledForDetail === false
+          ? null
+          : hasExposureForDetail
+            ? appPathFor(lookup.agent.id)
+            : null;
       return reply.code(200).send({
         ...(await namedDetail(
           req,
