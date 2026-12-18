@@ -659,6 +659,7 @@ async function run(): Promise<void> {
       store: usageStore,
       ...(config.usageIngestSecret === undefined ? {} : { ingestSecret: config.usageIngestSecret }),
     },
+    config: { appProxy: config.appProxy },
     staticDir: config.staticDir,
     db,
     // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a
