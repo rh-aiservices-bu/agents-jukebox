@@ -159,6 +159,9 @@ export const SESSION_RETENTION_DAYS_MAX = 3650;
 
 /** #113 — the console reverse proxy's bounds (see `config.ts` env names). */
 export interface AppProxyConfig {
+  /** #606 — the master switch: off = every /apps request short-circuits to
+   *  404 without touching catalog/status/endpoint (off by default). */
+  enabled: boolean;
   /** ws `maxPayload` on both legs (`APP_PROXY_WS_MAX_PAYLOAD_BYTES`). */
   wsMaxPayloadBytes: number;
   /** Upstream HTTP/websocket handshake deadline (`APP_PROXY_UPSTREAM_TIMEOUT_MS`). */
@@ -177,6 +180,7 @@ export interface AppProxyConfig {
  *  30 s / 64 / 8 / 24). One source: the loader defaults and every consumer
  *  that runs with an absent block. */
 export const APP_PROXY_DEFAULTS: AppProxyConfig = {
+  enabled: false,
   wsMaxPayloadBytes: 16_777_216,
   upstreamTimeoutMs: 10_000,
   endpointCacheMs: 30_000,
@@ -878,9 +882,12 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const rpcCreateTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_CREATE_TIMEOUT_MS', 30_000);
 
   const readyDbTimeoutMs = positiveIntEnv(env, 'READY_DB_TIMEOUT_MS', 2000);
+  // #606 — the /apps proxy is off by default; operators turn it on
+  // explicitly (APPS_ENABLED=true). The risk is stated in values.yaml.
   // #113 — the proxied-app bounds (positive ints, the TERM_* fail-loud
   // shape; the defaults ARE the production values).
   const appProxy: AppProxyConfig = {
+    enabled: env.APPS_ENABLED === 'true' || env.CONSOLE_APPS_ENABLED === 'true',
     wsMaxPayloadBytes: positiveIntEnv(
       env,
       'APP_PROXY_WS_MAX_PAYLOAD_BYTES',

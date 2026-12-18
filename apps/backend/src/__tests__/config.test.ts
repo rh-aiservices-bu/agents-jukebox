@@ -523,6 +523,7 @@ describe('#113 APP_PROXY_* bounds', () => {
       APP_PROXY_MAX_SOCKETS_PER_USER: '4',
     });
     expect(config.appProxy).toEqual({
+      enabled: false,
       wsMaxPayloadBytes: 1024,
       upstreamTimeoutMs: 500,
       endpointCacheMs: 1000,

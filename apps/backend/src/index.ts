@@ -410,6 +410,7 @@ async function run(): Promise<void> {
   // agent gets its push rule without a recreate.
   let applyMemoryRemotePolicy = async (_agentId: string): Promise<void> => {};
   const app = await createApp({
+    config: { appProxy: config.appProxy },
     term: { gateway, config, attachments: termAttachments },
     agents: {
       store: agentStore,

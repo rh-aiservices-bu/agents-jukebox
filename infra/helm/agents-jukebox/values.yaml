@@ -11,6 +11,13 @@ console:
   # #334 — platform provider per harness (LAUNCH_PROVIDER_<HARNESS>); an
   # empty string detaches it so an attached shared provider can own the
   # harness's inference env var. Default: the compiled-in table.
+  # #606 — the /apps proxy (agent web UIs at /apps/:agentId/*). Off by
+  # default: a page under /apps runs on the console origin, so its
+  # JavaScript can call /api/* as the viewing user. Keep off unless a
+  # separate host fronts it.
+  apps:
+    enabled: false
+
   launchProviders: {}
   image:
     # Built from the repo-root `Dockerfile` (build context = repo root; see
@@ -133,6 +140,13 @@ console:
     # clients; the backend refuses to start when only one of the two is set.
     delegatedAudience: "" # e.g. agents-jukebox-api
     delegatedClients: "" # e.g. record-store-artie
+  # #606 — the proxied-app surface (#113, ADR-012). OFF by default: when
+  # enabled a page served under /apps runs on the console's own origin, so
+  # its JavaScript can call /api/* as the viewer. No shipped harness
+  # declares an exposedPort today, so the default loses nothing; before
+  # enabling, move the app to its own host (ADR-012 amendment).
+  apps:
+    enabled: false
   # Backend pino log level; redaction of cookie/authorization headers is
   # unconditional regardless of level (src/logging.ts).
   logLevel: info

@@ -55,6 +55,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Security
 
+- feat(apps): the `/apps` proxy is disabled by default (#606). Chart value
+  `console.apps.enabled` (env `APPS_ENABLED`) controls it; when off every
+  `/apps/*` request—including WebSocket upgrades—answers `404 app_not_found`
+  without touching the catalog or gateway, the agent list/detail responses
+  omit `appPath`, and no \"Open app\" button appears. No shipped harness
+  declares an exposed port, so existing installs see no change. ADR-012 is
+  amended: a separate host is required before the default ever flips.
+  The `/apps` relay also now respects backpressure for ping/pong frames.
 - fix(deps): clear the Dependabot alerts on runtime dependencies (#628).
   `ws` 8.22.0 → 8.23.3 in the backend and the session host (automatic pong
   replies are now capped at 60 pending, so a peer that floods pings while

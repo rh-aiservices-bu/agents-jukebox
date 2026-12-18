@@ -157,7 +157,7 @@ function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {})
     credentialMaxPerAgent: 20,
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
-    appProxy: { ...APP_PROXY_DEFAULTS },
+    appProxy: { ...APP_PROXY_DEFAULTS, enabled: true },
     ...overrides,
   };
 }
@@ -870,7 +870,9 @@ describe('#113 app proxy — in-flight cap', () => {
     });
     const { app } = await makeProxyApp({
       upstreamPort: upstream.port,
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxInflightPerAgent: 1 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxInflightPerAgent: 1 },
+      },
     });
     const first = withSession(app, OWNER)({ method: 'GET', url: APP_URL });
     await vi.waitFor(() => expect(upstream.captures).toHaveLength(1));
@@ -903,7 +905,9 @@ describe('#113 app proxy — in-flight cap', () => {
         forget: vi.fn(),
         invalidateCatalog: vi.fn(),
       },
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxInflightPerAgent: 1 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxInflightPerAgent: 1 },
+      },
     });
     const first = withSession(app, OWNER)({ method: 'GET', url: APP_URL });
     // The first request holds the slot while its decision is unresolved.
@@ -1207,7 +1211,9 @@ describe('/apps with a waiting onSend hook (#632)', () => {
         forget: vi.fn(),
         invalidateCatalog: vi.fn(),
       },
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxInflightPerAgent: 1 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxInflightPerAgent: 1 },
+      },
     });
     const onSend = waitingOnSend(app);
     const first = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });

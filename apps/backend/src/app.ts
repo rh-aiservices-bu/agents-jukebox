@@ -134,6 +134,8 @@ import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
 import { registerUsageRoutes, type UsageRouteDeps } from './usage/index.js';
 
 export interface CreateAppOptions {
+  /** #606 — top-level app proxy toggle; production wires from index.ts. */
+  config?: Pick<BackendConfig, 'appProxy'>;
   term?: { gateway: GatewayClient; config: BackendConfig; attachments?: TermAttachments };
   // #78/#79/#80/#139 — agent API; absent = no /api/agents routes. `limits`
   // and `runtime` are required (not optional within the block) so a
@@ -1004,12 +1006,14 @@ export async function registerRoutes(
     const pendingNetworkRequestCounts =
       options.agents.pendingNetworkRequestCounts ??
       (drafts ? createPendingNetworkRequestCounts({ drafts, log: app.log }) : undefined);
+    const resolvedAppProxy = options.config?.appProxy;
     registerAgentRoutes(app, {
       store,
       volumes,
       limits,
       runtime,
       adminGroup,
+      appProxy: resolvedAppProxy === undefined ? undefined : { enabled: resolvedAppProxy.enabled },
       loadAgentForUser,
       tickets: options.auth?.tickets,
       // #86: nil-safe like the chart — a release predating the key renders

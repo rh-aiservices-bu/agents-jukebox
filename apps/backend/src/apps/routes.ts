@@ -155,6 +155,9 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
   }
 
   async function decideFor(agent: Agent): Promise<AppDecision> {
+    if (appProxy.enabled === false) {
+      return { kind: 'none' };
+    }
     const exposure = deps.appExposure;
     if (exposure === undefined) {
       return { kind: 'none' };
@@ -221,6 +224,9 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       agentId = lookup.agent.id;
+      if (appProxy.enabled === false) {
+        return reply.code(404).send(APP_NOT_FOUND);
+      }
       // Reserve BEFORE the exposure decision (released in `finally`): a cold
       // decision cache must not fan out one gateway resolution per concurrent
       // request — the cap is what bounds a client's concurrency, so it has to
@@ -292,6 +298,10 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
   }
 
   async function appUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    if (appProxy.enabled === false) {
+      rejectUpgrade(socket, 404, 'app_not_found');
+      return;
+    }
     // The reservation outlives the `try` so a failure after it is released
     // exactly once (a socket close covers the same case asynchronously).
     let releaseSlot: (() => void) | undefined;
