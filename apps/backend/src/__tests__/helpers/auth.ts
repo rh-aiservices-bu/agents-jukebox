@@ -131,7 +131,7 @@ export function sessionHeaders(
   user: SessionClaims = TEST_USER,
 ): { cookie: string; origin: string } {
   const token = app.jwt.sign(user);
-  return { cookie: `aj_session=${token}`, origin: TEST_PUBLIC_URL };
+  return { cookie: `__Host-aj_session=${token}`, origin: TEST_PUBLIC_URL };
 }
 
 export function withSession(

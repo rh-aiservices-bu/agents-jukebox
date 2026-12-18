@@ -3,6 +3,31 @@ import type { AuthConfig } from './config.js';
 
 export const SESSION_COOKIE = 'aj_session';
 export const STATE_COOKIE = 'aj_oauth_state';
+export const HOST_SESSION_COOKIE = '__Host-aj_session';
+export const HOST_STATE_COOKIE = '__Host-aj_oauth_state';
+
+/**
+ * #634 — console cookie names vary by transport: when secureCookies is on
+ * (https) both use the `__Host-` prefix with `Path=/`/`Secure`/no Domain so
+ * a sibling host on the parent domain cannot plant them; when off (plain
+ * http) the plain names are used because browsers reject `__Host-` without
+ * `Secure`.
+ */
+export function sessionCookieName(secure: boolean): string {
+  return secure ? HOST_SESSION_COOKIE : SESSION_COOKIE;
+}
+
+export function stateCookieName(secure: boolean): string {
+  return secure ? HOST_STATE_COOKIE : STATE_COOKIE;
+}
+
+/** Lower-cased console cookie names for case-insensitive comparisons. */
+export const CONSOLE_COOKIE_LOWER_SET: ReadonlySet<string> = new Set([
+  SESSION_COOKIE.toLowerCase(),
+  STATE_COOKIE.toLowerCase(),
+  HOST_SESSION_COOKIE.toLowerCase(),
+  HOST_STATE_COOKIE.toLowerCase(),
+]);
 export const SESSION_ISSUER = 'agents-jukebox';
 export const SESSION_AUDIENCE = 'agents-jukebox-session';
 export const MAX_SESSION_TOKEN_BYTES = 3800;

@@ -4,7 +4,13 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../app.js';
 import type { AuthConfig } from '../auth/config.js';
-import { SESSION_COOKIE, STATE_COOKIE, STATE_TTL_SECONDS } from '../auth/session.js';
+import {
+  HOST_SESSION_COOKIE,
+  HOST_STATE_COOKIE,
+  SESSION_COOKIE,
+  STATE_COOKIE,
+  STATE_TTL_SECONDS,
+} from '../auth/session.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
   sessionHeaders,
@@ -39,7 +45,7 @@ async function fullLogin(overrides?: {
     url: '/api/auth/login',
     headers: { origin: TEST_PUBLIC_URL },
   });
-  const stateCookie = cookie(loginRes, STATE_COOKIE);
+  const stateCookie = cookie(loginRes, HOST_STATE_COOKIE) ?? cookie(loginRes, STATE_COOKIE);
   if (stateCookie === undefined) throw new Error('no state cookie set by login');
   const location = loginRes.headers.location as string;
 
@@ -50,7 +56,10 @@ async function fullLogin(overrides?: {
   const callbackRes = await app.inject({
     method: 'GET',
     url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
-    headers: { cookie: `${STATE_COOKIE}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
+    headers: {
+      cookie: `${stateCookie.name}=${stateCookie.value}`,
+      origin: TEST_PUBLIC_URL,
+    },
   });
 
   return { app, auth, loginRes, callbackRes, state, code, stateCookieValue: stateCookie.value };
@@ -86,10 +95,33 @@ describe('GET /api/auth/login', () => {
     const app = await createApp({ auth: await testAuthDeps() });
     const res = await app.inject({ method: 'GET', url: '/api/auth/login' });
     expect(res.statusCode).toBe(302);
-    const state = cookie(res, STATE_COOKIE);
+    // #634 — secure (https) uses __Host- prefix with Path=/, insecure uses plain path
+    const state = cookie(res, HOST_STATE_COOKIE) ?? cookie(res, STATE_COOKIE);
     expect(state?.httpOnly).toBe(true);
-    expect(state?.path).toBe('/api/auth/callback');
+    expect(state?.path).toBe('/');
+    expect(state?.secure).toBe(true);
     expect(res.headers.location).toContain('/protocol/openid-connect/auth');
+    await app.close();
+  });
+
+  it('with plain http the state cookie keeps the plain name and callback path', async () => {
+    const app = await createApp({
+      auth: await testAuthDeps({
+        config: {
+          publicUrl: 'http://localhost:3000',
+          publicOrigin: 'http://localhost:3000',
+          secureCookies: false,
+        },
+      }),
+    });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    expect(res.statusCode).toBe(302);
+    const state = cookie(res, STATE_COOKIE);
+    expect(state).toBeDefined();
+    expect(state?.path).toBe('/api/auth/callback');
+    // insecure: no Secure flag (fastify cookies omit it, undefined is correct)
+    expect(state?.secure === false || state?.secure === undefined).toBe(true);
+    expect(cookie(res, HOST_STATE_COOKIE)).toBeUndefined();
     await app.close();
   });
 
@@ -120,15 +152,16 @@ describe('GET /api/auth/callback', () => {
     const { app, callbackRes } = await fullLogin();
     expect(callbackRes.statusCode).toBe(302);
     expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
-    const session = cookie(callbackRes, SESSION_COOKIE);
+    const session = cookie(callbackRes, HOST_SESSION_COOKIE) ?? cookie(callbackRes, SESSION_COOKIE);
     expect(session?.httpOnly).toBe(true);
     expect(session?.secure).toBe(true);
     expect(session?.sameSite).toBe('Lax');
+    expect(session?.path).toBe('/');
 
     const me = await app.inject({
       method: 'GET',
       url: '/api/auth/me',
-      headers: { cookie: `${SESSION_COOKIE}=${session?.value}` },
+      headers: { cookie: `${session?.name}=${session?.value}` },
     });
     expect(me.statusCode).toBe(200);
     expect((await me.json()).sub).toBe('user-sub');
@@ -146,16 +179,16 @@ describe('GET /api/auth/callback', () => {
     const bad = await app.inject({
       method: 'GET',
       url: `/api/auth/callback?code=${code}&state=${state}`,
-      headers: { cookie: `${STATE_COOKIE}=not-the-real-state-cookie` },
+      headers: { cookie: `${HOST_STATE_COOKIE}=not-the-real-state-cookie` },
     });
     expect(bad.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=state_mismatch`);
 
     // The real state must still be live for a legitimate retry.
-    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    const stateCookie = cookie(loginRes, HOST_STATE_COOKIE) ?? cookie(loginRes, STATE_COOKIE);
     const good = await app.inject({
       method: 'GET',
       url: `/api/auth/callback?code=${code}&state=${state}`,
-      headers: { cookie: `${STATE_COOKIE}=${stateCookie?.value}` },
+      headers: { cookie: `${stateCookie?.name}=${stateCookie?.value}` },
     });
     expect(good.statusCode).toBe(302);
     expect(good.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
@@ -167,7 +200,7 @@ describe('GET /api/auth/callback', () => {
     const replay = await app.inject({
       method: 'GET',
       url: `/api/auth/callback?code=${code}&state=${state}`,
-      headers: { cookie: `${STATE_COOKIE}=${stateCookieValue}` },
+      headers: { cookie: `${HOST_STATE_COOKIE}=${stateCookieValue}` },
     });
     expect(replay.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=state_mismatch`);
     await app.close();
@@ -181,14 +214,14 @@ describe('GET /api/auth/callback', () => {
     const location = loginRes.headers.location as string;
     const code = await auth.idp.authorize(location);
     const state = new URL(location).searchParams.get('state') ?? '';
-    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    const stateCookie = cookie(loginRes, HOST_STATE_COOKIE) ?? cookie(loginRes, STATE_COOKIE);
 
     now += 700_000; // past STATE_TTL_SECONDS (600s)
 
     const res = await app.inject({
       method: 'GET',
       url: `/api/auth/callback?code=${code}&state=${state}`,
-      headers: { cookie: `${STATE_COOKIE}=${stateCookie?.value}` },
+      headers: { cookie: `${stateCookie?.name}=${stateCookie?.value}` },
     });
     expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=state_expired`);
     await app.close();
@@ -237,12 +270,12 @@ describe('GET /api/auth/callback', () => {
     const location = loginRes.headers.location as string;
     const code = await auth.idp.authorize(location);
     const state = new URL(location).searchParams.get('state') ?? '';
-    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    const stateCookie = cookie(loginRes, HOST_STATE_COOKIE) ?? cookie(loginRes, STATE_COOKIE);
 
     const res = await app.inject({
       method: 'GET',
       url: `/api/auth/callback?code=${code}&state=${state}`,
-      headers: { cookie: `${STATE_COOKIE}=${stateCookie?.value}` },
+      headers: { cookie: `${stateCookie?.name}=${stateCookie?.value}` },
     });
     expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=login_failed`);
     await app.close();
@@ -267,9 +300,13 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
     });
     expect(callbackRes.statusCode).toBe(302);
     expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=group_required`);
-    expect(cookie(callbackRes, SESSION_COOKIE)?.value).toBe('');
-    expect(cookie(callbackRes, SESSION_COOKIE)?.path).toBe('/');
-    expect(cookie(callbackRes, STATE_COOKIE)?.value).toBe('');
+    const clearedSession =
+      cookie(callbackRes, HOST_SESSION_COOKIE) ?? cookie(callbackRes, SESSION_COOKIE);
+    expect(clearedSession?.value).toBe('');
+    expect(clearedSession?.path).toBe('/');
+    const clearedState =
+      cookie(callbackRes, HOST_STATE_COOKIE) ?? cookie(callbackRes, STATE_COOKIE);
+    expect(clearedState?.value).toBe('');
     await app.close();
   });
 
@@ -282,7 +319,7 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
       url: '/api/auth/login',
       headers: { origin: TEST_PUBLIC_URL },
     });
-    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    const stateCookie = cookie(loginRes, HOST_STATE_COOKIE) ?? cookie(loginRes, STATE_COOKIE);
     if (stateCookie === undefined) throw new Error('no state cookie set by login');
     const location = loginRes.headers.location as string;
     const code = await auth.idp.authorize(location);
@@ -296,12 +333,12 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
       method: 'GET',
       url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
       headers: {
-        cookie: `${STATE_COOKIE}=${stateCookie.value}; ${SESSION_COOKIE}=${older}`,
+        cookie: `${stateCookie.name}=${stateCookie.value}; ${HOST_SESSION_COOKIE}=${older}`,
         origin: TEST_PUBLIC_URL,
       },
     });
     expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=group_required`);
-    const cleared = cookie(res, SESSION_COOKIE);
+    const cleared = cookie(res, HOST_SESSION_COOKIE) ?? cookie(res, SESSION_COOKIE);
     expect(cleared?.value).toBe('');
     expect(cleared?.path).toBe('/');
     expect(cleared?.expires?.getTime()).toBeLessThan(Date.now());
@@ -312,7 +349,7 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
     const auth = await testAuthDeps();
     const app = await createApp({ auth });
     const older = app.jwt.sign({ sub: 'user-sub', username: 'alice', groups: [] });
-    const session = `${SESSION_COOKIE}=${older}`;
+    const session = `${HOST_SESSION_COOKIE}=${older}`;
     const providerError = await app.inject({
       method: 'GET',
       url: '/api/auth/callback?error=access_denied',
@@ -332,7 +369,7 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
     const mismatch = await app.inject({
       method: 'GET',
       url: `/api/auth/callback?code=${code}&state=${state}`,
-      headers: { cookie: `${STATE_COOKIE}=not-the-real-state-cookie; ${session}` },
+      headers: { cookie: `${HOST_STATE_COOKIE}=not-the-real-state-cookie; ${session}` },
     });
     expect(mismatch.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=state_mismatch`);
     for (const res of [providerError, noParams, mismatch]) {
@@ -356,7 +393,7 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
       url: '/api/auth/login',
       headers: { origin: TEST_PUBLIC_URL },
     });
-    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    const stateCookie = cookie(loginRes, HOST_STATE_COOKIE) ?? cookie(loginRes, STATE_COOKIE);
     if (stateCookie === undefined) throw new Error('no state cookie set by login');
     const location = loginRes.headers.location as string;
     const code = await auth.idp.authorize(location);
@@ -364,7 +401,7 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
     const res = await app.inject({
       method: 'GET',
       url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
-      headers: { cookie: `${STATE_COOKIE}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
+      headers: { cookie: `${stateCookie.name}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
     });
     expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=group_required`);
     expect(upserts).toEqual([]);
@@ -377,7 +414,9 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
       config: allowed,
     });
     expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
-    expect(cookie(callbackRes, SESSION_COOKIE)).toBeDefined();
+    expect(
+      cookie(callbackRes, HOST_SESSION_COOKIE) ?? cookie(callbackRes, SESSION_COOKIE),
+    ).toBeDefined();
     await app.close();
   });
 
@@ -387,7 +426,9 @@ describe('GET /api/auth/callback — allowed groups (#627)', () => {
       config: allowed,
     });
     expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
-    expect(cookie(callbackRes, SESSION_COOKIE)).toBeDefined();
+    expect(
+      cookie(callbackRes, HOST_SESSION_COOKIE) ?? cookie(callbackRes, SESSION_COOKIE),
+    ).toBeDefined();
     await app.close();
   });
 
@@ -439,12 +480,13 @@ describe('GET /api/auth/me', () => {
     const { callbackRes, app } = await fullLogin({
       claims: { groups: [TEST_ADMIN_GROUP] },
     });
-    const sessionCookie = cookie(callbackRes, SESSION_COOKIE);
+    const sessionCookie =
+      cookie(callbackRes, HOST_SESSION_COOKIE) ?? cookie(callbackRes, SESSION_COOKIE);
     if (sessionCookie === undefined) throw new Error('no session cookie set by callback');
     const res = await app.inject({
       method: 'GET',
       url: '/api/auth/me',
-      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie.value}` },
+      headers: { cookie: `${sessionCookie.name}=${sessionCookie.value}` },
     });
     expect(res.statusCode).toBe(200);
     const body = await res.json();
@@ -482,7 +524,7 @@ describe('GET /api/auth/me', () => {
     const res = await app.inject({
       method: 'GET',
       url: '/api/auth/me',
-      headers: { cookie: `${SESSION_COOKIE}=${token}` },
+      headers: { cookie: `${HOST_SESSION_COOKIE}=${token}` },
     });
     expect(res.statusCode).toBe(401);
     await app.close();
@@ -494,7 +536,7 @@ describe('GET /api/auth/me', () => {
     const res = await app.inject({
       method: 'GET',
       url: '/api/auth/me',
-      headers: { cookie: `aj_session=${token}` },
+      headers: { cookie: `__Host-aj_session=${token}` },
     });
     expect(res.statusCode).toBe(401);
     await app.close();
@@ -509,7 +551,7 @@ describe('POST /api/auth/logout', () => {
     const body = await res.json();
     expect(body.status).toBe('success');
     expect(body.endSessionUrl).toContain('/protocol/openid-connect/logout');
-    const cleared = cookie(res, SESSION_COOKIE);
+    const cleared = cookie(res, HOST_SESSION_COOKIE) ?? cookie(res, SESSION_COOKIE);
     expect(cleared?.value).toBe('');
     await app.close();
   });
@@ -556,7 +598,7 @@ describe('GET /api/auth/callback — missing groups claim (boundary #74)', () =>
       url: '/api/auth/login',
       headers: { origin: TEST_PUBLIC_URL },
     });
-    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    const stateCookie = cookie(loginRes, HOST_STATE_COOKIE) ?? cookie(loginRes, STATE_COOKIE);
     if (stateCookie === undefined) throw new Error('no state cookie set by login');
     const location = loginRes.headers.location as string;
     const code = await auth.idp.authorize(location);
@@ -566,17 +608,18 @@ describe('GET /api/auth/callback — missing groups claim (boundary #74)', () =>
     const callbackRes = await app.inject({
       method: 'GET',
       url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
-      headers: { cookie: `${STATE_COOKIE}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
+      headers: { cookie: `${stateCookie.name}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
     });
     expect(callbackRes.statusCode).toBe(302);
     expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
 
-    const sessionCookie = cookie(callbackRes, SESSION_COOKIE);
+    const sessionCookie =
+      cookie(callbackRes, HOST_SESSION_COOKIE) ?? cookie(callbackRes, SESSION_COOKIE);
     if (sessionCookie === undefined) throw new Error('no session cookie set by callback');
     const meRes = await app.inject({
       method: 'GET',
       url: '/api/auth/me',
-      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie.value}` },
+      headers: { cookie: `${sessionCookie.name}=${sessionCookie.value}` },
     });
     const body = await meRes.json();
     expect(body.groups).toEqual([]);
@@ -614,7 +657,7 @@ describe('GET /api/auth/callback — short-name groups (#196)', () => {
       url: '/api/auth/login',
       headers: { origin: TEST_PUBLIC_URL },
     });
-    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    const stateCookie = cookie(loginRes, HOST_STATE_COOKIE) ?? cookie(loginRes, STATE_COOKIE);
     if (stateCookie === undefined) throw new Error('no state cookie set by login');
     const location = loginRes.headers.location as string;
     const code = await auth.idp.authorize(location);
@@ -624,17 +667,18 @@ describe('GET /api/auth/callback — short-name groups (#196)', () => {
     const callbackRes = await app.inject({
       method: 'GET',
       url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
-      headers: { cookie: `${STATE_COOKIE}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
+      headers: { cookie: `${stateCookie.name}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
     });
     expect(callbackRes.statusCode).toBe(302);
     expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
 
-    const sessionCookie = cookie(callbackRes, SESSION_COOKIE);
+    const sessionCookie =
+      cookie(callbackRes, HOST_SESSION_COOKIE) ?? cookie(callbackRes, SESSION_COOKIE);
     if (sessionCookie === undefined) throw new Error('no session cookie set by callback');
     const meRes = await app.inject({
       method: 'GET',
       url: '/api/auth/me',
-      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie.value}` },
+      headers: { cookie: `${sessionCookie.name}=${sessionCookie.value}` },
     });
     const body = await meRes.json();
     // The claim is carried verbatim into the session (it just matches
