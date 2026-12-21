@@ -1,7 +1,7 @@
 # Target architecture — agents-jukebox (north star)
 
 Status: **proposed 2026-12-03, amended the same day** (see
-[Amendments](#amendments-of-2026-12-03)); largely delivered at 0.10.0 (see
+[Amendments](#amendments-of-2026-12-03)); largely delivered at 0.10.1 (see
 [Where Jukebox is today](#where-jukebox-is-today)). This is where the system
 is going, not a description of what is shipped. [`overview.md`](overview.md) describes the system as
 shipped; [`../project/plans/phase-5.md`](../project/plans/phase-5.md) is
@@ -98,7 +98,7 @@ models or API keys. What changes is who we design for first.
 
 ## Where Jukebox is today
 
-At 0.10.0 the console is no longer a launcher with a terminal attached: it
+At 0.10.1 the console is no longer a launcher with a terminal attached: it
 carries the session layer, the chat interface, provision-from-offering,
 delegated identity and the declarative lifecycle this document proposed.
 One console image serves the API, the SPA and the `/term` websocket, and a
@@ -106,7 +106,7 @@ second static frontend (console-next) is served beside it at `/next/` for
 the S25 spike. Each agent is a PostgreSQL row, one OpenShell sandbox and a
 private volume mounted at `/sandbox/home`.
 
-### Shipped at 0.10.0
+### Shipped at 0.10.1
 
 - **Session layer** (M23, ADR-016): the session host in the harness image
   (contract entries 15/16), the agent channel, the event store and the

@@ -4,20 +4,18 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-16, after the audit of 0.10.0 and the owner's decisions
-([`plans/phase-5.md`](plans/phase-5.md) § Decisions of 2026-12-16).
+Updated: 2026-12-21, release 0.10.1 cut (M39 hardening).
 
 ## Where we are
 
-- **Released:** `v0.10.0` (2026-12-09), `main` at `6943c70a5`. All six
-  harnesses chat, two console replicas are supported in code, and usage
-  metering, GitHub App tokens, the Telegram channel and console-next are
-  in.
-- **`dev`** adds #581 (administrators cannot read agent content), the
-  start-latency work (#585 to #588, #595) and migration 047. This is why
-  the stable cluster gets 0.10.1 and not 0.10.0.
-- **Phase 5 is built.** What remains is proving it, installing it and
-  using it.
+- **Released:** `v0.10.1` (2026-12-21). `main` at `6943c70a5` before the
+  release branch. All six harnesses chat, two replicas, usage metering,
+  GitHub App tokens, Telegram and console-next are in; M39 adds branch
+  protection, `/apps` off-by-default, the 50 MiB session-event cap,
+  shared-provider restriction, allowed-groups sign-in and `__Host-` cookies
+  (migrations 047–049).
+- **Phase 5 is built.** What remains is deploying it and proving the live
+  rows on the stable cluster.
 - **Users:** the owner's team, for the next two to three months.
 
 ## Next
@@ -33,16 +31,12 @@ Not steps: **M38** (upstream tracker, #393) and **M42** (Phase 6
 candidates). Order and dependencies: [`plans/phase-5.md`](plans/phase-5.md)
 § Order of the open milestones.
 
-## Live state (`aj-dev`, 2026-12-15)
+## Live state
 
-- New single-node cluster (`apps.cluster-rx46t.dyn.redhatworkshops.io`),
-  OpenShift 4.21, OpenShell **0.1.11**, PostgreSQL 16, ODF CephFS.
-  Nothing was carried over from the previous cluster.
-- It runs a **dev image**, `agents-jukebox:dev-bda206e@sha256:22c0d4b7…`,
-  not a release. The release image is
-  `quay.io/rh-aiservices-bu/agents-jukebox:0.10.0@sha256:2c0662d2…`.
-- Egress preflight PASS. All six harnesses chat; starts took 11 to 45 s.
-- **No stable instance exists yet** (#400).
+- **No dev cluster.** `aj-dev` (`apps.cluster-rx46t…`) is dead; a
+  replacement is provisioning. OpenShift 4.21, OpenShell 0.1.11, PostgreSQL 16
+  expected.
+- **No stable instance yet** (#400) — awaiting 0.10.1 deploy + #611/#612/#613.
 
 ## Not proven live
 
@@ -52,11 +46,14 @@ without quoted output is owed, never passed.
 
 ## Known limits
 
-- Anyone the realm accepts can sign in (#627), and any agent owner can
-  attach any shared provider (#608).
-- The session events an agent can store are not bounded (#607).
-- A web app served under `/apps` runs on the console's origin (#606). No
-  shipped harness exposes one.
+- Anyone the realm accepts can sign in (#627) — fixed in 0.10.1 via
+  `allowedGroups` (#627); any agent owner can attach any shared provider
+  (#608) — fixed in 0.10.1 via `access_rule` (#608).
+- The session events an agent can store are not bounded (#607) — fixed in
+  0.10.1 via the 50 MiB cap (#607).
+- A web app served under `/apps` runs on the console's origin (#606) —
+  fixed in 0.10.1 (`/apps` off by default, #606). No shipped harness
+  exposes one.
 - No backup (#612), no metrics or alerts, no spending limit.
 - A session cannot be revoked before it expires (8 hours by default).
 - Waking an agent takes about 11 to 12 s at the median, against a budget

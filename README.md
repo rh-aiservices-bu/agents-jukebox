@@ -92,8 +92,9 @@ provider profiles — is
 
 ## Status
 
-`0.9.0` is the released version; `0.10.0` is the stable step for M28
-(Scale out — chat on the coding harnesses, more than one console replica,
-usage metering, short-lived GitHub App tokens and a Telegram channel), cut
-from `dev` as this phase closes. [`docs/project/status.md`](docs/project/status.md)
+`0.10.1` is the released version (M39 — Consolidation: repository and
+database protections, start-timing, signing-group restriction). `0.10.0`
+shipped M28 (Scale out — chat on the coding harnesses, more than one
+console replica, usage metering, short-lived GitHub App tokens and a
+Telegram channel). [`docs/project/status.md`](docs/project/status.md)
 records what is merged, deployed and owed.
