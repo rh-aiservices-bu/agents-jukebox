@@ -165,7 +165,7 @@ documented `ANTHROPIC_API_KEY` alternative breaks ccbox turns); the
 ompbox grammar pre-bake (#117) and the follow-ups #343, #323, #275, #274
 and #271 stay backlog; #135 was delivered in M27.
 
-## Phase 5 — Agent session platform (started 2026-12-03; released 0.10.0, 2026-12-09)
+## Phase 5 — Agent session platform (started 2026-12-03; released 0.10.1, 2026-12-21)
 
 Direction:
 [`../architecture/target-architecture.md`](../architecture/target-architecture.md)
@@ -196,7 +196,7 @@ Record Store and work with it in a chat.
 | **M40 — Orchestra first load** | Small maintenance items, the first milestone the orchestra runs by itself. |
 | **M41 — console-next replaces the classic console** | One frontend: rollout, parity, removal of the classic console. |
 
-**Delivered in Phase 5, released as 0.10.0 (2026-12-09):** M22 (session
+**Delivered in Phase 5, released as 0.10.1 (2026-12-21):** M22 (session
 spikes, PR #420), M32 (harness images, PR #422), M23 (session layer,
 PR #435) and M24 (chat interface, PR #441; 0.7.0), and M30 (credential and
 audit guards), M25 (offerings and delegated identity) and M26 (declarative
@@ -207,12 +207,19 @@ work; M28 (Scale out) delivered multi-replica (#271),
 usage metering (#388), short-lived GitHub App tokens (#389), the Telegram
 channel (#390) and chat for all four coding harnesses (cxbox #384,
 ccbox #385, qcbox #386, ompbox #387). M36's console-next spike (S25)
-landed beside the console at `/next/`. Migrations end at 046 and ADRs at
+landed beside the console at `/next/`. Migrations end at 049 and ADRs at
 020.
 
-**Remaining (re-cut 2026-12-16):** M39, then M29 with M40 as its first
-load, and M41. M38 tracks an upstream fix; M42 holds the candidates for
-Phase 6, which is not planned yet.
+**Delivered in 0.10.1 (M39 hardening, 2026-12-21):** branch protection and
+scanners (#605), `/apps` disabled by default (#606), per-agent session-event
+cap (#607), shared-provider restriction (#608), allowed-groups sign-in (#627),
+dependency hardening (#628), start-timing split fix (#603), `__Host-` cookie
+prefix (#634) and the auth-hook hardening (#632); migrations 047–049.
+**Remaining (re-cut 2026-12-16):** stable-cluster deployment of 0.10.1
+(#400, #611, #612, #613), then M29 with M40 as its first load, and M41. M38
+tracks
+an upstream fix; M42 holds the candidates for Phase 6, which is not planned
+yet.
 
 ## Later (coarse, will change)
 

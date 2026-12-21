@@ -8,6 +8,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-21
+
 ### Added
 
 - fix(backend): per-agent session event byte cap (`SESSION_EVENT_LIMIT_BYTES` 50 MiB, chart `sessions.eventLimitBytes`) — reaching it refuses new turns with `409 session_limit_reached`; existing history stays readable, deleting a session frees its share, other agents unaffected; holds with two replicas via advisory lock (#607). Migration 048 is inert; operator sizes `postgresql.persistence.size` as `2Gi + agents*max(limit, count*avgBytes) + headroom`.
@@ -98,6 +100,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   to an agent app and an app response cannot set them. Everyone must sign in
   again after the upgrade. Browser proof is OWED until the dev cluster is
   reachable.
+
+- change(auth): an administrator never reads agent content (#581) — a
+  non-owner administrator keeps every operating surface (start/stop/
+  recreate, keep-running, config, credentials, policy, network decisions)
+  and session metadata, while the two remaining content doors now refuse
+  them like the session API already did: `POST …/term/ticket`, the
+  `/term/:agentId` upgrade and `/apps/:agentId/*` (HTTP and websocket)
+  answer `403 admin_metadata_only`; `GET …/save-points` joins them (its tags
+  and file counts are content, narrowing the #381 metadata ruling). One predicate,
+  `contentDeniedFor(role)`, spells the rule; the connection caps are
+  unchanged — their admin-flag exemption now serves only an administrator
+  who owns the agent (a non-owner admin is refused before the caps). The classic console and
+  console-next stop offering Chat/Terminal/Open app to a non-owner admin
+  (backend remains the gate). ADR-011 amendment 2026-12-09 records it;
+  supersedes the #81 (#term) and #113 (`/apps`) admin clauses. Browser proof
+  is OWED until the dev cluster is reachable.
 
 ### Fixed
 
@@ -323,21 +341,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   form for a connection.
 
 ### Changed
-
-- change(auth): an administrator never reads agent content (#581) — a
-  non-owner administrator keeps every operating surface (start/stop/
-  recreate, keep-running, config, credentials, policy, network decisions)
-  and session metadata, while the two remaining content doors now refuse
-  them like the session API already did: `POST …/term/ticket`, the
-  `/term/:agentId` upgrade and `/apps/:agentId/*` (HTTP and websocket)
-  answer `403 admin_metadata_only`; `GET …/save-points` joins them (its tags
-  and file counts are content, narrowing the #381 metadata ruling). One predicate,
-  `contentDeniedFor(role)`, spells the rule; the connection caps are
-  unchanged — their admin-flag exemption now serves only an administrator
-  who owns the agent (a non-owner admin is refused before the caps). The classic console and
-  console-next stop offering Chat/Terminal/Open app to a non-owner admin
-  (backend remains the gate). ADR-011 amendment 2026-12-09 records it;
-  supersedes the #81 (#term) and #113 (`/apps`) admin clauses.
 
 - feat(session-host): the host warms one ACP session at the channel hello
   and the console's first session adopts it (#506, M37) — S23 measured
