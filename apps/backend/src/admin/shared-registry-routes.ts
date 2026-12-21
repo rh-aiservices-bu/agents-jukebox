@@ -34,7 +34,11 @@ import type { GatewayClient, ProfileLive, ProviderProfileCategory } from '../gat
 import { PROFILE_CATEGORY_MAP } from '../ops/profiles.js';
 import { adminRouteErrorHandlerFor } from './routes.js';
 import type { SharedRegistryStore } from './store.js';
-import { parseCreateSharedProviderBody, parseCreateSharedVolumeBody } from './validation.js';
+import {
+  parseCreateSharedProviderBody,
+  parseCreateSharedVolumeBody,
+  parseUpdateSharedProviderBody,
+} from './validation.js';
 
 const ERROR_HANDLER = adminRouteErrorHandlerFor('admin shared registry');
 
@@ -318,10 +322,22 @@ export function registerSharedRegistryRoutes(
         } as const);
       }
       const caller = callerFromRequest(req, deps.adminGroup);
+      // #608 — GitHub App default-restricted: a provider whose profile is
+      // github-https and no explicit accessRule was supplied is restricted
+      // to its creator (admin bypass covers other admins; the creator is
+      // the first allowed user). Existing rows keep their stored rule via
+      // the migration DEFAULT everyone.
+      const effectiveAccessRule =
+        parsed.value.accessRule !== undefined
+          ? parsed.value.accessRule
+          : profile.id === 'github-https'
+            ? { kind: 'restricted' as const, users: [caller.sub], groups: [] as string[] }
+            : undefined;
       let row: SharedProvider;
       try {
         row = await store.insertSharedProvider({
           ...parsed.value,
+          ...(effectiveAccessRule !== undefined ? { accessRule: effectiveAccessRule } : {}),
           createdBy: caller.sub,
         });
       } catch (err) {
@@ -336,9 +352,38 @@ export function registerSharedRegistryRoutes(
       // #208 — a write boundary in this module: the modal's next listing
       // must not be a snapshot taken before the registration.
       platformProfiles.invalidate();
-      // The provider name only (invariant 3).
-      auditWrite(req, AUDIT_EVENTS.sharedProviderCreate, { provider: row.providerName });
+      // #608 — provider name + kind only (ids, never user lists).
+      auditWrite(req, AUDIT_EVENTS.sharedProviderCreate, {
+        provider: row.providerName,
+        accessRuleKind: row.accessRule.kind,
+      });
       return reply.code(201).send(row);
+    },
+  );
+
+  // 3b. Update a shared provider's ACL (#608). Administrator sets who may
+  // attach; both create and this update are audited. Already-attached agents
+  // keep their provider — only new attaches are refused (documented in api.md).
+  app.patch<{ Params: { providerName: string }; Body: unknown }>(
+    '/api/admin/shared-providers/:providerName',
+    { preHandler: app.requireAdmin, errorHandler: ERROR_HANDLER },
+    async (req, reply) => {
+      const parsed = parseUpdateSharedProviderBody(req.body);
+      if (!parsed.ok) {
+        return reply.code(400).send(parsed.body);
+      }
+      const row = await store.updateSharedProviderAccessRule(
+        req.params.providerName,
+        parsed.value.accessRule,
+      );
+      if (row === undefined) {
+        return reply.code(404).send(SHARED_PROVIDER_NOT_FOUND);
+      }
+      auditWrite(req, AUDIT_EVENTS.sharedProviderUpdate, {
+        provider: row.providerName,
+        accessRuleKind: row.accessRule.kind,
+      });
+      return reply.code(200).send(row);
     },
   );
 

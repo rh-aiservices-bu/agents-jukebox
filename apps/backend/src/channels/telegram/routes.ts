@@ -18,6 +18,7 @@ import {
   ADMIN_METADATA_ONLY,
   type AgentLookup,
   agentError,
+  contentDeniedFor,
   INVALID_BODY,
   type LoadAgentForUser,
   RATE_LIMIT_BODY,
@@ -86,7 +87,7 @@ export function registerTelegramChannelRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const code = mintTelegramLinkCode();
@@ -119,7 +120,7 @@ export function registerTelegramChannelRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const state = await deps.store.getState(lookup.agent.id);
@@ -157,7 +158,7 @@ export function registerTelegramChannelRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       if (!isCanonicalUuid(req.params.claimId)) {
@@ -201,7 +202,7 @@ export function registerTelegramChannelRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       if (!isCanonicalUuid(req.params.claimId)) {
@@ -235,7 +236,7 @@ export function registerTelegramChannelRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       if (!isCanonicalUuid(req.params.linkId)) {

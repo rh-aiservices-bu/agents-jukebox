@@ -53,6 +53,7 @@ import type { ChannelKeyRow } from '../db/stores/channel-key-store.js';
 import {
   type AppendSessionEventResult,
   SessionContentDeletedError,
+  SessionEventLimitError,
   SessionNotFoundError,
 } from '../db/stores/session-event-store.js';
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
@@ -1029,6 +1030,27 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             ? await deps.eventStore.append(draft)
             : await deps.eventStore.appendPermissionRequested(draft, permission);
       } catch (err) {
+        if (err instanceof SessionEventLimitError) {
+          // #607 — per-agent byte cap exceeded; only this event is refused.
+          // Existing history stays readable, delete frees its share, other
+          // agents are unaffected. Ids and sizes only (invariant 9).
+          send(ws, {
+            type: 'revoked',
+            sessionId: draft.sessionId,
+            reason: 'session_not_found',
+          });
+          deps.log.warn(
+            {
+              agentId: err.agentId,
+              sessionId: err.sessionId,
+              currentBytes: err.currentBytes,
+              limitBytes: err.limitBytes,
+              incomingBytes: err.incomingBytes,
+            },
+            'session event refused: per-agent limit reached',
+          );
+          return;
+        }
         if (err instanceof SessionContentDeletedError) {
           // #362 — a late host event (a replay after reconnect) for a session
           // whose content retention deleted. The row and its next_seq stay

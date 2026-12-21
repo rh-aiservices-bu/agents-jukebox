@@ -11,6 +11,7 @@
 import type {
   Harness,
   SharedProvider,
+  SharedProviderAccessRule,
   SharedProviderSummary,
   SharedVolume,
   SharedVolumeSummary,
@@ -30,6 +31,8 @@ interface SharedProviderRow {
   created_at: Date;
   /** #454 — the logical binding names, aggregated by every provider SELECT. */
   binding_refs: string[];
+  /** #608 — who may attach; pre-049 rows may be NULL during online upgrade. */
+  access_rule: SharedProviderAccessRule | null;
 }
 
 interface SharedVolumeRow {
@@ -51,6 +54,8 @@ export interface CreateSharedProviderRowInput {
   createdBy: string;
   /** #454 — logical binding names to register with the row. */
   bindingRefs?: readonly string[];
+  /** #608 — who may attach; absent = everyone (migration 049 DEFAULT). */
+  accessRule?: SharedProviderAccessRule;
 }
 
 export interface CreateSharedVolumeRowInput {
@@ -112,6 +117,7 @@ function toSharedProvider(row: SharedProviderRow): SharedProvider {
     createdBy: row.created_by,
     createdAt: row.created_at.toISOString(),
     bindingRefs: row.binding_refs ?? [],
+    accessRule: row.access_rule ?? { kind: 'everyone' },
   };
 }
 
@@ -134,6 +140,7 @@ function toSummary(row: SharedProviderRow): SharedProviderSummary {
     envVar: row.env_var,
     platformEnvConflicts: platformEnvConflicts(row.env_var),
     bindingRefs: row.binding_refs ?? [],
+    accessRule: row.access_rule ?? { kind: 'everyone' },
   };
 }
 
@@ -143,9 +150,9 @@ const BINDING_REFS_COLUMN = `COALESCE(
      FROM shared_provider_bindings b WHERE b.provider_name = sp.provider_name),
   '{}') AS binding_refs`;
 const PROVIDER_SELECT = `SELECT sp.provider_name, sp.display_name, sp.harness, sp.hosts,
-       sp.env_var, sp.created_by, sp.created_at, ${BINDING_REFS_COLUMN}
+       sp.env_var, sp.created_by, sp.created_at, sp.access_rule, ${BINDING_REFS_COLUMN}
   FROM shared_providers sp`;
-const SUMMARY_COLUMNS = `sp.provider_name, sp.display_name, sp.harness, sp.hosts, sp.env_var, ${BINDING_REFS_COLUMN}`;
+const SUMMARY_COLUMNS = `sp.provider_name, sp.display_name, sp.harness, sp.hosts, sp.env_var, sp.access_rule, ${BINDING_REFS_COLUMN}`;
 
 /** Every registry row, display-name order, capped at `limit` (#209 —
  *  `SHARED_REGISTRY_LIST_MAX` by default: the hard row cap of every
@@ -200,9 +207,10 @@ export async function insertSharedProvider(
   try {
     await client.query('BEGIN');
     try {
+      const accessRule = input.accessRule ?? { kind: 'everyone' as const };
       const result = await client.query<SharedProviderRow>(
-        `INSERT INTO shared_providers (provider_name, display_name, harness, hosts, env_var, created_by)
-         VALUES ($1, $2, $3, $4::text[], $5, $6)
+        `INSERT INTO shared_providers (provider_name, display_name, harness, hosts, env_var, created_by, access_rule)
+         VALUES ($1, $2, $3, $4::text[], $5, $6, $7::jsonb)
          RETURNING *`,
         [
           input.providerName,
@@ -211,12 +219,14 @@ export async function insertSharedProvider(
           input.hosts,
           input.envVar,
           input.createdBy,
+          JSON.stringify(accessRule),
         ],
       );
       const row = result.rows[0];
       if (row === undefined) {
         throw new Error('insertSharedProvider: no row returned');
       }
+      row.access_rule = accessRule;
       if (bindingRefs.length > 0) {
         await client.query(
           `INSERT INTO shared_provider_bindings (binding_ref, provider_name, created_by)
@@ -488,6 +498,31 @@ export async function listAvailableSharedProviders(
     [agentId, harness, limit],
   );
   return result.rows.map(toSummary);
+}
+
+/** #608 — update one provider's ACL row. Returns undefined when no row
+ *  matches `providerName` (the caller maps to 404); otherwise the updated
+ *  provider row. */
+export async function updateSharedProviderAccessRule(
+  db: Queryable,
+  providerName: string,
+  accessRule: SharedProviderAccessRule,
+): Promise<SharedProvider | undefined> {
+  const result = await db.query<SharedProviderRow>(
+    `UPDATE shared_providers SET access_rule = $2::jsonb WHERE provider_name = $1 RETURNING *`,
+    [providerName, JSON.stringify(accessRule)],
+  );
+  const row = result.rows[0];
+  if (row === undefined) return undefined;
+  // The RETURNING row's access_rule is now the written rule; keep binding_refs via a fresh read
+  // so the returned SharedProvider is complete (binding_refs are not in RETURNING without a join).
+  const full = await db.query<SharedProviderRow>(`${PROVIDER_SELECT} WHERE sp.provider_name = $1`, [
+    providerName,
+  ]);
+  const withRefs = full.rows[0];
+  return withRefs !== undefined
+    ? toSharedProvider(withRefs)
+    : toSharedProvider({ ...row, binding_refs: [] });
 }
 
 /** #92 D5 — the replace-set write in one transaction (the

@@ -44,9 +44,19 @@ export interface NavSection {
 
 export type InterfaceCatalog = Record<string, HarnessInterface[]> | undefined;
 
+/** #581 — an administrator may operate an agent, never read its content: the
+ *  backend refuses the terminal, the proxied app and session content for a
+ *  non-owner admin, so no view, nav entry or deep link offers them. */
+export function contentDenied(agent: Pick<AgentSummary, 'role'>): boolean {
+  return agent.role === 'admin';
+}
+
 /** The views a workspace offers. `undefined` catalog = both (the workspace's
  *  default tab then follows `primaryInterface`). */
 export function viewsFor(agent: AgentSummary, catalog: InterfaceCatalog): HarnessInterface[] {
+  if (contentDenied(agent)) {
+    return [];
+  }
   const declared = catalog?.[agent.harness];
   if (declared === undefined) {
     return ['chat', 'terminal'];
@@ -55,6 +65,9 @@ export function viewsFor(agent: AgentSummary, catalog: InterfaceCatalog): Harnes
 }
 
 export function hasTerminalView(agent: AgentSummary, catalog: InterfaceCatalog): boolean {
+  if (contentDenied(agent)) {
+    return false;
+  }
   const declared = catalog?.[agent.harness];
   if (declared !== undefined) {
     return declared.includes('terminal');
@@ -91,9 +104,9 @@ export function byAgentSections(
   catalog: InterfaceCatalog,
 ): NavSection[] {
   return agents.map((agent) => {
-    const items: NavItem[] = newestFirst(sessionsByAgent[agent.id]).map((session) =>
-      sessionItem(agent.id, session),
-    );
+    const items: NavItem[] = contentDenied(agent)
+      ? []
+      : newestFirst(sessionsByAgent[agent.id]).map((session) => sessionItem(agent.id, session));
     if (hasTerminalView(agent, catalog)) {
       const terminal: TerminalNavItem = { kind: 'terminal', agentId: agent.id };
       if (agent.presence?.state !== undefined) {
@@ -133,9 +146,10 @@ export function recentSections(
   catalog: InterfaceCatalog,
   now: Date = new Date(),
 ): NavSection[] {
-  const byAgent = new Map(agents.map((agent) => [agent.id, agent]));
+  const scoped = agents.filter((agent) => !contentDenied(agent));
+  const byAgent = new Map(scoped.map((agent) => [agent.id, agent]));
   const all: SessionNavItem[] = [];
-  for (const agent of agents) {
+  for (const agent of scoped) {
     for (const session of newestFirst(sessionsByAgent[agent.id])) {
       all.push(sessionItem(agent.id, session));
     }

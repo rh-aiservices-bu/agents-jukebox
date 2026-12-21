@@ -31,6 +31,7 @@ import type { SandboxSummary } from '../gateway/client.js';
 import {
   type ClaimedRuntime,
   claimDueAgents,
+  type FinishResult,
   finishClaim,
   readPreExecState,
   renewLease,
@@ -464,15 +465,15 @@ describeWithDatabase('reconciler (integration, #372)', () => {
         intentVersion: claim.intentVersion,
       };
       expect(await renewLease(pool, agentId, 'holder-b')).toBe(false);
-      expect(
-        await finishClaim(pool, agentId, 'holder-b', intent, {
-          observedState: 'running',
-          attempts: 'increment',
-          lastError: 'agent_runtime_failed',
-          nextAttemptAt: new Date(Date.now() + 60_000),
-          channelState: 'disconnected',
-        }),
-      ).toBe(false);
+      const staleOutcome = await finishClaim(pool, agentId, 'holder-b', intent, {
+        observedState: 'running',
+        attempts: 'increment',
+        lastError: 'agent_runtime_failed',
+        nextAttemptAt: new Date(Date.now() + 60_000),
+        channelState: 'disconnected',
+      });
+      expect(staleOutcome.finished).toBe(false);
+      expect(staleOutcome.runningSince).toBeNull();
       const untouched = await row(pool, agentId);
       expect(untouched?.lease_holder).toBe('holder-a');
       expect(untouched?.observed_state).toBe('off');
@@ -492,16 +493,15 @@ describeWithDatabase('reconciler (integration, #372)', () => {
         [agentId],
       );
       expect(renewed.rows[0]?.early).toBe(true);
-      expect(
-        await finishClaim(pool, agentId, 'holder-a', intent, {
-          observedState: 'starting',
-          appliedGeneration: 1,
-          attempts: 'reset',
-          lastError: null,
-          nextAttemptAt: new Date(Date.now() - 1),
-          channelState: 'connecting',
-        }),
-      ).toBe(true);
+      const written = await finishClaim(pool, agentId, 'holder-a', intent, {
+        observedState: 'starting',
+        appliedGeneration: 1,
+        attempts: 'reset',
+        lastError: null,
+        nextAttemptAt: new Date(Date.now() - 1),
+        channelState: 'connecting',
+      });
+      expect(written.finished).toBe(true);
       const finished = await row(pool, agentId);
       expect(finished?.lease_holder).toBeNull();
       expect(finished?.observed_state).toBe('starting');
@@ -960,27 +960,27 @@ describeWithDatabase('reconciler (integration, #372)', () => {
         attempts: claim.attempts,
         intentVersion: claim.intentVersion,
       };
-      expect(
-        await finishClaim(pool, agentId, 'phase-holder', intent, {
-          observedState: 'running',
-          attempts: 'reset',
-          lastError: null,
-          nextAttemptAt: new Date(Date.now() + 5_000),
-          channelState: 'connecting',
-        }),
-      ).toBe(true);
+      const written = await finishClaim(pool, agentId, 'phase-holder', intent, {
+        observedState: 'running',
+        attempts: 'reset',
+        lastError: null,
+        nextAttemptAt: new Date(Date.now() + 5_000),
+        channelState: 'connecting',
+      });
+      expect(written.finished).toBe(true);
+      expect(written.runningSince).toBeInstanceOf(Date);
       expect((await row(pool, agentId))?.channel_state).toBe('connecting');
 
       // A second finish from the same (now stale) holder writes nothing.
-      expect(
-        await finishClaim(pool, agentId, 'phase-holder', intent, {
-          observedState: 'running',
-          attempts: 'increment',
-          lastError: 'agent_runtime_failed',
-          nextAttemptAt: new Date(Date.now() + 5_000),
-          channelState: 'connected',
-        }),
-      ).toBe(false);
+      const staleOutcome = await finishClaim(pool, agentId, 'phase-holder', intent, {
+        observedState: 'running',
+        attempts: 'increment',
+        lastError: 'agent_runtime_failed',
+        nextAttemptAt: new Date(Date.now() + 5_000),
+        channelState: 'connected',
+      });
+      expect(staleOutcome.finished).toBe(false);
+      expect(staleOutcome.runningSince).toBeNull();
       expect((await row(pool, agentId))?.channel_state).toBe('connecting');
     } finally {
       await s.drop();
@@ -1003,46 +1003,54 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       });
       expect((await row(pool, agentId))?.running_since).toBeNull();
 
-      const claimAndFinish = async (holder: string, observedState: 'running' | 'stopping') => {
+      const claimAndFinish = async (
+        holder: string,
+        observedState: 'running' | 'stopping',
+      ): Promise<FinishResult> => {
         await pool.query(
           `UPDATE agent_runtime SET next_attempt_at = now() - interval '1 second'
             WHERE agent_id = $1`,
           [agentId],
         );
         const claim = (await claimDueAgents(pool, { holder }))[0] as ClaimedRuntime;
-        expect(
-          await finishClaim(
-            pool,
-            agentId,
-            holder,
-            {
-              desiredState: claim.desiredState,
-              generation: claim.generation,
-              attempts: claim.attempts,
-              intentVersion: claim.intentVersion,
-            },
-            {
-              observedState,
-              attempts: 'reset',
-              lastError: null,
-              nextAttemptAt: new Date(Date.now() + 5_000),
-              channelState: undefined,
-            },
-          ),
-        ).toBe(true);
+        const finished = await finishClaim(
+          pool,
+          agentId,
+          holder,
+          {
+            desiredState: claim.desiredState,
+            generation: claim.generation,
+            attempts: claim.attempts,
+            intentVersion: claim.intentVersion,
+          },
+          {
+            observedState,
+            attempts: 'reset',
+            lastError: null,
+            nextAttemptAt: new Date(Date.now() + 5_000),
+            channelState: undefined,
+          },
+        );
+        expect(finished.finished).toBe(true);
+        return finished;
       };
 
-      await claimAndFinish('run-1', 'running');
+      // #603 — the transition's stamp comes back from the write itself
+      // (RETURNING running_since), equal to the durable column.
+      const first = await claimAndFinish('run-1', 'running');
       const running = (await row(pool, agentId))?.running_since;
       expect(running).toBeInstanceOf(Date);
+      expect(first.runningSince).toEqual(running);
 
-      // A repeated running outcome keeps the run's start.
-      await claimAndFinish('run-2', 'running');
+      // A repeated running outcome keeps the run's start, and says so.
+      const repeated = await claimAndFinish('run-2', 'running');
       expect((await row(pool, agentId))?.running_since).toEqual(running);
+      expect(repeated.runningSince).toEqual(running);
 
       // Leaving running clears it: the next start gets a fresh clock.
-      await claimAndFinish('run-3', 'stopping');
+      const left = await claimAndFinish('run-3', 'stopping');
       expect((await row(pool, agentId))?.running_since).toBeNull();
+      expect(left.runningSince).toBeNull();
     } finally {
       await s.drop();
     }
@@ -1110,15 +1118,14 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       expect(reset?.channel_state).toBeNull();
       expect(reset?.attempts).toBe(0);
 
-      expect(
-        await finishClaim(pool, agentId, 'reset-holder', intent, {
-          observedState: 'running',
-          attempts: 'increment',
-          lastError: 'agent_runtime_failed',
-          nextAttemptAt: new Date(Date.now() + 10_000),
-          channelState: 'disconnected',
-        }),
-      ).toBe(true);
+      const written = await finishClaim(pool, agentId, 'reset-holder', intent, {
+        observedState: 'running',
+        attempts: 'increment',
+        lastError: 'agent_runtime_failed',
+        nextAttemptAt: new Date(Date.now() + 10_000),
+        channelState: 'disconnected',
+      });
+      expect(written.finished).toBe(true);
       const after = await row(pool, agentId);
       // The stale finish keeps the intent's reset; only the observed phase
       // is recorded (that is not part of the intent), and the durable
@@ -1243,15 +1250,14 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       expect(snapshot?.channelState).toBeNull();
       expect(await readPreExecState(pool, agentId, 'stale-holder')).toBeUndefined();
 
-      expect(
-        await finishClaim(pool, agentId, 'same-state-holder', intent, {
-          observedState: 'running',
-          attempts: 'increment',
-          lastError: 'agent_runtime_failed',
-          nextAttemptAt: new Date(Date.now() + 10_000),
-          channelState: 'disconnected',
-        }),
-      ).toBe(true);
+      const written = await finishClaim(pool, agentId, 'same-state-holder', intent, {
+        observedState: 'running',
+        attempts: 'increment',
+        lastError: 'agent_runtime_failed',
+        nextAttemptAt: new Date(Date.now() + 10_000),
+        channelState: 'disconnected',
+      });
+      expect(written.finished).toBe(true);
       const after = await row(pool, agentId);
       // The stale finish (attempt 1, `disconnected`, +10 s) does not undo
       // the reset: attempts stay 0, the composition survives, the phase
@@ -1298,26 +1304,25 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       });
       const claimed = await claimDueAgents(pool, { holder: 'keep-phase-holder' });
       const claim = claimed[0] as ClaimedRuntime;
-      expect(
-        await finishClaim(
-          pool,
-          agentId,
-          'keep-phase-holder',
-          {
-            desiredState: claim.desiredState,
-            generation: claim.generation,
-            attempts: claim.attempts,
-            intentVersion: claim.intentVersion,
-          },
-          {
-            observedState: 'starting',
-            attempts: 'reset',
-            lastError: null,
-            nextAttemptAt: new Date(Date.now() + 2_000),
-            channelState: undefined,
-          },
-        ),
-      ).toBe(true);
+      const keptFinish = await finishClaim(
+        pool,
+        agentId,
+        'keep-phase-holder',
+        {
+          desiredState: claim.desiredState,
+          generation: claim.generation,
+          attempts: claim.attempts,
+          intentVersion: claim.intentVersion,
+        },
+        {
+          observedState: 'starting',
+          attempts: 'reset',
+          lastError: null,
+          nextAttemptAt: new Date(Date.now() + 2_000),
+          channelState: undefined,
+        },
+      );
+      expect(keptFinish.finished).toBe(true);
       // A lifecycle step (a start on a stopped sandbox) does not clobber the
       // phase or the composition the create recorded.
       const kept = await row(pool, agentId);

@@ -1,10 +1,31 @@
-import type { AgentSummary, CurrentUserResponse, SessionSummary } from '@agents-jukebox/shared';
-import { act, fireEvent, screen } from '@testing-library/react';
+import { AUTH_GROUP_REQUIRED_EVENT } from '@agents-jukebox/client-logic/api';
+import type * as TransitionRefreshModule from '@agents-jukebox/client-logic/useTransitionRefresh';
+import {
+  type AgentSummary,
+  AUTH_ERROR_CHANNEL,
+  type CurrentUserResponse,
+  type SessionSummary,
+} from '@agents-jukebox/shared';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { SIGN_IN_MAX_MS, SIGN_IN_POLL_MS } from './auth/useAuth';
 import { dismissNotice, notifyNotice } from './data/notices';
 import { WAKE_UPLOAD_CANCELLED_MESSAGE } from './lib/useWakeUpload';
 import { renderWithUi } from './test/renderApp';
+
+// #586 — the hook's cadence lives in client-logic's unit test; here the
+// workspace wiring (which summary drives it) is pinned.
+const transitionCalls = vi.hoisted(() => [] as boolean[]);
+vi.mock('@agents-jukebox/client-logic/useTransitionRefresh', async (importOriginal) => {
+  const actual = await importOriginal<typeof TransitionRefreshModule>();
+  return {
+    ...actual,
+    useTransitionRefresh: (active: boolean) => {
+      transitionCalls.push(active);
+    },
+  };
+});
 
 const USER: CurrentUserResponse = {
   sub: 'user-sub',
@@ -36,6 +57,9 @@ const AGENT: AgentSummary = {
 
 const TERMINAL_AGENT: AgentSummary = { ...AGENT, primaryInterface: 'terminal' };
 
+// #581 — a non-owner administrator: may operate, must not read content.
+const ADMIN_AGENT: AgentSummary = { ...AGENT, role: 'admin' };
+
 const SESSION: SessionSummary = {
   id: 's1',
   agentId: 'a1',
@@ -48,7 +72,7 @@ const SESSION: SessionSummary = {
 };
 
 interface FetchState {
-  me: 'signed-out' | 'signed-in';
+  me: 'signed-out' | 'signed-in' | 'refused';
   agents: AgentSummary[];
   sessions: SessionSummary[];
 }
@@ -61,7 +85,13 @@ function installFetch(state: FetchState): ReturnType<typeof vi.fn> {
       status,
       json: async () => body,
     });
+    if (url === '/api/auth/logout') {
+      return reply(200, { status: 'success' });
+    }
     if (url === '/api/auth/me') {
+      if (state.me === 'refused') {
+        return reply(403, { error: { code: 'group_required', message: 'not in a group' } });
+      }
       return state.me === 'signed-in'
         ? reply(200, USER)
         : reply(401, { error: { code: 'unauthenticated', message: 'not signed in' } });
@@ -101,6 +131,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  transitionCalls.length = 0;
   dismissNotice();
 });
 
@@ -135,6 +166,42 @@ describe('App auth', () => {
     expect(close).toHaveBeenCalled();
   });
 
+  it('shows the group refusal on a 403 from /api/auth/me and signs out on request (#627)', async () => {
+    const fetchMock = installFetch({ me: 'refused', agents: [], sessions: [] });
+    renderWithUi(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not in a group allowed/);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with another account' }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/auth/logout',
+        expect.objectContaining({ method: 'POST' }),
+      ),
+    );
+  });
+
+  it('shows the refusal notice when a call reports auth:group-required mid-session (#627)', async () => {
+    installFetch({ me: 'signed-in', agents: [], sessions: [] });
+    renderWithUi(<App />);
+    expect(await screen.findByText('Mine')).toBeInTheDocument();
+    act(() => {
+      window.dispatchEvent(new CustomEvent(AUTH_GROUP_REQUIRED_EVENT));
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not in a group allowed/);
+    expect(
+      screen.getByRole('button', { name: 'Sign in with another account' }),
+    ).toBeInTheDocument();
+  });
+
+  it('ignores auth:group-required while signed out (#627)', async () => {
+    installFetch({ me: 'signed-out', agents: [], sessions: [] });
+    renderWithUi(<App />);
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    act(() => {
+      window.dispatchEvent(new CustomEvent(AUTH_GROUP_REQUIRED_EVENT));
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('returns to the sign-in screen when a call reports auth:unauthorized', async () => {
     installFetch({ me: 'signed-in', agents: [], sessions: [] });
     renderWithUi(<App />);
@@ -143,6 +210,77 @@ describe('App auth', () => {
       window.dispatchEvent(new CustomEvent('auth:unauthorized'));
     });
     expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+  });
+});
+
+// #627 — the popup lands on the classic console, which posts the refusal code
+// on a same-origin channel; the poll itself must keep ignoring a 403 from /me.
+describe('App sign-in popup refusal (#627)', () => {
+  it('a 403 from /me during the poll neither stops it nor closes the popup', async () => {
+    vi.useFakeTimers();
+    installFetch({ me: 'refused', agents: [], sessions: [] });
+    const close = vi.fn();
+    vi.spyOn(window, 'open').mockReturnValue({ close } as unknown as Window);
+    renderWithUi(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('after the time limit the last refused read shows the refusal, not popup blocked', async () => {
+    vi.useFakeTimers();
+    installFetch({ me: 'refused', agents: [], sessions: [] });
+    vi.spyOn(window, 'open').mockReturnValue({ close: vi.fn() } as unknown as Window);
+    renderWithUi(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // The bootstrap read already showed the notice; Sign in clears it.
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SIGN_IN_MAX_MS + 2 * SIGN_IN_POLL_MS);
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/not in a group allowed/);
+    expect(screen.queryByText(/popup/i)).not.toBeInTheDocument();
+  });
+
+  it('the auth-error channel closes the popup and shows the refusal, only for the exact code', async () => {
+    installFetch({ me: 'signed-out', agents: [], sessions: [] });
+    const close = vi.fn();
+    vi.spyOn(window, 'open').mockReturnValue({ close } as unknown as Window);
+    renderWithUi(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    const sender = new BroadcastChannel(AUTH_ERROR_CHANNEL);
+    sender.postMessage('login_failed');
+    sender.postMessage({ code: 'group_required' });
+    sender.postMessage('group_required ');
+    // Delivery is in order: once the exact code has been handled, the earlier
+    // ones have been too.
+    sender.postMessage('group_required');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not in a group allowed/);
+    expect(close).toHaveBeenCalledTimes(1);
+    sender.close();
+  });
+
+  it('ignores unknown channel messages', async () => {
+    installFetch({ me: 'signed-out', agents: [], sessions: [] });
+    const close = vi.fn();
+    vi.spyOn(window, 'open').mockReturnValue({ close } as unknown as Window);
+    renderWithUi(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    const sender = new BroadcastChannel(AUTH_ERROR_CHANNEL);
+    sender.postMessage('login_failed');
+    sender.postMessage('<b>x</b>');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(close).not.toHaveBeenCalled();
+    sender.close();
   });
 });
 
@@ -187,6 +325,57 @@ describe('App routes', () => {
     renderWithUi(<App />, { entries: ['/next/agents/a1/sessions/s1'] });
     expect(await screen.findByRole('heading', { name: 'Q4 report' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Chat' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('#586: a starting agent activates the transition fast follow', async () => {
+    installFetch({
+      me: 'signed-in',
+      agents: [{ ...AGENT, status: 'starting', channelState: 'connecting' }],
+      sessions: [SESSION],
+    });
+    renderWithUi(<App />, { entries: ['/next/agents/a1'] });
+    expect(await screen.findByText('Conversation')).toBeInTheDocument();
+    await vi.waitFor(() => expect(transitionCalls).toContain(true));
+    expect(transitionCalls.at(-1)).toBe(true);
+  });
+
+  it('#586: a running, connected agent never activates the fast follow', async () => {
+    installFetch({
+      me: 'signed-in',
+      agents: [{ ...AGENT, status: 'running', channelState: 'connected' }],
+      sessions: [SESSION],
+    });
+    renderWithUi(<App />, { entries: ['/next/agents/a1'] });
+    expect(await screen.findByText('Conversation')).toBeInTheDocument();
+    expect(transitionCalls).not.toContain(true);
+  });
+
+  it('gives a non-owner admin the note instead of the Chat/Terminal switch, keeping Settings and lifecycle', async () => {
+    installFetch({ me: 'signed-in', agents: [ADMIN_AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/agents/a1'] });
+    expect(
+      await screen.findByText(
+        'Administrators can see and operate this agent, but not read its conversation.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Chat' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Terminal' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+  });
+
+  it('lists no session or terminal entry in the sidebar for an admin-viewed agent', async () => {
+    installFetch({ me: 'signed-in', agents: [ADMIN_AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/'] });
+    expect(await screen.findByText('Mine')).toBeInTheDocument();
+    // The agent row itself stays.
+    expect(
+      screen
+        .getAllByRole('link', { name: /Data analysis/ })
+        .some((link) => link.getAttribute('href') === '/next/agents/a1'),
+    ).toBe(true);
+    expect(screen.queryByRole('link', { name: /Q4 report/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: /Terminal/ })).toBeNull();
   });
 
   it('renders NotFound for an unknown route', async () => {

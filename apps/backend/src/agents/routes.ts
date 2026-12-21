@@ -41,6 +41,7 @@ import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/in
 import { appPath as appPathFor } from '../apps/prefix.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { TicketStore } from '../auth/tickets.js';
+import type { AppProxyConfig } from '../config.js';
 import { type TeardownStep, teardownCredentialProvider } from '../credentials/teardown.js';
 import {
   AgentLimitReachedError,
@@ -58,6 +59,7 @@ import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/n
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
 import type { TermRevocation } from '../term/revocation.js';
 import {
+  ADMIN_METADATA_ONLY,
   AGENT_BUSY,
   AGENT_ENV_INVALID,
   AGENT_LIFECYCLE_OUTCOME_UNKNOWN,
@@ -73,6 +75,7 @@ import {
   agentError,
   CREDENTIAL_ENV_VAR_CONFLICT,
   callerFromRequest,
+  contentDeniedFor,
   HARNESS_DISABLED,
   INVALID_BODY,
   KEEP_RUNNING_FORBIDDEN,
@@ -240,6 +243,11 @@ export interface AgentRouteDeps {
   // `presence` field stays absent). Production always wires it (index.ts).
   presencePollMs?: number;
   quotas?: QuotasStore;
+  // #606 — the /apps proxy gate; off by default (the console origin risk).
+  // Present = the detail/list gate the spec requires; absent = legacy test
+  // apps behave as enabled.
+  appProxy?: Pick<AppProxyConfig, 'enabled'>;
+
   // #179 — the per-agent lifecycle/config lock's bounded wait
   // (`AGENT_LOCK_WAIT_TIMEOUT_MS`). Optional-with-default (30000) — the
   // deliberate asymmetry vs the runtime's required field: ~40
@@ -865,10 +873,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         const status = statusOfAgent(agent);
         const catalogRow = catalogByHarness?.get(agent.harness);
         const primaryInterface = primaryInterfaceOf(agent, catalogRow);
+        const appsEnabled = deps.appProxy?.enabled;
+        const hasWebExposure =
+          primaryInterface === 'web' && agentExposure(agent, catalogRow) !== undefined;
         const appPath =
-          primaryInterface === 'web' && agentExposure(agent, catalogRow) !== undefined
-            ? appPathFor(agent.id)
-            : undefined;
+          appsEnabled === false ? undefined : hasWebExposure ? appPathFor(agent.id) : undefined;
         return {
           ...toAgentSummary(
             agent,
@@ -1148,6 +1157,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           );
         }
       }
+      // #606 — when the /apps proxy is disabled the list never offers
+      // an app path: the feature is off for everyone, so no button.
       // #113 — the "Open app" path is SERVER-owned: one catalog read here
       // (the detail route only) feeds the exposure decision, and `null` means
       // no web UI. #366 — an offering agent's recorded interface is the
@@ -1169,8 +1180,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           );
         }
       }
+      const appsEnabledForDetail = deps.appProxy?.enabled;
+      const hasExposureForDetail = agentExposure(lookup.agent, catalogRow) !== undefined;
       const detailAppPath =
-        agentExposure(lookup.agent, catalogRow) !== undefined ? appPathFor(lookup.agent.id) : null;
+        appsEnabledForDetail === false
+          ? null
+          : hasExposureForDetail
+            ? appPathFor(lookup.agent.id)
+            : null;
       return reply.code(200).send({
         ...(await namedDetail(
           req,
@@ -2049,7 +2066,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // sweep op exists to reclaim it. Accepted residual, the same class the
       // create path accepted (review-180-boundary-r1).
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
-      if (replied) return; // the ensure already answered (500/502/507)
+      if (replied) return reply; // the ensure already answered (500/502/507)
       // #372 — write the intent and answer with the durable projection; the
       // reconciler converges the sandbox (ADR-018, bound: 0 ms). A row that
       // vanished between the auth read and the intent write answers 404.
@@ -2252,7 +2269,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // #180 — the same heal as start above (after the cap block; the
       // start site's comment carries the shared out-of-lock race note).
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
-      if (replied) return; // the ensure already answered
+      if (replied) return reply; // the ensure already answered
       // #372 — the generation bump commits atomically with
       // `desired_state='running'` and a baseline one generation behind, so
       // the reconciler's step is a delete-then-create at the bumped
@@ -2286,10 +2303,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 13. Terminal ticket — owner / admin / shared (requireOwner: false,
-  // ADR-011 #78 amendment). Authorization happens before anything
-  // agent-dependent (D2): a stranger or malformed id never reaches the
-  // runtime status call. The body is ignored (the SPA sends `{}`).
+  // 13. Terminal ticket — owner or shared (requireOwner: false, ADR-011 #78
+  // amendment); a non-owner administrator is refused as content access
+  // (#581, ADR-011 amendment 2026-12-09). Authorization happens before
+  // anything agent-dependent (D2): a stranger or malformed id never reaches
+  // the runtime status call. The body is ignored (the SPA sends `{}`).
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/term/ticket',
     // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator);
@@ -2310,6 +2328,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
+      }
+      // #581 — a non-owner administrator operates and reads metadata, never
+      // content; the terminal is content (a shell in the sandbox).
+      if (contentDeniedFor(lookup.role)) {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       if (tickets === undefined) {
         return reply.code(503).send(agentError('auth_unavailable', 'ticket issuance unavailable'));
@@ -2435,6 +2458,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                 listCredentialEnvVars,
                 store,
                 sessionChannel,
+                caller: {
+                  sub: req.user.sub,
+                  groups: req.user.groups ?? [],
+                  admin: lookup.role === 'admin',
+                },
                 logError: (obj, message) => req.log.error(obj, message),
               },
               lookup.agent,

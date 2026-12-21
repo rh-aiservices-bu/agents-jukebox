@@ -1135,6 +1135,11 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
       }
       hostStarts.set(agentId, composition.hostStart);
     },
+    // #585 — telemetry stamps: this fixture asserts lifecycle behavior, so
+    // they are recorded nowhere (a start's timing is a log line, not state).
+    async stampStartIntent() {},
+    async markStartAccepted() {},
+    async clearStartIntent() {},
     async seed() {
       return 0;
     },

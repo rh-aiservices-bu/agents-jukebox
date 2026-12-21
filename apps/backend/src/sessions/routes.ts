@@ -51,6 +51,7 @@ import {
   type AgentErrorBody,
   agentError,
   callerFromRequest,
+  contentDeniedFor,
   INVALID_BODY,
   type LoadAgentForUser,
   RATE_LIMIT_BODY,
@@ -251,7 +252,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const parsed = parseSessionCreateBody(req.body);
@@ -286,7 +287,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const after = parseAfterValue(req.query.after);
@@ -327,7 +328,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const after = parseAfterValue(req.headers['last-event-id'] ?? req.query.after);
@@ -375,7 +376,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const parsed = parseSessionMessageBody(req.body);
@@ -442,7 +443,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const sessionId = canonicalSessionId(req.params.sid);
@@ -486,7 +487,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       // #362 — the stored row and every revocation key use the canonical
@@ -548,7 +549,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const parsed = parsePermissionDecisionBody(req.body);
@@ -637,6 +638,12 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
+      // #581 — a save point carries file counts and the owner's own tags:
+      // content, so the non-owner administrator is refused like every other
+      // content read.
+      if (contentDeniedFor(lookup.role)) {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
+      }
       const agentId = lookup.agent.id;
       if (!deps.channels.has(agentId)) {
         return reply.code(409).send(AGENT_NOT_RUNNING);
@@ -665,7 +672,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const agentId = lookup.agent.id;
@@ -705,7 +712,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const agentId = lookup.agent.id;
@@ -767,7 +774,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const store = deps.memoryRemote;
@@ -789,7 +796,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const agentId = lookup.agent.id;
@@ -854,7 +861,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const agentId = lookup.agent.id;
@@ -927,7 +934,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const dir = req.query.dir;
@@ -962,7 +969,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const path = parseDownloadPath(req.query.path);
@@ -1018,7 +1025,7 @@ export function registerSessionRoutes(
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      if (lookup.role === 'admin') {
+      if (contentDeniedFor(lookup.role)) {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const agentId = lookup.agent.id;
@@ -1089,7 +1096,7 @@ export function registerSessionRoutes(
         if (!lookup.ok) {
           return reply.code(lookup.status).send(lookup.body);
         }
-        if (lookup.role === 'admin') {
+        if (contentDeniedFor(lookup.role)) {
           return reply.code(403).send(ADMIN_METADATA_ONLY);
         }
         const agentId = lookup.agent.id;
@@ -1222,7 +1229,7 @@ export function registerSessionRoutes(
         if (!lookup.ok) {
           return reply.code(lookup.status).send(lookup.body);
         }
-        if (lookup.role === 'admin') {
+        if (contentDeniedFor(lookup.role)) {
           return reply.code(403).send(ADMIN_METADATA_ONLY);
         }
         const agentId = lookup.agent.id;

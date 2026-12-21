@@ -51,6 +51,7 @@ const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'PUT /api/admin/network-policy': AUDIT_EVENTS.globalPolicyUpdate,
   'PUT /api/admin/agents/:id/policy-override': AUDIT_EVENTS.policyOverrideUpdate,
   'POST /api/admin/shared-providers': AUDIT_EVENTS.sharedProviderCreate,
+  'PATCH /api/admin/shared-providers/:providerName': AUDIT_EVENTS.sharedProviderUpdate,
   'DELETE /api/admin/shared-providers/:providerName': AUDIT_EVENTS.sharedProviderDelete,
   'POST /api/admin/shared-volumes': AUDIT_EVENTS.sharedVolumeCreate,
   'DELETE /api/admin/shared-volumes/:pvcName': AUDIT_EVENTS.sharedVolumeDelete,
@@ -165,22 +166,22 @@ describe('#194 audit coverage', () => {
     expect(new Set([...Object.values(ROUTE_EVENTS), ...READ_ROUTE_EVENTS])).toEqual(
       new Set(Object.values(AUDIT_EVENTS)),
     );
-    // No event mapped to two routes: 43 rows, 43 distinct events.
+    // No event mapped to two routes: 44 rows, 44 distinct events.
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('43 mapped + 7 exempt = 50 unsafe routes', async () => {
-    // 50 = 43 audited + 3 exemptions (logout, term ticket, #388 ingest)
+  it('44 mapped + 7 exempt = 51 unsafe routes', async () => {
+    // 51 = 44 audited + 3 exemptions (logout, term ticket, #388 ingest)
     //      + #113's four-row transport class
     // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
     // a route also disappeared. Each lane added its rows:
     // `POST /api/agents/from-offering` (#367, M25),
     // `PUT /api/agents/:id/keep-running` (#374, M26),
     // `POST /api/agents/:id/files` (#379, M27), #381's five save-point /
-    // archive writes and #390's five Telegram channel routes.
+    // archive writes, #390's five Telegram channel routes and #608's PATCH ACL.
     const routes = await unsafeRoutes();
-    expect(routes).toHaveLength(50);
-    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(43);
+    expect(routes).toHaveLength(51);
+    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(44);
     expect(EXEMPT.size).toBe(7);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.

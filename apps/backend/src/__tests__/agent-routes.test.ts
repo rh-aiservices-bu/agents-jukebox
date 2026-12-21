@@ -5293,14 +5293,15 @@ describe('POST /api/agents/:id/term/ticket', () => {
     await c.app.close();
   });
 
-  it('ADMIN (non-owner) mints a ticket on agent B', async () => {
+  it('ADMIN (non-owner) is refused 403 admin_metadata_only before the runtime (#581)', async () => {
     const c = await setupRunning();
     const res = await withSession(
       c.app,
       ADMIN,
     )({ method: 'POST', url: `/api/agents/${c.agentB.id}/term/ticket` });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().ticket).toBeTypeOf('string');
+    expect(res.statusCode).toBe(403);
+    expectErrorBody(res.json(), 'admin_metadata_only');
+    expect(c.runtime.calls.filter((call) => call.op === 'statusOf')).toEqual([]);
     await c.app.close();
   });
 
@@ -5442,17 +5443,6 @@ describe('POST /api/agents/:id/term/ticket', () => {
       expiresAt: expect.any(Number),
     });
 
-    const adminRes = await withSession(
-      app,
-      ADMIN,
-    )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
-    expect(adminRes.statusCode).toBe(200);
-    expect(await auth.tickets.consume(adminRes.json().ticket)).toEqual({
-      kind: 'agent',
-      agentId: agentA.id,
-      principal: { sub: ADMIN.sub, groups: ADMIN.groups, admin: true },
-      expiresAt: expect.any(Number),
-    });
     await app.close();
   });
 
@@ -5561,7 +5551,7 @@ describe('rate limits (#184)', () => {
       // The SAME sub is now over the bucket; a DIFFERENT sub is not.
       const other = await withSession(
         c.app,
-        ADMIN,
+        SHARED_USER,
       )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
       expect(other.statusCode).toBe(200);
       const over = await withSession(
@@ -5604,7 +5594,7 @@ describe('rate limits (#184)', () => {
     }
   });
 
-  it('admin is NOT exempt from the rate limit (D3: 31 admin mints -> 429)', async () => {
+  it('refusals count against the bucket: 30 admin refusals, then 429 (D3)', async () => {
     const c = await setupRateApp();
     try {
       for (let i = 0; i < 30; i++) {
@@ -5612,7 +5602,8 @@ describe('rate limits (#184)', () => {
           c.app,
           ADMIN,
         )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
-        expect(res.statusCode).toBe(200);
+        // #581 — refused before the runtime, after the limiter.
+        expect(res.statusCode).toBe(403);
       }
       const over = await withSession(
         c.app,
@@ -9538,6 +9529,41 @@ describe('#180 start/recreate PVC self-heal', () => {
       expectErrorBody(res.json(), 'internal');
       expect(volumes.calls).toEqual([]);
       expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('failure: a heal failure is answered once while an onSend hook waits (#632)', async () => {
+    const { app, runtime, agentA } = await setup({ failGetPvc: true });
+    try {
+      let sent = 0;
+      app.addHook('onSend', async (_request, _reply, payload) => {
+        sent += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return payload;
+      });
+      for (const [action, op] of [
+        ['start', 'requestStart'],
+        ['recreate', 'requestRecreate'],
+      ] as const) {
+        sent = 0;
+        const res = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: `/api/agents/${agentA.id}/${action}`,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(res.statusCode, action).toBe(500);
+        expectErrorBody(res.json(), 'internal');
+        expect(sent, action).toBe(1);
+        expect(
+          runtime.calls.some((c) => c.op === op),
+          action,
+        ).toBe(false);
+      }
     } finally {
       await app.close();
     }

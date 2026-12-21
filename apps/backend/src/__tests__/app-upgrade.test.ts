@@ -20,6 +20,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { createApp } from '../app.js';
 import { createAppExposure } from '../apps/exposure.js';
 import { RELAY_BACKPRESSURE_BYTES, relayFrames, safeCloseCode } from '../apps/proxy.js';
+import type { AuthConfig } from '../auth/config.js';
 import type { SessionClaims } from '../auth/session.js';
 import {
   APP_PROXY_DEFAULTS,
@@ -173,7 +174,7 @@ function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {})
     credentialMaxPerAgent: 20,
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
-    appProxy: { ...APP_PROXY_DEFAULTS },
+    appProxy: { ...APP_PROXY_DEFAULTS, enabled: true },
     ...overrides,
   };
 }
@@ -204,9 +205,26 @@ async function makeUpgradeApp(opts: {
   configOverrides?: Partial<BackendConfig>;
   statusMap?: Map<string, SandboxSummary>;
   statusMapThrows?: boolean;
+  /** Seed agent A owned by this sub (no shares) — an owner-admin probe. */
+  ownerSub?: string;
+  authConfig?: Partial<AuthConfig>;
 }): Promise<UpgradeApp> {
   const store = createMemoryAgentStore();
-  const { agentA } = await seedAgentFixture(store);
+  const { agentA } =
+    opts.ownerSub === undefined
+      ? await seedAgentFixture(store)
+      : {
+          agentA: await store.createAgent({
+            id: AGENT_ID,
+            name: 'agent-a',
+            description: '',
+            ownerSub: opts.ownerSub,
+            harness: 'ccbox',
+            storageMode: 'private',
+            volumeName: `agent-${AGENT_ID}`,
+            sharedVolumeName: null,
+          }),
+        };
   const harnessStore = createMemoryHarnessStore();
   if (opts.row !== null) {
     await harnessStore.updateHarness('ccbox', {
@@ -225,7 +243,7 @@ async function makeUpgradeApp(opts: {
     cacheMs: 60_000,
   });
   const config = makeConfig(opts.upstreamPort, opts.configOverrides);
-  const auth = await testAuthDeps();
+  const auth = await testAuthDeps(opts.authConfig ? { config: opts.authConfig } : undefined);
   const app = await createApp({
     term: { gateway: {} as GatewayClient, config },
     agents: {
@@ -385,6 +403,20 @@ describe('#113 app upgrade — authentication', () => {
     expect(response.statusLine).toBe('HTTP/1.1 401 Unauthorized');
   });
 
+  it('a cookie without a groups array is a raw 401 before any upstream dial (#632)', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({ upstreamPort: upstream.port });
+    const token = app.jwt.sign({
+      sub: OWNER.sub,
+      username: OWNER.username,
+    } as unknown as SessionClaims);
+    const response = parseRaw(await rawUpgrade(port, { cookie: `aj_session=${token}` }));
+    expect(response.statusLine).toBe('HTTP/1.1 401 Unauthorized');
+    expect(JSON.parse(response.body)).toEqual({ error: { code: 'unauthenticated' } });
+    expect(upstream.connections).toBe(0);
+  });
+
   it('a stranger is a raw 404 agent_not_found', async () => {
     const upstream = await startWsUpstream();
     wsUpstreams.push(upstream);
@@ -395,11 +427,33 @@ describe('#113 app upgrade — authentication', () => {
     expect(upstream.connections).toBe(0);
   });
 
+  it('an owner outside the allowed groups is a raw 403 group_required before any upstream dial (#627)', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({
+      upstreamPort: upstream.port,
+      authConfig: { allowedGroups: ['/team-a'] },
+    });
+    const response = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, OWNER) }));
+    expect(response.statusLine).toBe('HTTP/1.1 403 Forbidden');
+    expect(JSON.parse(response.body)).toEqual({ error: { code: 'group_required' } });
+    expect(upstream.connections).toBe(0);
+  });
+
+  it('a non-owner admin is refused with a raw 403 before any upstream dial (#581)', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({ upstreamPort: upstream.port });
+    const response = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, TEST_ADMIN) }));
+    expect(response.statusLine).toBe('HTTP/1.1 403 Forbidden');
+    expect(JSON.parse(response.body)).toEqual({ error: { code: 'admin_metadata_only' } });
+    expect(upstream.connections).toBe(0);
+  });
+
   it.each([
     ['owner', OWNER],
     ['shared user', SHARED_USER],
     ['shared group member', GROUP_MEMBER],
-    ['admin', TEST_ADMIN],
   ] as const)('a %s upgrades to 101 and round-trips a frame', async (_label, user) => {
     const upstream = await startWsUpstream();
     wsUpstreams.push(upstream);
@@ -567,7 +621,9 @@ describe('#113 app upgrade — handshake and relay', () => {
     wsUpstreams.push(upstream);
     const { app, port } = await makeUpgradeApp({
       upstreamPort: upstream.port,
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, wsMaxPayloadBytes: 128 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, wsMaxPayloadBytes: 128 },
+      },
     });
     const ws = await connect(port, { cookie: cookieFor(app, OWNER) });
     const closed = waitForClose(ws);
@@ -711,7 +767,9 @@ describe('#113 app upgrade — socket caps', () => {
     wsUpstreams.push(upstream);
     const { app, port } = await makeUpgradeApp({
       upstreamPort: upstream.port,
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxSocketsPerAgent: 1 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxSocketsPerAgent: 1 },
+      },
     });
     const first = await connect(port, { cookie: cookieFor(app, OWNER) });
     const response = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, SHARED_USER) }));
@@ -726,23 +784,49 @@ describe('#113 app upgrade — socket caps', () => {
     next.close();
   });
 
-  it('per-user cap binds non-admins; admins are exempt from it only', async () => {
+  it('an owner-admin keeps the per-user cap exemption (#581)', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({
+      upstreamPort: upstream.port,
+      ownerSub: TEST_ADMIN.sub,
+      configOverrides: {
+        appProxy: {
+          ...APP_PROXY_DEFAULTS,
+          enabled: true,
+          maxSocketsPerUser: 1,
+          maxSocketsPerAgent: 24,
+        },
+      },
+    });
+    const first = await connect(port, { cookie: cookieFor(app, TEST_ADMIN) });
+    // The admin flag is exempt from the per-user bound; #581 refuses only the
+    // NON-OWNER admin, so the owner path keeps the exemption.
+    const second = await connect(port, { cookie: cookieFor(app, TEST_ADMIN) });
+    expect(second.readyState).toBe(WebSocket.OPEN);
+    first.close();
+    second.close();
+  });
+
+  it('the per-user cap binds every admitted attach', async () => {
     const upstream = await startWsUpstream();
     wsUpstreams.push(upstream);
     const { app, port } = await makeUpgradeApp({
       upstreamPort: upstream.port,
       configOverrides: {
-        appProxy: { ...APP_PROXY_DEFAULTS, maxSocketsPerUser: 1, maxSocketsPerAgent: 24 },
+        appProxy: {
+          ...APP_PROXY_DEFAULTS,
+          enabled: true,
+          maxSocketsPerUser: 1,
+          maxSocketsPerAgent: 24,
+        },
       },
     });
     const first = await connect(port, { cookie: cookieFor(app, OWNER) });
     const sameUser = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, OWNER) }));
     expect(sameUser.statusLine).toBe('HTTP/1.1 503 Service Unavailable');
     expect(JSON.parse(sameUser.body)).toEqual({ error: { code: 'app_limit_reached' } });
-    const admin = await connect(port, { cookie: cookieFor(app, TEST_ADMIN) });
-    expect(admin.readyState).toBe(WebSocket.OPEN);
     first.close();
-    admin.close();
   });
 
   it('a concurrent burst cannot exceed the per-agent cap (slot reserved before the handshake)', async () => {
@@ -752,7 +836,9 @@ describe('#113 app upgrade — socket caps', () => {
     plainUpstreams.push(upstream);
     const { app, port } = await makeUpgradeApp({
       upstreamPort: upstream.port,
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxSocketsPerAgent: 2 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxSocketsPerAgent: 2 },
+      },
     });
     const cookie = cookieFor(app, OWNER);
     // Four upgrades arrive together; none has opened its browser socket yet,

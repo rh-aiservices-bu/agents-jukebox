@@ -8,6 +8,124 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-21
+
+### Added
+
+- fix(backend): per-agent session event byte cap (`SESSION_EVENT_LIMIT_BYTES` 50 MiB, chart `sessions.eventLimitBytes`) — reaching it refuses new turns with `409 session_limit_reached`; existing history stays readable, deleting a session frees its share, other agents unaffected; holds with two replicas via advisory lock (#607). Migration 048 is inert; operator sizes `postgresql.persistence.size` as `2Gi + agents*max(limit, count*avgBytes) + headroom`.
+- perf(backend): one content-free start-timing line per agent start/wake at
+  completion (`agentId`, `harness`, `trigger`, `outcome`, phase deltas in ms)
+  plus `scripts/start-latency.mjs` (p50/p90 per harness) and
+  [`docs/development/start-latency.md`](docs/development/start-latency.md)
+  (#585). Migration 047 adds three nullable telemetry columns to
+  `agent_runtime`; no route and no UI change.
+- perf(frontend): the open agent page follows a starting/connecting agent at
+  250 ms and stops the fast follow once it is running/connected — one shared
+  `useTransitionRefresh` hook used by the classic `AgentPage` and the
+  console-next `Workspace`; the 500 ms list poll (#361) is unchanged (#586).
+  The status-push design is issue #589.
+- perf(frontend): opening an agent page (or its Chat tab) no longer starts a
+  stopped agent — both consoles wake on intent only (composer focus/first
+  keystroke, choosing/creating a session, the explicit Start), never for a
+  metadata-only administrator; the typed draft survives the wake and
+  "Starting the agent…" is shown (#587). The from-offering provision already
+  starts a startable agent at the backend (pinned by tests).
+- docs(deployment): the pre-pull section now names the six LIVE catalog pins
+  (read from the `harnesses` table, not the compiled seed) with the DB
+  re-read command, and the owner-run overlay/verify/rollback sequence
+  (capture + `--reset-values` + `--force-conflicts`) (#588). The chart
+  default stays `prepull.enabled: false`; the live enable and its measurement
+  are OWED on the owner-run deploy.
+- docs(rows): the 2026-12-15 live rows from the replacement dev cluster —
+  the #595 start-latency re-row (line placement PASS, phase split present
+  only when the running observation precedes the connect, 1/6 ocbox and
+  0/5 hmbox wakes, tracked as #603), all six harnesses chat end-to-end
+  (clears the hmbox OWED row), and the fresh-cluster bootstrap facts
+  (platform profiles versus provider instances, quoted credential values,
+  the console's strict body parsing) in
+  [`lessons.md`](docs/project/lessons.md) and
+  [`status.md`](docs/project/status.md).
+- feat(auth): a deployment can require membership of a Keycloak group to use
+  the console (#627). `console.auth.allowedGroups` (`AUTH_ALLOWED_GROUPS`,
+  dev-install `CONSOLE_ALLOWED_GROUPS`) lists full group paths;
+  administrators are always allowed. Off by default — existing installs are
+  unchanged; the stable example sets `/agents-jukebox-users`. A refused
+  sign-in creates no user row and lands on a page that says to ask an
+  administrator, with a "log in with another account" action; a session or
+  delegated token outside the groups answers `403 group_required`; an open
+  console page shows the refusal page at the next call, and console-next's
+  sign-in popup reports it.
+
+### Security
+
+- feat(apps): the `/apps` proxy is disabled by default (#606). Chart value
+  `console.apps.enabled` (env `APPS_ENABLED`) controls it; when off every
+  `/apps/*` request—including WebSocket upgrades—answers `404 app_not_found`
+  without touching the catalog or gateway, the agent list/detail responses
+  omit `appPath`, and no \"Open app\" button appears. No shipped harness
+  declares an exposed port, so existing installs see no change. ADR-012 is
+  amended: a separate host is required before the default ever flips.
+  The `/apps` relay also now respects backpressure for ping/pong frames.
+- fix(deps): clear the Dependabot alerts on runtime dependencies (#628).
+  `ws` 8.22.0 → 8.23.3 in the backend and the session host (automatic pong
+  replies are now capped at 60 pending, so a peer that floods pings while
+  not reading is cut off instead of exhausting memory, though the `/apps`
+  relay forwards pings and pongs itself and is not covered, see #606; 8.23.2
+  also fixes two further remote DoS advisories), `fastify` 5.12.5 → 5.12.10 (header-schema
+  validation fixes, plus 5.12.9's fix for an authentication bypass through
+  an early client disconnect during an async hook), `react-router` 7.18.4 →
+  7.18.8 in both consoles (the two advisories only affect server rendering
+  and Framework mode, which neither single-page console uses), and the
+  indirect `fast-uri` 3.1.9 / 4.2.4, `semver` 7.8.6 and Vitest's own `vite`
+  7.3.8. The session host reaches the sandboxes only with the next
+  session-host image and pin. The remaining development-only alerts are
+  recorded in #617: `vitest`, `@vitest/mocker` and `tinypool` need Vitest 4,
+  `markdown-it` and `smol-toml` need markdownlint-cli2 0.24, and `katex`
+  waits on an upstream package.
+- feat(shared-providers): an administrator can restrict who may attach a shared provider — `everyone` or a list of users and groups (exact full-path group compare, same as agent shares); a `github-https` provider defaults to restricted to its creator; the backend enforces the rule on direct attaches and provisioning from an offering; already-attached agents keep their provider until they re-attach (#608). Migration 049 stores `{kind, users, groups}` in `shared_providers.access_rule` (default `everyone`, so existing rows keep working after the upgrade); the admin `POST` now accepts `accessRule` and a new `PATCH /api/admin/shared-providers/:providerName` changes it; both are audited as `shared-provider.create/update` (provider + kind only, never user lists). Documented in `api.md`.
+
+- fix(auth): every refusal of the auth gate, `authenticate`, `requireAdmin`,
+  the delegated-bearer and channel branches and the `/apps` handlers now
+  returns the reply, so a refused request can never reach its handler if a
+  response hook ever waits (#632; not exploitable before, a source guard
+  test now fails on the unsafe form). A refused sign-in also clears an older
+  session cookie, and a session cookie without groups answers 401 instead
+  of 500.
+- fix(auth): the console session cookie and the OAuth state cookie use the
+  `__Host-` prefix (`__Host-aj_session`, `__Host-aj_oauth_state`) with
+  `Path=/`, `Secure` and no `Domain` when the console is on https, so a
+  sibling application on the same parent domain cannot plant them (#634).
+  On plain http the plain names are kept (browsers reject `__Host-` without
+  `Secure`). The `/apps` reverse proxy never forwards any of these cookies
+  to an agent app and an app response cannot set them. Everyone must sign in
+  again after the upgrade. Browser proof is OWED until the dev cluster is
+  reachable.
+
+- change(auth): an administrator never reads agent content (#581) — a
+  non-owner administrator keeps every operating surface (start/stop/
+  recreate, keep-running, config, credentials, policy, network decisions)
+  and session metadata, while the two remaining content doors now refuse
+  them like the session API already did: `POST …/term/ticket`, the
+  `/term/:agentId` upgrade and `/apps/:agentId/*` (HTTP and websocket)
+  answer `403 admin_metadata_only`; `GET …/save-points` joins them (its tags
+  and file counts are content, narrowing the #381 metadata ruling). One predicate,
+  `contentDeniedFor(role)`, spells the rule; the connection caps are
+  unchanged — their admin-flag exemption now serves only an administrator
+  who owns the agent (a non-owner admin is refused before the caps). The classic console and
+  console-next stop offering Chat/Terminal/Open app to a non-owner admin
+  (backend remains the gate). ADR-011 amendment 2026-12-09 records it;
+  supersedes the #81 (#term) and #113 (`/apps`) admin clauses. Browser proof
+  is OWED until the dev cluster is reachable.
+
+### Fixed
+
+- fix(backend): the chat start-timing line now carries the start→running
+  split whenever the reconciler observes running at the connected tick —
+  the reconciler's finish returns the `running_since` it wrote (`RETURNING`,
+  no extra statement) instead of reading the pre-finish claim snapshot, so
+  `startToRunningMs` stops disappearing when the observation and the hello
+  share a tick (#603).
+
 ## [0.10.0] — 2026-12-09
 
 ### Added

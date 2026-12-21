@@ -25,7 +25,8 @@ export function AccessDenied({ fullPage = false }: { fullPage?: boolean }) {
   const body = fullPage ? (
     <EmptyState titleText="Access denied" headingLevel="h2" icon={LockIcon} status="danger">
       <EmptyStateBody>
-        Your account is not allowed to use agents-jukebox. Contact an administrator.
+        Your account is not in a group allowed to use agents-jukebox. Ask an administrator of this
+        console to add you, then log in again.
       </EmptyStateBody>
       <EmptyStateFooter>
         <EmptyStateActions>

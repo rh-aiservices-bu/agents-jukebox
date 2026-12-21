@@ -134,6 +134,8 @@ import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
 import { registerUsageRoutes, type UsageRouteDeps } from './usage/index.js';
 
 export interface CreateAppOptions {
+  /** #606 — top-level app proxy toggle; production wires from index.ts. */
+  config?: Pick<BackendConfig, 'appProxy'>;
   term?: { gateway: GatewayClient; config: BackendConfig; attachments?: TermAttachments };
   // #78/#79/#80/#139 — agent API; absent = no /api/agents routes. `limits`
   // and `runtime` are required (not optional within the block) so a
@@ -343,6 +345,8 @@ export interface CreateAppOptions {
      *  app wires the same expression every other live apply uses). Absent =
      *  no live apply (a DB-free test app). */
     applyMemoryRemotePolicy?: (agentId: string) => Promise<void>;
+    /** #607 — per-agent byte cap (0 = no cap). */
+    sessionEventLimitBytes?: number;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,
@@ -1004,12 +1008,14 @@ export async function registerRoutes(
     const pendingNetworkRequestCounts =
       options.agents.pendingNetworkRequestCounts ??
       (drafts ? createPendingNetworkRequestCounts({ drafts, log: app.log }) : undefined);
+    const resolvedAppProxy = options.config?.appProxy;
     registerAgentRoutes(app, {
       store,
       volumes,
       limits,
       runtime,
       adminGroup,
+      appProxy: resolvedAppProxy === undefined ? undefined : { enabled: resolvedAppProxy.enabled },
       loadAgentForUser,
       tickets: options.auth?.tickets,
       // #86: nil-safe like the chart — a release predating the key renders
@@ -1482,6 +1488,7 @@ export async function registerRoutes(
       allowedOrigin: auth.config.publicOrigin,
       publicOrigin: auth.config.publicOrigin,
       adminGroup: auth.config.adminGroup,
+      allowedGroups: auth.config.allowedGroups,
     });
   }
 

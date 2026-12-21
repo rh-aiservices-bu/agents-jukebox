@@ -250,4 +250,14 @@ if expect_renders "the shipped agent-volume defaults"; then
   expect_env "the shipped agent-volume defaults" AGENT_VOLUME_BINDING_MODE Immediate
 fi
 
+# 28-29. #627 — console.auth.allowedGroups: absent from the default render,
+#        and a comma-separated value reaches AUTH_ALLOWED_GROUPS intact.
+if expect_renders "the shipped defaults (allowed groups)"; then
+  expect_env_absent "the shipped defaults" AUTH_ALLOWED_GROUPS
+fi
+if expect_renders "allowedGroups with two paths" \
+  --set-string 'console.auth.allowedGroups=/agents-jukebox-users\,/team/devs'; then
+  expect_env "allowedGroups with two paths" AUTH_ALLOWED_GROUPS "/agents-jukebox-users,/team/devs"
+fi
+
 exit "$fail"

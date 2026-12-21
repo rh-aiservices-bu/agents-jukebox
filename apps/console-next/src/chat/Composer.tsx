@@ -33,6 +33,9 @@ export interface ComposerProps {
   onChange: (value: string) => void;
   onSend: () => Promise<void>;
   onCancel: () => void;
+  /** #587 — the composer was touched (focus, first keystroke, or a click on
+   *  a disabled composer): the parent wakes a stopped agent once. */
+  onIntent?: () => void;
   disabled: boolean;
   sending: boolean;
   turnRunning: boolean;
@@ -57,6 +60,7 @@ export function Composer(props: ComposerProps): ReactElement {
     onChange,
     onSend,
     onCancel,
+    onIntent,
     disabled,
     sending,
     turnRunning,
@@ -169,6 +173,10 @@ export function Composer(props: ComposerProps): ReactElement {
   return (
     <form
       className={`composer${dragging ? ' composer-drop' : ''}`}
+      // #587 — a click into the composer is intent even while the textarea
+      // is disabled (no live session); the parent's once-guard dedupes with
+      // the focus/keystroke path.
+      onPointerDown={onIntent}
       onSubmit={(event) => {
         event.preventDefault();
         submit();
@@ -189,7 +197,11 @@ export function Composer(props: ComposerProps): ReactElement {
         rows={1}
         placeholder="Message the agent…"
         value={value}
-        onChange={(event) => onChange(event.target.value)}
+        onChange={(event) => {
+          onIntent?.();
+          onChange(event.target.value);
+        }}
+        onFocus={onIntent}
         onKeyDown={handleKeyDown}
         disabled={disabled || sending}
       />

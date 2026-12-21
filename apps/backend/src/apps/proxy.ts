@@ -27,7 +27,7 @@ import type { Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { WebSocket, WebSocketServer } from 'ws';
-import { SESSION_COOKIE, STATE_COOKIE } from '../auth/session.js';
+import { CONSOLE_COOKIE_LOWER_SET } from '../auth/session.js';
 import { APP_PROXY_DEFAULTS, type BackendConfig } from '../config.js';
 import type { ServiceEndpointView } from '../gateway/client.js';
 import { rejectUpgrade } from '../upgrade.js';
@@ -58,7 +58,7 @@ export function filterRequestCookie(header: string | string[] | undefined): stri
     .filter((pair) => {
       if (pair.length === 0) return false;
       const name = (pair.split('=', 1)[0] ?? '').trim().toLowerCase();
-      return name !== SESSION_COOKIE && name !== STATE_COOKIE;
+      return !CONSOLE_COOKIE_LOWER_SET.has(name);
     });
   return kept.length === 0 ? undefined : kept.join('; ');
 }
@@ -72,22 +72,31 @@ export function filterRequestCookie(header: string | string[] | undefined): stri
  *  the app's session. They keep the required `Path=/` (still `Domain`-free),
  *  which makes them visible to every sibling `/apps/...` prefix — an accepted
  *  cross-app residual (api.md § Proxied app); renaming in the proxy would
- *  break the app's own reads. */
+ *  break the app's own reads.
+ *
+ *  #634 — an app MUST NOT set or overwrite a console cookie (plain or
+ *  `__Host-`): such Set-Cookie headers are dropped instead of forwarded. */
 export function rewriteSetCookie(values: readonly string[], cookiePath: string): string[] {
-  return values.map((value) => {
-    const segments = value.split(';');
-    const head = (segments[0] ?? '').trim();
-    const name = (head.split('=', 1)[0] ?? '').trim();
-    const forcedPath = name.startsWith('__Host-') ? 'Path=/' : `Path=${cookiePath}`;
-    const attributes = segments
-      .slice(1)
-      .map((segment) => segment.trim())
-      .filter(
-        (segment) =>
-          segment.length > 0 && !/^path\s*=/i.test(segment) && !/^domain\s*=/i.test(segment),
-      );
-    return [`${head}; ${forcedPath}`, ...attributes].join('; ');
-  });
+  return values
+    .filter((value) => {
+      const head = (value.split(';')[0] ?? '').trim();
+      const name = (head.split('=', 1)[0] ?? '').trim().toLowerCase();
+      return !CONSOLE_COOKIE_LOWER_SET.has(name);
+    })
+    .map((value) => {
+      const segments = value.split(';');
+      const head = (segments[0] ?? '').trim();
+      const name = (head.split('=', 1)[0] ?? '').trim();
+      const forcedPath = name.startsWith('__Host-') ? 'Path=/' : `Path=${cookiePath}`;
+      const attributes = segments
+        .slice(1)
+        .map((segment) => segment.trim())
+        .filter(
+          (segment) =>
+            segment.length > 0 && !/^path\s*=/i.test(segment) && !/^domain\s*=/i.test(segment),
+        );
+      return [`${head}; ${forcedPath}`, ...attributes].join('; ');
+    });
 }
 
 /**
@@ -313,18 +322,16 @@ export function relayFrames(browser: WebSocket, upstream: WebSocket): void {
   };
   browser.on('message', (data, isBinary) => forward(upstream, data, isBinary));
   upstream.on('message', (data, isBinary) => forward(browser, data, isBinary));
-  browser.on('ping', (data) => {
-    if (upstream.readyState === upstream.OPEN) upstream.ping(data);
-  });
-  upstream.on('ping', (data) => {
-    if (browser.readyState === browser.OPEN) browser.ping(data);
-  });
-  browser.on('pong', (data) => {
-    if (upstream.readyState === upstream.OPEN) upstream.pong(data);
-  });
-  upstream.on('pong', (data) => {
-    if (browser.readyState === browser.OPEN) browser.pong(data);
-  });
+  const forwardControl = (target: WebSocket, data: Buffer, method: 'ping' | 'pong'): void => {
+    if (target.readyState !== target.OPEN) return;
+    if (target.bufferedAmount >= RELAY_BACKPRESSURE_BYTES) return;
+    if (method === 'ping') target.ping(data);
+    else target.pong(data);
+  };
+  browser.on('ping', (data) => forwardControl(upstream, data, 'ping'));
+  upstream.on('ping', (data) => forwardControl(browser, data, 'ping'));
+  browser.on('pong', (data) => forwardControl(upstream, data, 'pong'));
+  upstream.on('pong', (data) => forwardControl(browser, data, 'pong'));
   const closePeer = (peer: WebSocket, code: number, reason: Buffer): void => {
     try {
       peer.close(safeCloseCode(code), reason);

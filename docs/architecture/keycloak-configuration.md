@@ -46,7 +46,7 @@ revert (S1 §8), nothing carries over.
 Two groups:
 
 - `agents-jukebox-users` — console users (also the CLI device-grant
-  user);
+  user), enforced when `allowedGroups` names it (below);
 - `agents-jukebox-admins` — members get the console `admin` role
   (`console.auth.adminGroup` / `AUTH_ADMIN_GROUP` default
   `/agents-jukebox-admins`).
@@ -64,6 +64,49 @@ apply at the next login, not live). A fresh realm has no users:
 Users → Add user → set a username, then Credentials → Set password
 (temporary off) before joining it to `agents-jukebox-users` and, for
 an admin test login, `agents-jukebox-admins`.
+
+### Who may sign in (#627)
+
+By default anyone the realm authenticates can sign in. To restrict the
+console, set `console.auth.allowedGroups` (`AUTH_ALLOWED_GROUPS`; dev-install
+`CONSOLE_ALLOWED_GROUPS`) to a comma-separated list of **full** group paths,
+for example `/agents-jukebox-users`. A group name containing a comma cannot
+be listed.
+
+dev-install (`CONSOLE_ALLOWED_GROUPS`) accepts only letters, digits, `.`, `_`
+and `-` in the names; for any other character set the chart value directly.
+In Helm a comma inside `--set` must be escaped (`\,`), so prefer a values
+file for a list.
+
+- Off by default (empty): existing installs are unchanged. The stable
+  example parameters set `/agents-jukebox-users`.
+- Matching is exact on full paths, like the admin group: a subgroup is not
+  its parent. List `/agents-jukebox-users/team-a` explicitly; the `groups`
+  claim carries direct memberships only.
+- Members of the admin group are always allowed.
+- A token without a `groups` claim is refused when the setting is on: check
+  the console client groups mapper (above).
+- How a person gets in: a federated (Google or OpenShift) account signs in
+  once, Keycloak creates the user at first broker login, and the console
+  refuses it. An administrator then joins the user to the group (Users →
+  user → Groups → Join group) and the person signs in again. A local user is
+  joined to the group when it is created. Do not add a "hardcoded group"
+  mapper to the identity provider unless the owner decides so (#611).
+- Timing: removing a person from the group applies at their next sign-in (the
+  session carries its login-time groups, up to `AUTH_SESSION_HOURS`). A
+  refused sign-in also ends the session the browser still held. Changing
+  the setting applies to every session on its next request, once the console
+  has restarted.
+- Refusing a person does not stop what they already have. Their running
+  agents keep using the model endpoint. An agent that is no longer in use
+  stops by itself after its class's idle period (defaults: 30 minutes for
+  chat, 120 for terminal; an administrator can change or turn it off; the
+  keep-running switch or a hold delays it). A web-only agent does not stop
+  by itself: an administrator must stop it. Telegram notifications continue
+  until the link is revoked.
+- The refusal page offers "log in with another account", which ends the
+  Keycloak session. A Google account chooser may still pre-select the same
+  Google account: sign out of Google or pick another account there.
 
 ## Clients
 

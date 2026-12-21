@@ -12,11 +12,13 @@ import type { TLSSocket } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
 import { type Agent, agentSandboxName, type HarnessCatalogEntry } from '@agents-jukebox/shared';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { type AppExposure, createAppExposure } from '../apps/exposure.js';
-import { rewriteSetCookie } from '../apps/proxy.js';
+import { filterRequestCookie, rewriteSetCookie } from '../apps/proxy.js';
+import type { AuthConfig } from '../auth/config.js';
+import type { SessionClaims } from '../auth/session.js';
 import {
   APP_PROXY_DEFAULTS,
   type BackendConfig,
@@ -155,7 +157,7 @@ function makeConfig(gatewayPort: number, overrides: Partial<BackendConfig> = {})
     credentialMaxPerAgent: 20,
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
-    appProxy: { ...APP_PROXY_DEFAULTS },
+    appProxy: { ...APP_PROXY_DEFAULTS, enabled: true },
     ...overrides,
   };
 }
@@ -189,6 +191,7 @@ async function makeProxyApp(opts?: {
   statusMap?: Map<string, SandboxSummary>;
   statusMapThrows?: boolean;
   logStream?: Writable;
+  authConfig?: Partial<AuthConfig>;
 }): Promise<ProxyApp> {
   const store = createMemoryAgentStore();
   const { agentA } = await seedAgentFixture(store);
@@ -212,7 +215,7 @@ async function makeProxyApp(opts?: {
       cacheMs: 60_000,
     });
   const config = makeConfig(opts?.upstreamPort ?? 1, opts?.configOverrides);
-  const auth = await testAuthDeps();
+  const auth = await testAuthDeps(opts?.authConfig ? { config: opts.authConfig } : undefined);
   const app = await createApp({
     term: { gateway: {} as GatewayClient, config },
     agents: {
@@ -287,11 +290,64 @@ describe('#113 app proxy — authorization matrix', () => {
     expect(upstream.captures).toHaveLength(0);
   });
 
+  it('the HTTP leg answers 403 group_required for an owner outside the allowed groups, before any exposure work (#627)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app, listServices } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      authConfig: { allowedGroups: ['/team-a'] },
+    });
+    const response = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    expect(response.statusCode).toBe(403);
+    expect(response.json().error.code).toBe('group_required');
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+  });
+
+  it('a refused /apps navigation is redirected to the fixed refusal URL, and HEAD too (#627)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app, listServices } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      authConfig: { allowedGroups: ['/team-a'] },
+    });
+    for (const method of ['GET', 'HEAD'] as const) {
+      const response = await withSession(
+        app,
+        OWNER,
+      )({
+        method,
+        url: `${APP_URL}x?secret=1`,
+        headers: { 'sec-fetch-mode': 'navigate' },
+      });
+      expect(response.statusCode).toBe(302);
+      // Fixed relative path: nothing from the request in it.
+      expect(response.headers.location).toBe('/?auth_error=group_required');
+    }
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+  });
+
+  it('a non-owner admin gets 403 admin_metadata_only before any exposure work (#581)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app, listServices } = await makeProxyApp({ upstreamPort: upstream.port });
+    const response = await withSession(app, TEST_ADMIN)({ method: 'GET', url: APP_URL });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({
+      error: {
+        code: 'admin_metadata_only',
+        message: 'administrators can see session metadata only',
+      },
+    });
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+  });
+
   it.each([
     ['owner', OWNER],
     ['shared user', SHARED_USER],
     ['shared group member', GROUP_MEMBER],
-    ['admin', TEST_ADMIN],
   ] as const)('a %s is proxied', async (_label, user) => {
     const upstream = await startUpstream();
     upstreams.push(upstream);
@@ -741,6 +797,44 @@ describe('#113 app proxy — path, headers and cookies', () => {
       `plain=1; Path=/apps/${AGENT_ID}/`,
     ]);
   });
+
+  it.each([
+    ['aj_session', 'aj_session=abc; app=1', 'app=1'],
+    ['AJ_SESSION uppercased', 'AJ_SESSION=abc; app=1', 'app=1'],
+    ['Aj_Session mixed case', 'Aj_Session=abc; app=1', 'app=1'],
+    ['__Host-aj_session', '__Host-aj_session=abc; app=1', 'app=1'],
+    ['__HOST-AJ_SESSION uppercased', '__HOST-AJ_SESSION=abc; app=1', 'app=1'],
+    ['__Host-Aj_Session mixed case', '__Host-Aj_Session=abc; app=1', 'app=1'],
+    ['aj_oauth_state', 'aj_oauth_state=state; app=1', 'app=1'],
+    ['__Host-aj_oauth_state', '__Host-aj_oauth_state=state; app=1', 'app=1'],
+    ['__HOST-AJ_OAUTH_STATE uppercased', '__HOST-AJ_OAUTH_STATE=state; app=1', 'app=1'],
+    ['plain app cookie kept', 'app=1; other=2', 'app=1; other=2'],
+  ])('filterRequestCookie strips %s case-insensitively (#634)', (_label, header, expected) => {
+    expect(filterRequestCookie(header)).toBe(expected);
+  });
+
+  it.each([
+    ['aj_session plain', 'aj_session=abc; Path=/; HttpOnly'],
+    ['__Host-aj_session', '__Host-aj_session=abc; Path=/; Secure'],
+    ['AJ_SESSION uppercased', 'AJ_SESSION=abc; Path=/'],
+    ['__HOST-AJ_SESSION uppercased', '__HOST-AJ_SESSION=abc; Path=/; Secure'],
+    ['aj_oauth_state plain', 'aj_oauth_state=state; Path=/api/auth/callback'],
+    ['__Host-aj_oauth_state', '__Host-aj_oauth_state=state; Path=/; Secure'],
+    ['__HOST-AJ_OAUTH_STATE uppercased', '__HOST-AJ_OAUTH_STATE=state; Path=/'],
+  ])('rewriteSetCookie drops console cookie %s (#634)', (_label, value) => {
+    expect(rewriteSetCookie([value], `/apps/${AGENT_ID}/`)).toEqual([]);
+    // mixed with app cookies: only console ones dropped
+    expect(rewriteSetCookie([value, 'app=1; Path=/'], `/apps/${AGENT_ID}/`)).toEqual([
+      `app=1; Path=/apps/${AGENT_ID}/`,
+    ]);
+  });
+
+  it('rewriteSetCookie never adds Domain even for Host cookies', () => {
+    expect(rewriteSetCookie(['app=1; Path=/'], `/apps/${AGENT_ID}/`)[0]).not.toContain('Domain');
+    expect(
+      rewriteSetCookie(['__Host-aj_session=abc; Path=/; Domain=evil.test'], `/apps/${AGENT_ID}/`),
+    ).toEqual([]);
+  });
 });
 
 describe('#113 app proxy — response shapes', () => {
@@ -814,7 +908,9 @@ describe('#113 app proxy — in-flight cap', () => {
     });
     const { app } = await makeProxyApp({
       upstreamPort: upstream.port,
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxInflightPerAgent: 1 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxInflightPerAgent: 1 },
+      },
     });
     const first = withSession(app, OWNER)({ method: 'GET', url: APP_URL });
     await vi.waitFor(() => expect(upstream.captures).toHaveLength(1));
@@ -847,7 +943,9 @@ describe('#113 app proxy — in-flight cap', () => {
         forget: vi.fn(),
         invalidateCatalog: vi.fn(),
       },
-      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxInflightPerAgent: 1 } },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxInflightPerAgent: 1 },
+      },
     });
     const first = withSession(app, OWNER)({ method: 'GET', url: APP_URL });
     // The first request holds the slot while its decision is unresolved.
@@ -1004,5 +1102,179 @@ describe('#113 app proxy — streaming and abort', () => {
     upstream.setResponder(defaultResponder);
     const after = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
     expect(after.statusCode).toBe(200);
+  });
+});
+
+// #632 — a refusal (or an answer) from the /apps handlers stops there even
+// while an onSend hook waits: the handler must not run, nothing is proxied and
+// the response hooks run once.
+describe('/apps with a waiting onSend hook (#632)', () => {
+  function waitingOnSend(app: FastifyInstance): { count: () => number } {
+    let sent = 0;
+    app.addHook('onSend', async (_request, _reply, payload) => {
+      sent += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return payload;
+    });
+    return { count: () => sent };
+  }
+  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+  const REFUSED = { allowedGroups: ['/team-a'] };
+  const NAVIGATE = { 'sec-fetch-mode': 'navigate' };
+
+  type Case = {
+    name: string;
+    refused?: boolean;
+    run: (app: FastifyInstance) => Promise<LightMyRequestResponse>;
+    status: number;
+    code?: string;
+    location?: string;
+  };
+  const cases: Case[] = [
+    {
+      name: 'anonymous POST',
+      run: (app) =>
+        app.inject({ method: 'POST', url: `${APP_URL}x`, headers: { origin: TEST_PUBLIC_URL } }),
+      status: 401,
+      code: 'unauthenticated',
+    },
+    {
+      name: 'anonymous navigation',
+      run: (app) => app.inject({ method: 'GET', url: `${APP_URL}x`, headers: NAVIGATE }),
+      status: 302,
+      location: '/api/auth/login',
+    },
+    {
+      name: 'refused POST',
+      refused: true,
+      run: (app) => withSession(app, OWNER)({ method: 'POST', url: `${APP_URL}x` }),
+      status: 403,
+      code: 'group_required',
+    },
+    {
+      name: 'refused navigation',
+      refused: true,
+      run: (app) =>
+        withSession(app, OWNER)({ method: 'GET', url: `${APP_URL}x`, headers: NAVIGATE }),
+      status: 302,
+      location: '/?auth_error=group_required',
+    },
+    {
+      name: 'foreign Origin',
+      run: (app) =>
+        app.inject({
+          method: 'POST',
+          url: `${APP_URL}x`,
+          headers: { ...sessionHeaders(app, OWNER), origin: 'https://evil.example.com' },
+        }),
+      status: 403,
+      code: 'origin_mismatch',
+    },
+    {
+      name: 'cookie without groups',
+      run: (app) =>
+        app.inject({
+          method: 'GET',
+          url: APP_URL,
+          headers: {
+            cookie: `aj_session=${app.jwt.sign({ sub: OWNER.sub, username: OWNER.username } as unknown as SessionClaims)}`,
+          },
+        }),
+      status: 401,
+      code: 'unauthenticated',
+    },
+    {
+      name: 'redirect route, anonymous',
+      run: (app) => app.inject({ method: 'GET', url: `/apps/${AGENT_ID}` }),
+      status: 401,
+    },
+    {
+      name: 'redirect route, refused',
+      refused: true,
+      run: (app) => withSession(app, OWNER)({ method: 'GET', url: `/apps/${AGENT_ID}` }),
+      status: 403,
+      code: 'group_required',
+    },
+  ];
+
+  it.each(cases)('$name', async (c) => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app, listServices } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      ...(c.refused === true ? { authConfig: REFUSED } : {}),
+    });
+    const onSend = waitingOnSend(app);
+    const res = await c.run(app);
+    await settle();
+    expect(res.statusCode).toBe(c.status);
+    if (c.code !== undefined) expect(res.json().error.code).toBe(c.code);
+    if (c.location !== undefined) expect(res.headers.location).toBe(c.location);
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+    expect(onSend.count()).toBe(1);
+  });
+
+  it('a harness without the exposure pair answers 404 once', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app } = await makeProxyApp({ upstreamPort: upstream.port, row: null });
+    const onSend = waitingOnSend(app);
+    const res = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('app_not_found');
+    expect(upstream.captures).toHaveLength(0);
+    expect(onSend.count()).toBe(1);
+  });
+
+  it('an unreachable upstream answers 502 once', async () => {
+    const { app } = await makeProxyApp();
+    const onSend = waitingOnSend(app);
+    const res = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(res.statusCode).toBe(502);
+    expect(res.json().error.code).toBe('app_unavailable');
+    expect(onSend.count()).toBe(1);
+  });
+
+  it('an unexpected error answers 500 once, frees the in-flight slot and ends the request', async () => {
+    const decide = vi.fn(async () => {
+      throw new Error('boom');
+    });
+    const { app } = await makeProxyApp({
+      exposure: {
+        decide,
+        ensure: vi.fn(async () => undefined),
+        forget: vi.fn(),
+        invalidateCatalog: vi.fn(),
+      },
+      configOverrides: {
+        appProxy: { ...APP_PROXY_DEFAULTS, enabled: true, maxInflightPerAgent: 1 },
+      },
+    });
+    const onSend = waitingOnSend(app);
+    const first = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(first.statusCode).toBe(500);
+    expect(onSend.count()).toBe(1);
+    // A leaked slot would answer 429 here instead of reaching the decision.
+    const second = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(second.statusCode).toBe(500);
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(onSend.count()).toBe(2);
+  });
+
+  it('a proxied request still answers (hijacked: no onSend)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { app } = await makeProxyApp({ upstreamPort: upstream.port });
+    const onSend = waitingOnSend(app);
+    const res = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    await settle();
+    expect(res.statusCode).toBe(200);
+    expect(upstream.captures).toHaveLength(1);
+    expect(onSend.count()).toBe(0);
   });
 });

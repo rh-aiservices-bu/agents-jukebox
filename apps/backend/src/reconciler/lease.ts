@@ -287,6 +287,16 @@ export interface ClaimedRuntime {
    *  supervision pass clears it and drains; every branch that leaves the
    *  token in place preserves the hint for the next claim. */
   stopIntentPending: boolean;
+  /** #585 — the current start intent's stamp and closed trigger word (NULL
+   *  = a reconciler-only start since the last stop/completion). */
+  startIntentAt: Date | null;
+  startIntentTrigger: string | null;
+  /** #585 — the gateway accept of the create/recreate (or the StartSandbox
+   *  RPC for an existing sandbox). */
+  startAcceptedAt: Date | null;
+  /** #585 — the observed -> running stamp (migration 031); the reconcile
+   *  classification compares the intent against it. */
+  runningSince: Date | null;
 }
 
 interface ClaimRow {
@@ -302,6 +312,10 @@ interface ClaimRow {
   desired_state: string;
   generation: number;
   prior_stop_intent: string | null;
+  start_intent_at: Date | null;
+  start_intent_trigger: string | null;
+  start_accepted_at: Date | null;
+  running_since: Date | null;
 }
 
 /** Claims up to `limit` due rows: `next_attempt_at` due, no live lease.
@@ -338,7 +352,9 @@ export async function claimDueAgents(
       WHERE ar.agent_id = c.agent_id
      RETURNING ar.agent_id, ar.observed_state, ar.applied_generation, ar.attempts,
                ar.last_error, ar.chat_composed, ar.host_start, ar.channel_state,
-               ar.intent_version, a.desired_state, a.generation, c.prior_stop_intent`,
+               ar.intent_version, a.desired_state, a.generation, c.prior_stop_intent,
+               ar.start_intent_at, ar.start_intent_trigger, ar.start_accepted_at,
+               ar.running_since`,
     [limit, opts.holder, Math.ceil(ttlMs / 1000)],
   );
   return result.rows.map((row) => ({
@@ -358,6 +374,10 @@ export async function claimDueAgents(
     // counter, so Number() is exact.
     intentVersion: Number(row.intent_version),
     stopIntentPending: row.prior_stop_intent !== null,
+    startIntentAt: row.start_intent_at,
+    startIntentTrigger: row.start_intent_trigger,
+    startAcceptedAt: row.start_accepted_at,
+    runningSince: row.running_since,
   }));
 }
 
@@ -475,12 +495,25 @@ interface FinishRow {
   intent_version: string;
 }
 
+/** The finish's answer: whether this claim's outcome was written, and the
+ *  row's `running_since` AFTER that write (read from the write itself). */
+export interface FinishResult {
+  /** true = the outcome was written; false = a stale holder's outcome was
+   *  discarded and nothing was written. */
+  finished: boolean;
+  /** The `running_since` this finish left on the row: the `now()` an
+   *  observed -> running transition stamped, the stamp a repeated running
+   *  outcome kept, or NULL when the outcome did not leave the row running
+   *  (or the row had no stamp). NULL when `finished` is false. */
+  runningSince: Date | null;
+}
+
 /** Holder-checked: clears the lease, records the observed outcome and the
  *  next due time. Runs in one transaction: the row is re-locked and the
  *  intent re-read, so the compare-then-write cannot interleave with a route
  *  write (the intent's own `agent_runtime` write waits on this lock and
- *  re-applies after it, or committed before the read). `false` = a stale
- *  holder's outcome was discarded. */
+ *  re-applies after it, or committed before the read). `finished === false`
+ *  = a stale holder's outcome was discarded. */
 export async function finishClaim(
   db: TransactionalDb,
   agentId: string,
@@ -504,7 +537,7 @@ export async function finishClaim(
      *  it. */
     keepStopIntent?: boolean;
   },
-): Promise<boolean> {
+): Promise<FinishResult> {
   const client = await db.connect();
   let destroy = false;
   try {
@@ -522,7 +555,7 @@ export async function finishClaim(
       const row = current.rows[0];
       if (row === undefined) {
         await client.query('ROLLBACK');
-        return false;
+        return { finished: false, runningSince: null };
       }
       const intentUnchanged =
         row.desired_state === intent.desiredState &&
@@ -532,7 +565,7 @@ export async function finishClaim(
       // undefined = no phase from this outcome; keep whatever the step wrote
       // (the create's composition record) or the intent's own reset.
       const writeChannelState = intentUnchanged && outcome.channelState !== undefined;
-      const result = await client.query(
+      const result = await client.query<{ running_since: Date | null }>(
         `UPDATE agent_runtime
             SET lease_holder = NULL,
                 lease_expires_at = NULL,
@@ -557,7 +590,8 @@ export async function finishClaim(
                 -- keeps the hint for the next claim).
                 stop_intent = CASE WHEN $10::boolean THEN stop_intent ELSE NULL END,
                 updated_at = now()
-          WHERE agent_id = $1 AND lease_holder = $2`,
+          WHERE agent_id = $1 AND lease_holder = $2
+          RETURNING running_since`,
         [
           agentId,
           holder,
@@ -579,7 +613,10 @@ export async function finishClaim(
         ],
       );
       await client.query('COMMIT');
-      return (result.rowCount ?? 0) > 0;
+      return {
+        finished: (result.rowCount ?? 0) > 0,
+        runningSince: result.rows[0]?.running_since ?? null,
+      };
     } catch (err) {
       try {
         await client.query('ROLLBACK');

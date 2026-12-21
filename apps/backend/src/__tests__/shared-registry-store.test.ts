@@ -37,6 +37,7 @@ const providerRow = {
   created_by: 'admin-sub',
   created_at: new Date('2026-01-01T00:00:00.000Z'),
   binding_refs: ['org-model-default'],
+  access_rule: { kind: 'everyone' },
 };
 
 const volumeRow = {
@@ -72,6 +73,7 @@ describe('listSharedProviders', () => {
         createdBy: 'admin-sub',
         createdAt: '2026-01-01T00:00:00.000Z',
         bindingRefs: ['org-model-default'],
+        accessRule: { kind: 'everyone' },
       },
     ]);
   });

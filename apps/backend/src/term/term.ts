@@ -26,8 +26,9 @@
  * drops to a login shell. Stop deletes the pod,
  * so the next attach after Start re-bootstraps a fresh harness session
  * (`HOME` persists across Stop/Start, #83/#84 — no in-pane continuity).
- * Every authorized principal (owner, shared user/group, admin) attaches the
- * identical tmux session, so they are clients of one shared pane (#81, D6).
+ * The owner and every shared principal attach the identical tmux session, so
+ * they are clients of one shared pane (#81, D6); a non-owner administrator is
+ * refused as content access (#581, ADR-011 amendment 2026-12-09).
  *
  * NOTE (#26): the per-create filesystem policy MUST include `/dev/pts` for
  * tmux PTY allocation — Step-0 re-run root cause: under the default
@@ -51,7 +52,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 import { type WebSocket, WebSocketServer } from 'ws';
 import type { HarnessStore } from '../admin/store.js';
-import { decideAgentAccess } from '../agents/access.js';
+import { contentDeniedFor, decideAgentAccess } from '../agents/access.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import type { TermTicket, TicketStore } from '../auth/tickets.js';
@@ -366,6 +367,12 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         rejectUpgrade(socket, 404, 'agent_not_found');
         return;
       }
+      // #581 — the terminal is content; a non-owner administrator is
+      // metadata-only. A raw 403 before the connection caps and the upgrade.
+      if (contentDeniedFor(lookup.role)) {
+        rejectUpgrade(socket, 403, 'admin_metadata_only');
+        return;
+      }
       // The client may have reset during the await above.
       if (socket.destroyed || !socket.writable) {
         socket.destroy();
@@ -374,7 +381,9 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       // #184 — connection caps (raw pre-handshake rejection; the browser
       // cannot read it and the frontend's reconnect budget applies).
       // Admin exempt from the per-user bound ONLY (ADR-011, D2); the
-      // per-agent cap applies to admins too.
+      // per-agent cap applies to admins too. #581 refuses a NON-OWNER admin
+      // above, so this exemption now reaches only an admin who owns the
+      // agent — the owner path is unchanged.
       const attached = deps.attachments.count(lookup.agent.id);
       if (attached >= config.termMaxSocketsPerAgent) {
         rejectUpgrade(socket, 503, 'terminal_limit_reached');

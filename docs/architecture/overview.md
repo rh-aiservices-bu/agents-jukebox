@@ -156,8 +156,9 @@ a command of its own starts through the same CLI shim (tmux
 `default-command`, #154). The backend bridges the gRPC
 interactive exec stream to a browser websocket (`/term/<agentId>`,
 xterm.js, resize forwarding, reconnect replays history; ADR-004); the
-owner, every shared principal and an admin attach to the same session
-(one `tmux attach`; tmux's default `window-size latest`, not observed live). Stop/Start gives a fresh
+owner and every shared principal attach to the same session
+(a non-owner administrator does not — the terminal is content, #581;
+one `tmux attach`; tmux's default `window-size latest`, not observed live). Stop/Start gives a fresh
 harness session — `HOME` persists across it, so the CLI's own state
 (history, config) survives even though the tmux session itself does
 not.
@@ -1010,6 +1011,23 @@ amendment; realm setup in
   /api/auth/logout` clears the
   cookie and returns Keycloak's end-session URL (no `id_token_hint`, so
   Keycloak ≥ 18 asks for confirmation).
+- **Allowed groups (#627)** — optional `AUTH_ALLOWED_GROUPS` (full group
+  paths, exact match; administrators always allowed; absent = everyone the
+  realm authenticates). One pure check, `mayUseConsole`, runs where a person
+  becomes a principal: the sign-in callback (before the `users` upsert; the
+  refusal lands on `/?auth_error=group_required` and clears an older
+  `aj_session` cookie, #632), the `authenticate`
+  decorator (every cookie request, including `/apps` HTTP), the delegated
+  bearer branch (before its upsert) and the `/apps` WebSocket upgrade. The
+  code is `group_required` everywhere. Exempt: the Telegram channel service
+  credential (a service), `/term` tickets (minted only through a gated
+  route; a ticket minted just before a restart that turns the setting on
+  lives at most 30 s), `/agent-channel` and the usage ingest. A refusal does
+  not stop the person's running agents or Telegram link (see the
+  configuration page). console-next's sign-in popup lands on the classic
+  `/?auth_error=group_required`; that page posts the code on a same-origin
+  `BroadcastChannel` so the console-next tab shows the refusal. Configuration:
+  [`keycloak-configuration.md`](keycloak-configuration.md#who-may-sign-in-627).
 - **Gate** — one global `onRequest` hook, fail-closed: a request is
   `/api` if its raw path, its percent-decoded path or its matched route
   is under `/api`; only six exact routes are public (`/api/health`,
@@ -1018,7 +1036,11 @@ amendment; realm setup in
   route answers 401 (the backend also refuses to start without a complete
   `AUTH_*` block). Unsafe methods additionally need an `Origin` equal to
   `AUTH_PUBLIC_URL` (or `Sec-Fetch-Site: same-origin`), else 403
-  `origin_mismatch`. After `authenticate` succeeds the gate rebinds
+  `origin_mismatch`. Every refusal (the gate, `authenticate`, `requireAdmin`,
+  the bearer and channel branches, the `/apps` handlers) returns the reply, so
+  the request stops there even if an `onSend` hook waits; a session cookie
+  without a `groups` array is not a session (401) (#632). After
+  `authenticate` succeeds the gate rebinds
   `request.log` and `reply.log` to one child logger carrying `{ actor,
   actorName, admin }` (#194, § Audit logging), so every handler line and
   Fastify's own completion lines name the acting user; public routes carry

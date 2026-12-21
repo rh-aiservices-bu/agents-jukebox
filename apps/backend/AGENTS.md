@@ -142,6 +142,12 @@
   raw `request.url` alone: compare the raw, percent-decoded and matched
   route paths (encoded `/%61pi/…` and absolute-form targets bypassed a
   raw-url check in #74 review).
+- An async hook, `authenticate`/`requireAdmin` or an async handler that
+  sends must `return reply…send(…)`; after awaiting `authenticate` or
+  `requireAdmin`, `if (reply.sent) return reply;`. A bare `send()` lets
+  Fastify run the handler whenever an `onSend` hook waits (#632). Never
+  return the reply from a path that did not send or hijack: the request
+  then hangs. `reply-return-guard.test.ts` fails on a bare send.
 - Every route module is covered by the route-enumeration test
   (`auth-gate.test.ts` over `app.authRouteTable`); wire a new module into
   that app.

@@ -85,20 +85,26 @@ ServiceAccount token, and requests 10m CPU / 16Mi memory per node. A ref
 without `@sha256:<64 hex>` fails the render: the digest is the supply-chain
 guarantee (invariant 5).
 
-The six shipped pins at the time of writing (2026-12-08), from
-`DEFAULT_HARNESS_CATALOG`:
+The pins to pre-pull are the release's **live catalog** — the `harnesses`
+table, which an administrator updates (audited, #194). The compiled shipped
+defaults in `DEFAULT_HARNESS_CATALOG` are only the startup seed and may differ.
+The live pins on `aj-dev` (read 2026-12-09):
 
-- `ccbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b`
-- `ocbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-37@sha256:9340b33740e9f0799269045880376266c270329b7dade6bfbb05fa12cd09dba9`
-- `qcbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912`
-- `cxbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061`
-- `ompbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
-- `hmbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-38@sha256:de70c3c2606eee2d23b4128b4c282d80a9b51f0b770874d16991c10227c471c4`
+- `ccbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-49@sha256:ad3edea6c3c61d617eb895aab583fd46ca3f0f6f6ebb2d0ce6fc224eec04046a`
+- `cxbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-44@sha256:a6ee6fd0a7929b25005168b5448f975eba23983b2b257c1bad0d9505aa5fb63e`
+- `hmbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-53@sha256:57f53a4f046c04fb9e3ac429ac9445f734b0ecb9f8777dd70e52034ecbc5fe0e`
+- `ocbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-50@sha256:12ae8e3e4d2388426eb5d139b2fcde0ad56a93358a0632e09e5f01c610b9ed5d`
+- `ompbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-48@sha256:193f112a80191e76e4b37b23de101f4783b501707614704601f51b2fc7c8dad6`
+- `qcbox` — `quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.29.6-47@sha256:5c81b1434e24fc57b3b3b97279a1c6b5888a1ddf3019507ccc4c0a1ed9bb45aa`
 
-A catalog change (audited, #194) moves these, so re-read the list before
-rendering:
+A catalog change moves these, so re-read the live list before rendering (the
+DB read needs an enabled row per key; the `config.ts` grep shows the shipped
+defaults, which are NOT the live catalog):
 
 ```bash
+kubectl -n aj-dev exec agents-jukebox-postgresql-0 -- \
+  psql -U agents_jukebox -d agents_jukebox -tAc \
+  "select key, image from harnesses where enabled order by key"
 grep -oE "quay\.io/rh-aiservices-bu/agents-jukebox-images/[^']+" apps/backend/src/config.ts
 ```
 
@@ -106,21 +112,36 @@ Owner-run steps (Helm is owner-run; `infra/dev-install` never writes these
 values):
 
 1. Put the pins in a values overlay of your own, e.g.
-   `prepull-values.yaml`:
+   `prepull-values.yaml` (the digest-pinned refs from the live list above):
 
    ```yaml
    prepull:
      enabled: true
      images:
-       - quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b
-       # ...the other five pins...
+       - quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-49@sha256:ad3edea6c3c61d617eb895aab583fd46ca3f0f6f6ebb2d0ce6fc224eec04046a
+       # ...the other five live pins...
    ```
 
-2. Install or upgrade the release with that overlay
-   (`helm upgrade --install agents-jukebox infra/helm/agents-jukebox -f prepull-values.yaml ...`).
-3. Verify: `oc -n <namespace> rollout status ds/<release>-prepull`, then
-   `oc -n <namespace> get pods -l app.kubernetes.io/component=prepull` shows
+2. Install or upgrade the release with that overlay. Capture the live values
+   first and pass BOTH files with `--reset-values` (never `--reuse-values`:
+   it resurrects a previous deploy's stale values); `--force-conflicts` covers
+   a console-next image field that was set with `kubectl set image`:
+
+   ```bash
+   helm -n "$NS" get values agents-jukebox -o yaml > values-before-prepull.yaml
+   helm -n "$NS" upgrade agents-jukebox infra/helm/agents-jukebox \
+     --reset-values -f values-before-prepull.yaml -f prepull-values.yaml \
+     --force-conflicts
+   ```
+
+3. Verify: `kubectl -n "$NS" rollout status ds/agents-jukebox-prepull`, then
+   `kubectl -n "$NS" get pods -l app.kubernetes.io/component=prepull` shows
    one Running pod per node.
+
+Rollback is `helm -n "$NS" rollback agents-jukebox <previous-revision>`. A
+later `install.sh console` (a `--reset-values` upgrade) drops this manual
+overlay; re-apply it with `--reuse-values -f prepull-values.yaml` or repeat
+step 2.
 
 A changed pin means re-rendering with the new list: the DaemonSet rolls and the
 kubelet pulls the new ref on every node. Dropping a pin, or setting
@@ -1039,6 +1060,12 @@ cutoff is re-checked inside that transaction (a message accepted after the
 candidate selection keeps the content), and one session's failure is
 counted, its id excluded for the rest of the tick (retried next tick), never
 an aborted tick.
+
+### `sessions.eventLimitBytes` (#607)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.eventLimitBytes` | `SESSION_EVENT_LIMIT_BYTES` | `52428800` (50 MiB) | Per-agent byte cap for stored session events (sum of `payload::text` bytes across all sessions of one agent). Reaching it refuses new turns with `409 session_limit_reached` — existing history stays readable, deleting a session frees its share, other agents are unaffected. `0` = no cap. Accepted range 0–1 GiB (`1073741824`); the backend fails loud outside it (`loadSessionEventLimitBytes` pattern `^(0&#124;[1-9][0-9]{0,9})$` + max check) and `values.schema.json` rejects it before render. Nil-safe chart key: a release predating it renders nothing and the compiled default applies. Operator sizing: `postgresql.persistence.size` must cover `2Gi infra + agents*eventLimitBytes + headroom`; the shipped `1Gi` fits the 50 MiB default (e.g. 5 agents × 50 MiB ≈ 250 MiB + infra). |
 
 ### `sessions.filesMaxBytes`, `sessions.filesMaxPerRequest`, `sessions.filesRatePerMinute` (#379)
 
@@ -2065,7 +2092,8 @@ use. Do not set a custom `PUBLIC_URL` host — the Route would not serve it.
 to `logs/dev-install/<NS>.env`, fill the values, and pin `CONSOLE_DIGEST`
 to the release tag's console image digest. `stable-commands.sh -p <file>`
 prints the ordered `install.sh` invocations (it refuses without a suffix
-and a digest; it intentionally omits `controller`), and
+and a digest; it intentionally omits `controller`; the example sets
+`CONSOLE_ALLOWED_GROUPS=/agents-jukebox-users`, #627), and
 `check-stable.sh -p <file>` runs the recipe's `verify` against the
 instance — console health/ready, the login redirect to the realm, the
 gateway's OIDC log line, the six provider profiles, and the three
@@ -2522,6 +2550,7 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.issuer` | Keycloak realm issuer URL (`AUTH_ISSUER`) — no safe default; empty fails the console at startup |
 | `console.auth.publicUrl` | Console origin, no path (`AUTH_PUBLIC_URL`) — no safe default; empty fails the console at startup |
 | `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console`; dev-install overrides it with `agents-jukebox-console-web` when `CONSOLE_CLIENT_CONFIDENTIAL=true` |
+| `console.auth.allowedGroups` | Comma-separated full Keycloak group paths whose members may use the console (`AUTH_ALLOWED_GROUPS`, #627), default empty = everyone the realm authenticates; administrators are always allowed. The backend refuses to start on a malformed path. dev-install parameter `CONSOLE_ALLOWED_GROUPS` |
 | `console.auth.adminGroup` | Full Keycloak group path granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `/agents-jukebox-admins` — must start with `/`; the backend refuses to start otherwise (#196) |
 | `console.auth.sessionHours` | Session cookie lifetime in hours (`AUTH_SESSION_HOURS`), default `8`, range 1..24 |
 | `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
@@ -2612,6 +2641,8 @@ password prompt.
 | "The sign-in request could not be verified" (`state_mismatch`) | browser origin ≠ `console.auth.publicUrl` (state cookie not returned) |
 | Logged in but no admin | groups mapper *Add to ID token* off (log line: `id token carries no groups claim — check the console client groups mapper "Add to ID token" and "Full group path"`), *Full group path* off (log line: `id token groups carry short names — enable "Full group path" on the console client groups mapper`), or user not in `/agents-jukebox-admins`; groups refresh at next login |
 | Pod log `ERR: AUTH_ADMIN_GROUP must be a full Keycloak group path …` | `console.auth.adminGroup` set to a bare name or a malformed path — use the group's full path (`/agents-jukebox-admins`) |
+| Pod log `ERR: AUTH_ALLOWED_GROUPS must …` | `console.auth.allowedGroups` is malformed: use comma-separated full group paths (`/agents-jukebox-users`) |
+| Login page: "Your account is not in a group allowed…" (`?auth_error=group_required`) | the user is in no listed group, or the groups mapper is off (see the missing-claim warning); join the user to the group in Keycloak |
 | Logout ends on Keycloak "Invalid redirect uri" | `$PUBLIC_URL/` missing from Valid post-logout redirect URIs |
 | `403 origin_mismatch` on log out / terminal | page loaded from an origin other than `console.auth.publicUrl` |
 

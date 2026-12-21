@@ -14,6 +14,10 @@ import { getAgent, getAgentSetup } from '@agents-jukebox/client-logic/agentApi';
 import { refresh, useAgents } from '@agents-jukebox/client-logic/agentStore';
 import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
+  isTransitionPhase,
+  useTransitionRefresh,
+} from '@agents-jukebox/client-logic/useTransitionRefresh';
+import {
   AGENT_ID_PATTERN,
   type AgentDetail,
   type AgentPresence,
@@ -112,8 +116,9 @@ const TERMINAL_EMPTY_STATE: Record<
  *  (Terminal, Chat, or a web app with no tab of its own), else the catalog
  *  declaration (Chat when declared, Terminal otherwise). The catalog-only
  *  Chat default is withheld until the list has settled (`primaryKnown`):
- *  mounting Chat wakes a stopped agent, so a recorded Terminal primary must
- *  arrive before Chat can be selected. */
+ *  Chat mounts only after the recorded primary is known, so a Terminal
+ *  primary never flashes a second harness process (#587: mounting Chat no
+ *  longer starts the agent, but the tab choice still follows the primary). */
 function defaultAgentTab(
   primary: AgentPrimaryInterface | undefined,
   chatDeclared: boolean,
@@ -263,6 +268,20 @@ export function AgentPage() {
     return () => clearTimeout(timer);
   }, [storePrimaryKnown]);
   const liveStatus = view.kind === 'ready' ? (storeSummary?.status ?? view.agent.status) : null;
+  // #586 — the chat-channel phase follows the same source as the status; a
+  // present summary's own `null` (an absence just began) is meaningful and
+  // must not be replaced by the detail's stale value.
+  const liveChannelState =
+    (storeSummary !== undefined
+      ? storeSummary.channelState
+      : view.kind === 'ready'
+        ? view.agent.channelState
+        : null) ?? null;
+  // #586 — while the page is in a start/connect transition, follow it at
+  // 250 ms instead of waiting for the shared 500 ms list poll (the list
+  // itself keeps #361's interval). A hook, so it stays above every early
+  // return.
+  useTransitionRefresh(liveStatus !== null && isTransitionPhase(liveStatus, liveChannelState));
   const harnessKey = view.kind === 'ready' ? view.agent.harness : null;
   useEffect(() => {
     if (liveStatus !== 'running') {
@@ -320,11 +339,17 @@ export function AgentPage() {
   // selection below then falls through to the next source.
   const canManageNow =
     view.kind === 'ready' ? view.agent.role === 'owner' || view.agent.role === 'admin' : undefined;
+  // #581 — an administrator may operate an agent, never read its content: the
+  // backend refuses the terminal, the proxied app and session content for a
+  // non-owner admin, so the page must not offer those targets (invariant 8 —
+  // the UI only hides what the backend refuses).
+  const viewerIsContentDenied = view.kind === 'ready' && view.agent.role === 'admin';
   useEffect(() => {
     if (requestedTab === undefined) {
       return;
     }
     const unavailable =
+      ((requestedTab === 'chat' || requestedTab === 'terminal') && viewerIsContentDenied) ||
       (requestedTab === 'chat' && chatResolved && !chatVisible) ||
       (requestedTab === 'sharing' && canManageNow === false) ||
       (requestedTab === 'policy' && !isAdmin);
@@ -338,6 +363,7 @@ export function AgentPage() {
     requestedTab,
     chatResolved,
     chatVisible,
+    viewerIsContentDenied,
     canManageNow,
     isAdmin,
     searchParams,
@@ -527,12 +553,14 @@ export function AgentPage() {
   // the list cap the detail's own read stands in).
   const status = liveStatus ?? agent.status;
   const errorCode = (storeSummary !== undefined ? storeSummary.errorCode : agent.errorCode) ?? null;
-  // #508 — the chat channel phase follows the same source as its status; a
-  // present summary's own `null` (an absence just began) is meaningful and
-  // must not be replaced by the detail's stale value.
-  const channelState =
-    (storeSummary !== undefined ? storeSummary.channelState : agent.channelState) ?? null;
+  // #508/#586 — the chat channel phase (derived above with the status, so
+  // the fast follow and the Chat tab read one value).
+  const channelState = liveChannelState;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
+  // #581 — a non-owner administrator operates this agent but never reads its
+  // content: no Chat, no Terminal, no Open app (the backend refuses all
+  // three for this role).
+  const contentDenied = agent.role === 'admin';
   // #380 acceptance — the one selection, derived here instead of applied by a
   // later effect: PF 6 mounts and retains the first active tab, so any commit
   // with Terminal selected before the choice settles would request a terminal
@@ -546,7 +574,9 @@ export function AgentPage() {
   const tabAvailable = (tab: AgentTab): boolean => {
     switch (tab) {
       case 'chat':
-        return chatVisible;
+        return chatVisible && !contentDenied;
+      case 'terminal':
+        return !contentDenied;
       case 'sharing':
         return canManage;
       case 'policy':
@@ -564,6 +594,10 @@ export function AgentPage() {
     }
     if (tabTouched && activeTab !== null && tabAvailable(activeTab)) {
       return activeTab;
+    }
+    // #581 — the content tabs are never the default for a non-owner admin.
+    if (contentDenied) {
+      return 'configuration';
     }
     return defaultAgentTab(storePrimary, chatVisible, primarySettled);
   };
@@ -649,7 +683,7 @@ export function AgentPage() {
                 proxied app shares the console origin, so the opener must
                 not be reachable. A stale `running` view is still safe — the
                 URL answers 409 once the agent stops. */}
-            {agent.appPath != null && (
+            {agent.appPath != null && !contentDenied && (
               <Tooltip
                 content={
                   status === 'running'
@@ -711,32 +745,43 @@ export function AgentPage() {
             <Spinner aria-label="Loading agent capabilities" />
           </Bullseye>
         ) : (
-          <Tabs
-            activeKey={displayTab}
-            onSelect={(_e, k) => {
-              const next = k as AgentTab;
-              setTabTouched(true);
-              setActiveTab(next);
-              // #380 — mirror the selection into `?tab=` with `replace`, so
-              // the back button is not flooded and the Chat tab's `?session=`
-              // survives (its writer copies the current params the same way).
-              const nextParams = new URLSearchParams(searchParams);
-              if (next === 'terminal') {
-                nextParams.delete(AGENT_TAB_QUERY_PARAM);
-              } else {
-                nextParams.set(AGENT_TAB_QUERY_PARAM, next);
-              }
-              setSearchParams(nextParams, { replace: true });
-            }}
-            aria-label="Agent sections"
-            mountOnEnter
-          >
-            {chatVisible && (
-              <Tab eventKey="chat" title={<TabTitleText>Chat</TabTitleText>}>
-                {/*
-                  #375 — the Chat tab opens for every status: a stopped
-                  agent's chat is woken by opening it (one start intent) and
-                  a message. It stays mounted once opened (the Tabs block
+          <>
+            {/* #581 — one note replaces the content tabs for a non-owner
+                administrator; operating surfaces stay below. */}
+            {contentDenied && (
+              <Alert
+                variant="info"
+                isInline
+                title="Administrators can see and operate this agent, but not read its conversation."
+              />
+            )}
+            <Tabs
+              activeKey={displayTab}
+              onSelect={(_e, k) => {
+                const next = k as AgentTab;
+                setTabTouched(true);
+                setActiveTab(next);
+                // #380 — mirror the selection into `?tab=` with `replace`, so
+                // the back button is not flooded and the Chat tab's `?session=`
+                // survives (its writer copies the current params the same way).
+                const nextParams = new URLSearchParams(searchParams);
+                if (next === 'terminal') {
+                  nextParams.delete(AGENT_TAB_QUERY_PARAM);
+                } else {
+                  nextParams.set(AGENT_TAB_QUERY_PARAM, next);
+                }
+                setSearchParams(nextParams, { replace: true });
+              }}
+              aria-label="Agent sections"
+              mountOnEnter
+            >
+              {chatVisible && !contentDenied && (
+                <Tab eventKey="chat" title={<TabTitleText>Chat</TabTitleText>}>
+                  {/*
+                  #375/#587 — the Chat tab opens for every status: a stopped
+                  agent's chat is woken by USING it (composer focus/keystroke,
+                  a session choice) or by a message, never by mounting the tab
+                  or the page. It stays mounted once opened (the Tabs block
                   keeps entered panels): unmounting on a tab switch tore
                   down the EventSource and the remount paid a fresh open plus
                   the whole backlog read while the UI sat in "Connecting" —
@@ -744,16 +789,16 @@ export function AgentPage() {
                   page is the cost, well inside the per-agent bound. A
                   metadata-only administrator never wakes.
                 */}
-                <Chat
-                  agentId={agent.id}
-                  agentStatus={status}
-                  channelState={channelState}
-                  wakeOnOpen={agent.role !== 'admin'}
-                  canDelete={agent.role === 'owner'}
-                />
-              </Tab>
-            )}
-            {/* #205 — the pane's OSC 0/2 title while the tab body shows the
+                  <Chat
+                    agentId={agent.id}
+                    agentStatus={status}
+                    channelState={channelState}
+                    wakeOnOpen={agent.role !== 'admin'}
+                    canDelete={agent.role === 'owner'}
+                  />
+                </Tab>
+              )}
+              {/* #205 — the pane's OSC 0/2 title while the tab body shows the
               live terminal (`status === 'running'`; cleared by the effect
               above when the agent leaves running, so a stop or a same-id
               restart falls back to the static label), next to it once one
@@ -767,100 +812,103 @@ export function AgentPage() {
               header. `tabIndex={-1}` overrides the focusable span PF
               emits whenever it truncates — a focusable node must not sit
               inside an `aria-hidden` subtree. */}
-            <Tab
-              eventKey="terminal"
-              title={
-                <TabTitleText>
-                  Terminal
-                  {paneTitle !== '' && status === 'running' && (
-                    <span className="pf-v6-u-ml-sm" aria-hidden="true">
-                      <Truncate
-                        content={paneTitle}
-                        position="end"
-                        maxCharsDisplayed={40}
-                        tabIndex={-1}
-                      />
-                    </span>
-                  )}
-                </TabTitleText>
-              }
-            >
-              {/* #203 — presence banner for blocked/error; msg as text children */}
-              <TerminalPresenceBanner presence={storeSummary?.presence} />
-              {status === 'running' ? (
-                <div className="aj-agent-terminal-pane pf-v6-u-pt-md">
-                  <Terminal
-                    key={agent.id}
-                    agentId={agent.id}
-                    label={agent.name}
-                    onTitleChange={(raw) => setPaneTitle(sanitizePaneTitle(raw))}
-                  />
-                </div>
-              ) : (
-                <EmptyState
-                  titleText={TERMINAL_EMPTY_STATE[status].titleText}
-                  headingLevel="h3"
-                  icon={TerminalIcon}
+              {!contentDenied && (
+                <Tab
+                  eventKey="terminal"
+                  title={
+                    <TabTitleText>
+                      Terminal
+                      {paneTitle !== '' && status === 'running' && (
+                        <span className="pf-v6-u-ml-sm" aria-hidden="true">
+                          <Truncate
+                            content={paneTitle}
+                            position="end"
+                            maxCharsDisplayed={40}
+                            tabIndex={-1}
+                          />
+                        </span>
+                      )}
+                    </TabTitleText>
+                  }
                 >
-                  <EmptyStateBody>{TERMINAL_EMPTY_STATE[status].body}</EmptyStateBody>
-                </EmptyState>
+                  {/* #203 — presence banner for blocked/error; msg as text children */}
+                  <TerminalPresenceBanner presence={storeSummary?.presence} />
+                  {status === 'running' ? (
+                    <div className="aj-agent-terminal-pane pf-v6-u-pt-md">
+                      <Terminal
+                        key={agent.id}
+                        agentId={agent.id}
+                        label={agent.name}
+                        onTitleChange={(raw) => setPaneTitle(sanitizePaneTitle(raw))}
+                      />
+                    </div>
+                  ) : (
+                    <EmptyState
+                      titleText={TERMINAL_EMPTY_STATE[status].titleText}
+                      headingLevel="h3"
+                      icon={TerminalIcon}
+                    >
+                      <EmptyStateBody>{TERMINAL_EMPTY_STATE[status].body}</EmptyStateBody>
+                    </EmptyState>
+                  )}
+                </Tab>
               )}
-            </Tab>
-            {canManage && (
-              <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>
-                {/* `AgentSharingTab` re-seeds its own `savedGrants` baseline
+              {canManage && (
+                <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>
+                  {/* `AgentSharingTab` re-seeds its own `savedGrants` baseline
                   whenever `agent.shares` changes server-side, and a *clean*
                   draft follows the new list too so Save cannot overwrite a
                   change made elsewhere (quality review L6, #137); an unsaved
                   draft is kept. It is NOT remounted here on a rename, because
                   a `key` remount would also discard an unsaved sharing draft
                   (review r2 N2). */}
-                <AgentSharingTab
-                  agent={agent}
-                  currentSub={user?.sub}
-                  onSaved={(shares) => setView({ kind: 'ready', agent: { ...agent, shares } })}
-                />
-              </Tab>
-            )}
-            {/* The Configuration tab is not role-gated — shared users see it
+                  <AgentSharingTab
+                    agent={agent}
+                    currentSub={user?.sub}
+                    onSaved={(shares) => setView({ kind: 'ready', agent: { ...agent, shares } })}
+                  />
+                </Tab>
+              )}
+              {/* The Configuration tab is not role-gated — shared users see it
               read-only (ADR-011: the UI hides nothing the backend allows;
               the backend enforces every write). `mountOnEnter` keeps the
               config GET lazy; the per-agent reset above unmounts the tab
               on id change. */}
-            <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
-              <Stack hasGutter>
-                <AgentKeepRunningSection
-                  agent={{ ...agent, keepRunningUntil }}
-                  canManage={canManage}
-                  onChanged={(until) =>
-                    setView({ kind: 'ready', agent: { ...agent, keepRunningUntil: until } })
-                  }
-                />
-                {/* #390 — the Telegram notifications channel: owner-only by
+              <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
+                <Stack hasGutter>
+                  <AgentKeepRunningSection
+                    agent={{ ...agent, keepRunningUntil }}
+                    canManage={canManage}
+                    onChanged={(until) =>
+                      setView({ kind: 'ready', agent: { ...agent, keepRunningUntil: until } })
+                    }
+                  />
+                  {/* #390 — the Telegram notifications channel: owner-only by
                     presentation (the backend's requireOwner routes are the
                     gate). The section hides itself when the channel is off
                     (404). */}
-                {agent.role === 'owner' && <AgentTelegramChannelSection agentId={agent.id} />}
-                {(agent.role === 'owner' || agent.role === 'shared') && (
-                  <AgentSavePointsSection agentId={agent.id} role={agent.role} />
-                )}
-                <AgentConfigTab
-                  agent={agent}
-                  status={status}
-                  canManage={canManage}
-                  isAdmin={isAdmin}
-                />
-              </Stack>
-            </Tab>
-            {/* #93 — the admin-only advanced policy panel. Session-gated
+                  {agent.role === 'owner' && <AgentTelegramChannelSection agentId={agent.id} />}
+                  {(agent.role === 'owner' || agent.role === 'shared') && (
+                    <AgentSavePointsSection agentId={agent.id} role={agent.role} />
+                  )}
+                  <AgentConfigTab
+                    agent={agent}
+                    status={status}
+                    canManage={canManage}
+                    isAdmin={isAdmin}
+                  />
+                </Stack>
+              </Tab>
+              {/* #93 — the admin-only advanced policy panel. Session-gated
               (presentation only); the backend re-decides on every call
               (invariant 8). */}
-            {isAdmin && (
-              <Tab eventKey="policy" title={<TabTitleText>Policy</TabTitleText>}>
-                <AgentPolicyPanel agentId={agent.id} />
-              </Tab>
-            )}
-          </Tabs>
+              {isAdmin && (
+                <Tab eventKey="policy" title={<TabTitleText>Policy</TabTitleText>}>
+                  <AgentPolicyPanel agentId={agent.id} />
+                </Tab>
+              )}
+            </Tabs>
+          </>
         )}
       </PageSection>
       {isEditOpen && (

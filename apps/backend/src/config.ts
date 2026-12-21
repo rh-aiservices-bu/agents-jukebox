@@ -94,6 +94,11 @@ export interface BackendConfig {
   // unchanged; positiveIntEnv rejects 0/non-integers at boot.
   sessionMaxStreamsPerAgent?: number; // SESSION_MAX_STREAMS_PER_AGENT, default 3
   sessionMaxStreamsPerUser?: number; // SESSION_MAX_STREAMS_PER_USER, default 8
+  // #607 — per-agent byte cap for stored session events (sum across all
+  // sessions of one agent); `0` = no cap (the credentialMaxPerAgent pattern).
+  // Optional with the compiled defaults (the sessionMaxStreamsPer* precedent)
+  // so literal test BackendConfig objects stay unchanged.
+  sessionEventLimitBytes?: number;
   // #362 — how long conversation content is kept after the session's last
   // activity (SESSION_RETENTION_DAYS); 0 = keep everything. Required:
   // `loadConfig` always computes it from the compiled default, and the
@@ -152,6 +157,14 @@ export const SESSION_MAX_STREAMS_PER_USER_DEFAULT = 8;
  *  its batches use others, so an enabled sweep needs at least 2. */
 export const DATABASE_POOL_MAX_DEFAULT = 10;
 
+/** #607 — per-agent session event byte cap (sum of stored payload JSON bytes
+ *  across all sessions of one agent). `0` = no cap. Default 50 MiB; operator
+ *  sizes the PostgreSQL volume as `2Gi infra + agents*limit + headroom`.
+ *  The chart's `sessions.eventLimitBytes` and env `SESSION_EVENT_LIMIT_BYTES`
+ *  drive it; see `loadSessionEventLimitBytes` below. */
+export const SESSION_EVENT_LIMIT_BYTES_DEFAULT = 52_428_800; // 50 MiB
+export const SESSION_EVENT_LIMIT_BYTES_MAX = 1_073_741_824; // 1 GiB
+
 /** #362 — the compiled default and accepted ceiling of
  *  `SESSION_RETENTION_DAYS` (0 = keep everything). */
 export const SESSION_RETENTION_DAYS_DEFAULT = 90;
@@ -159,6 +172,9 @@ export const SESSION_RETENTION_DAYS_MAX = 3650;
 
 /** #113 — the console reverse proxy's bounds (see `config.ts` env names). */
 export interface AppProxyConfig {
+  /** #606 — the master switch: off = every /apps request short-circuits to
+   *  404 without touching catalog/status/endpoint (off by default). */
+  enabled: boolean;
   /** ws `maxPayload` on both legs (`APP_PROXY_WS_MAX_PAYLOAD_BYTES`). */
   wsMaxPayloadBytes: number;
   /** Upstream HTTP/websocket handshake deadline (`APP_PROXY_UPSTREAM_TIMEOUT_MS`). */
@@ -177,6 +193,7 @@ export interface AppProxyConfig {
  *  30 s / 64 / 8 / 24). One source: the loader defaults and every consumer
  *  that runs with an absent block. */
 export const APP_PROXY_DEFAULTS: AppProxyConfig = {
+  enabled: false,
   wsMaxPayloadBytes: 16_777_216,
   upstreamTimeoutMs: 10_000,
   endpointCacheMs: 30_000,
@@ -383,6 +400,19 @@ export function loadSessionRetentionDays(env: Record<string, string | undefined>
   if (!/^(0|[1-9][0-9]{0,3})$/.test(raw) || Number(raw) > SESSION_RETENTION_DAYS_MAX) {
     throw new Error(
       `SESSION_RETENTION_DAYS value ${raw} is not an integer between 0 and ${SESSION_RETENTION_DAYS_MAX}`,
+    );
+  }
+  return Number(raw);
+}
+
+export function loadSessionEventLimitBytes(env: Record<string, string | undefined>): number {
+  const raw = env.SESSION_EVENT_LIMIT_BYTES;
+  if (raw === undefined || raw === '') {
+    return SESSION_EVENT_LIMIT_BYTES_DEFAULT;
+  }
+  if (!/^(0|[1-9][0-9]{0,9})$/.test(raw) || Number(raw) > SESSION_EVENT_LIMIT_BYTES_MAX) {
+    throw new Error(
+      `SESSION_EVENT_LIMIT_BYTES value ${raw} is not an integer between 0 and ${SESSION_EVENT_LIMIT_BYTES_MAX}`,
     );
   }
   return Number(raw);
@@ -858,6 +888,8 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     'SESSION_MAX_STREAMS_PER_USER',
     SESSION_MAX_STREAMS_PER_USER_DEFAULT,
   );
+  // #607 — per-agent caps for stored session events (0 = no cap).
+  const sessionEventLimitBytes = loadSessionEventLimitBytes(env);
   const presencePollMs = loadPresencePollMs(env);
   // #362 — the content retention window: 0 = keep everything.
   const sessionRetentionDays = loadSessionRetentionDays(env);
@@ -878,9 +910,12 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const rpcCreateTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_CREATE_TIMEOUT_MS', 30_000);
 
   const readyDbTimeoutMs = positiveIntEnv(env, 'READY_DB_TIMEOUT_MS', 2000);
+  // #606 — the /apps proxy is off by default; operators turn it on
+  // explicitly (APPS_ENABLED=true). The risk is stated in values.yaml.
   // #113 — the proxied-app bounds (positive ints, the TERM_* fail-loud
   // shape; the defaults ARE the production values).
   const appProxy: AppProxyConfig = {
+    enabled: env.APPS_ENABLED === 'true' || env.CONSOLE_APPS_ENABLED === 'true',
     wsMaxPayloadBytes: positiveIntEnv(
       env,
       'APP_PROXY_WS_MAX_PAYLOAD_BYTES',
@@ -1020,6 +1055,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     sessionFilesRatePerMinute,
     sessionMaxStreamsPerAgent,
     sessionMaxStreamsPerUser,
+    sessionEventLimitBytes,
     sessionRetentionDays,
     presencePollMs,
     rpcTimeoutMs,

@@ -1,5 +1,6 @@
 import { POLL_INTERVAL_MS } from '@agents-jukebox/client-logic/agentStore';
 import { stubApi } from '@agents-jukebox/client-logic/testing';
+import type * as TransitionRefreshModule from '@agents-jukebox/client-logic/useTransitionRefresh';
 import { act, fireEvent, screen, within } from '@testing-library/react';
 import { useNavigate } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -43,10 +44,24 @@ vi.mock('../term/Terminal', () => {
   return { Terminal };
 });
 
+// #586 — the hook's cadence is unit-tested in client-logic; here the page's
+// wiring (which status/channel drives it) is pinned without fake timers.
+const transitionCalls = vi.hoisted(() => [] as boolean[]);
+vi.mock('@agents-jukebox/client-logic/useTransitionRefresh', async (importOriginal) => {
+  const actual = await importOriginal<typeof TransitionRefreshModule>();
+  return {
+    ...actual,
+    useTransitionRefresh: (active: boolean) => {
+      transitionCalls.push(active);
+    },
+  };
+});
+
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   terminalProps.length = 0;
+  transitionCalls.length = 0;
   localStorage.clear();
   document.documentElement.classList.remove(DARK_THEME_CLASS);
 });
@@ -164,7 +179,7 @@ describe('AgentPage', () => {
     ).toBeInTheDocument();
   });
 
-  it('a chat-declared agent opens on Chat and wakes the stopped agent once (#375)', async () => {
+  it('a chat-declared agent opens on Chat and calls no start (#587)', async () => {
     const mock = stubApi(
       authenticatedApi(undefined, {
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
@@ -196,23 +211,90 @@ describe('AgentPage', () => {
       'aria-selected',
       'false',
     );
-    // #375 — the streamed view mounts for every status: opening a stopped
-    // agent's chat writes the running intent (the existing start route).
+    // #587 — opening the page (and mounting Chat) starts nothing; the wake
+    // waits for a composer gesture or a session choice.
     expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
     expect(screen.queryByText('Start the agent to chat with it.')).not.toBeInTheDocument();
-    await vi.waitFor(() =>
-      expect(
-        mock.mock.calls.filter(
-          ([input]) => String(input) === `/api/agents/${AGENT_OWNED.id}/start`,
-        ),
-      ).toHaveLength(1),
-    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      mock.mock.calls.filter(([input]) => String(input) === `/api/agents/${AGENT_OWNED.id}/start`),
+    ).toHaveLength(0);
     // The decided switch note is on the tab the user switches at.
     expect(
       screen.getByText(
         'Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress.',
       ),
     ).toBeInTheDocument();
+  });
+
+  it('#586: a starting agent activates the transition fast follow', async () => {
+    const starting = { ...AGENT_OWNED, status: 'starting' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: {
+            agents: [{ ...toSummary(starting), channelState: 'connecting' }],
+            total: 1,
+            truncated: false,
+          },
+        },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: starting },
+        [`GET /api/agents/${AGENT_OWNED.id}/sessions`]: {
+          status: 200,
+          body: { sessions: [] },
+        },
+        [`POST /api/agents/${AGENT_OWNED.id}/start`]: { status: 200, body: starting },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: AGENT_OWNED.harness,
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('tab', { name: 'Chat' });
+    await vi.waitFor(() => expect(transitionCalls).toContain(true));
+    expect(transitionCalls.at(-1)).toBe(true);
+  });
+
+  it('#586: a running, connected agent never activates the fast follow', async () => {
+    const running = {
+      ...AGENT_OWNED,
+      status: 'running' as const,
+      channelState: 'connected' as const,
+    };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [toSummary(running)], total: 1, truncated: false },
+        },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: running },
+        [`GET /api/agents/${AGENT_OWNED.id}/sessions`]: {
+          status: 200,
+          body: { sessions: [] },
+        },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: AGENT_OWNED.harness,
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('tab', { name: 'Chat' });
+    expect(transitionCalls).not.toContain(true);
   });
 
   it('the Chat stays mounted across tab switches, and the default follows the user (#361)', async () => {
@@ -1599,5 +1681,61 @@ describe('AgentPage owner name (#135)', () => {
     renderWithProviders(<App />, { route: `/agents/${AGENT_SHARED.id}` });
     expect(await screen.findByRole('heading', { name: 'team-bot', level: 2 })).toBeInTheDocument();
     expect(screen.getByText(`Owner: ${AGENT_SHARED.ownerSub}`)).toBeInTheDocument();
+  });
+});
+
+// #581 — an administrator may operate an agent, never read its content: the
+// backend refuses the terminal, the proxied app and session content for a
+// non-owner admin, so the page offers none of them.
+describe('AgentPage — #581 admin content gate', () => {
+  const APP_PATH = `/apps/${AGENT_ADMIN_VIEW.id}/`;
+
+  function stubAdmin(over: Record<string, unknown> = {}): void {
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/harnesses': {
+          status: 200,
+          body: [makeHarnessEntry({ key: 'ompbox', interfaces: ['chat', 'terminal'] })],
+        },
+        [`GET /api/agents/${AGENT_ADMIN_VIEW.id}`]: {
+          status: 200,
+          body: { ...AGENT_ADMIN_VIEW, status: 'running', appPath: APP_PATH, ...over },
+        },
+      }),
+    );
+  }
+
+  it('hides Chat, Terminal and Open app behind one note and keeps the operating surfaces', async () => {
+    stubAdmin();
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ADMIN_VIEW.id}` });
+    await screen.findByRole('heading', { name: 'ops-agent', level: 2 });
+    expect(await screen.findByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Terminal' })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mock-terminal')).not.toBeInTheDocument();
+    expect(screen.queryByText('Open app')).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Administrators can see and operate this agent, but not read its conversation.',
+      ),
+    ).toBeInTheDocument();
+    // Operating surfaces are unchanged: shares, edit, lifecycle.
+    expect(screen.getByRole('tab', { name: 'Sharing' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop ops-agent' })).toBeInTheDocument();
+  });
+
+  it('a ?tab=terminal deep link lands on Configuration and mounts no terminal', async () => {
+    stubAdmin();
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ADMIN_VIEW.id}?tab=terminal` });
+    await screen.findByRole('heading', { name: 'ops-agent', level: 2 });
+    await vi.waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Configuration' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      ),
+    );
+    expect(screen.queryByTestId('mock-terminal')).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Terminal' })).not.toBeInTheDocument();
   });
 });

@@ -6,6 +6,7 @@
 // convention). `profile_template` is validated through the shared allow-list
 // parser: no credential value and no request-driven field (`envVars`, `host`,
 // `id`) can pass (invariant 3).
+import type { SharedProviderAccessRule } from '@agents-jukebox/shared';
 import {
   AGENT_DESCRIPTION_MAX_LENGTH,
   AGENT_ENV_NAME_MAX_LENGTH,
@@ -812,6 +813,7 @@ const SHARED_PROVIDER_KEYS = [
   'hosts',
   'envVar',
   'bindingRefs',
+  'accessRule',
 ] as const;
 /** #454 — the logical binding names one registration may answer. */
 export const SHARED_PROVIDER_BINDING_REFS_MAX = 8;
@@ -825,6 +827,12 @@ export interface ParsedSharedProviderBody {
   envVar: string;
   /** #454 — logical binding names (absent when none were supplied). */
   bindingRefs?: string[];
+  /** #608 — who may attach. */
+  accessRule?: SharedProviderAccessRule;
+}
+
+export interface ParsedUpdateSharedProviderBody {
+  accessRule: SharedProviderAccessRule;
 }
 
 export interface ParsedSharedVolumeBody {
@@ -940,6 +948,13 @@ export function parseCreateSharedProviderBody(
       }
     }
   }
+  // #608 — optional accessRule; validated against the shared union shape.
+  let accessRule: SharedProviderAccessRule | undefined;
+  if (body.accessRule !== undefined) {
+    const parsedRule = parseAccessRuleValue(body.accessRule);
+    if (!parsedRule.ok) return parsedRule as Validated<never>;
+    accessRule = parsedRule.value;
+  }
   return ok({
     providerName: body.providerName,
     displayName: body.displayName,
@@ -947,7 +962,100 @@ export function parseCreateSharedProviderBody(
     hosts,
     envVar: body.envVar,
     ...(bindingRefs !== undefined ? { bindingRefs } : {}),
+    ...(accessRule !== undefined ? { accessRule } : {}),
   });
+}
+
+const SHARED_PROVIDER_UPDATE_KEYS = ['accessRule'] as const;
+
+export function parseUpdateSharedProviderBody(
+  body: unknown,
+): Validated<ParsedUpdateSharedProviderBody> {
+  if (!isPlainObject(body)) {
+    return fail('invalid_body', 'request body must be a JSON object');
+  }
+  if (!hasOnlyKeys(body, SHARED_PROVIDER_UPDATE_KEYS)) {
+    return fail('invalid_body', 'request body contains an unsupported field');
+  }
+  if (body.accessRule === undefined) {
+    return fail('invalid_shared_provider', 'accessRule is required');
+  }
+  const parsed = parseAccessRuleValue(body.accessRule);
+  if (!parsed.ok) return parsed;
+  return ok({ accessRule: parsed.value });
+}
+
+function parseAccessRuleValue(value: unknown): Validated<SharedProviderAccessRule> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return fail(
+      'invalid_shared_provider',
+      'accessRule must be an object with kind "everyone" or "restricted"',
+    );
+  }
+  const obj = value as Record<string, unknown>;
+  if (obj.kind === 'everyone') {
+    if (Object.keys(obj).length !== 1) {
+      return fail(
+        'invalid_shared_provider',
+        'accessRule kind "everyone" must have no other fields',
+      );
+    }
+    return ok({ kind: 'everyone' });
+  }
+  if (obj.kind === 'restricted') {
+    if (!Array.isArray(obj.users) || !Array.isArray(obj.groups)) {
+      return fail(
+        'invalid_shared_provider',
+        'accessRule kind "restricted" needs users and groups arrays',
+      );
+    }
+    const users: string[] = [];
+    const groups: string[] = [];
+    for (const entry of obj.users) {
+      if (
+        typeof entry !== 'string' ||
+        entry.trim().length === 0 ||
+        entry.trim().length > SHARED_REGISTRY_TEXT_MAX_LENGTH ||
+        hasControlChar(entry)
+      ) {
+        return fail(
+          'invalid_shared_provider',
+          'accessRule users entries must be 1-255 characters without control characters',
+        );
+      }
+      const trimmed = entry.trim();
+      if (!users.includes(trimmed)) users.push(trimmed);
+    }
+    for (const entry of obj.groups) {
+      if (
+        typeof entry !== 'string' ||
+        entry.trim().length === 0 ||
+        entry.trim().length > SHARED_REGISTRY_TEXT_MAX_LENGTH ||
+        hasControlChar(entry)
+      ) {
+        return fail(
+          'invalid_shared_provider',
+          'accessRule groups entries must be 1-255 characters without control characters',
+        );
+      }
+      const trimmed = entry.trim();
+      if (!trimmed.startsWith('/')) {
+        return fail(
+          'invalid_shared_provider',
+          'accessRule groups must be full Keycloak paths starting with /',
+        );
+      }
+      if (!groups.includes(trimmed)) groups.push(trimmed);
+    }
+    if (users.length === 0 && groups.length === 0) {
+      return fail(
+        'invalid_shared_provider',
+        'accessRule kind "restricted" needs at least one user or group',
+      );
+    }
+    return ok({ kind: 'restricted', users, groups });
+  }
+  return fail('invalid_shared_provider', 'accessRule kind must be "everyone" or "restricted"');
 }
 
 export function parseCreateSharedVolumeBody(body: unknown): Validated<ParsedSharedVolumeBody> {

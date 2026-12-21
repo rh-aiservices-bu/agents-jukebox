@@ -264,6 +264,13 @@ spec:
             - name: SESSION_FILES_RATE_PER_MINUTE
               value: {{ $sessions.filesRatePerMinute | int | quote }}
             {{- end }}
+            # #607 — per-agent byte cap (0 = no cap, 50 MiB default). Nil-safe
+            # like the rest: `quote` keeps the raw string for the loader's
+            # pattern check (a typo fails loud at boot, never silently 0).
+            {{- if not (kindIs "invalid" $sessions.eventLimitBytes) }}
+            - name: SESSION_EVENT_LIMIT_BYTES
+              value: {{ $sessions.eventLimitBytes | quote }}
+            {{- end }}
             # #365 — offerings: the approved sources and the trusted discovery
             # location are non-secret platform configuration; the private
             # source token is a mounted-Secret file PATH only (invariant 3,
@@ -382,6 +389,11 @@ spec:
               value: {{ .Values.console.auth.clientId | quote }}
             - name: AUTH_ADMIN_GROUP
               value: {{ .Values.console.auth.adminGroup | quote }}
+            {{- if .Values.console.auth.allowedGroups }}
+            # #627 — membership required to use the console; absent = off.
+            - name: AUTH_ALLOWED_GROUPS
+              value: {{ .Values.console.auth.allowedGroups | quote }}
+            {{- end }}
             - name: AUTH_SESSION_HOURS
               value: {{ .Values.console.auth.sessionHours | quote }}
             - name: AUTH_SESSION_SECRET_PATH
@@ -407,6 +419,10 @@ spec:
               value: {{ .Values.console.auth.delegatedAudience | quote }}
             - name: AUTH_DELEGATED_CLIENTS
               value: {{ .Values.console.auth.delegatedClients | quote }}
+            {{- end }}
+            {{- if .Values.console.apps.enabled }}
+            - name: APPS_ENABLED
+              value: "true"
             {{- end }}
             - name: LOG_LEVEL
               value: {{ .Values.console.logLevel | quote }}

@@ -74,9 +74,13 @@ function ownerLabel(
 /** #380 acceptance — the agent page URL that opens the recorded primary
  *  surface. Chat/Terminal name their tab explicitly (AgentPage validates the
  *  literal); web stays the external app link the `Open` button renders
- *  separately, and an absent primary falls back to the bare page. */
+ *  separately, and an absent primary falls back to the bare page. #581 — a
+ *  non-owner admin gets no content target: the bare page only. */
 function primaryTabPath(agent: AgentSummary): string {
   const base = `/agents/${agent.id}`;
+  if (agent.role === 'admin') {
+    return base;
+  }
   if (agent.primaryInterface === 'terminal') {
     return `${base}?tab=terminal`;
   }
@@ -121,7 +125,8 @@ function HomeCard({ agent, currentSub, onDelete }: Omit<AgentCardProps, 'variant
   const roleText = agent.offering?.role?.trim() || agent.description;
   const offeringName = agent.offering?.name?.trim() || agent.harness;
   const activity = activityText(agent);
-  const webOpen = agent.primaryInterface === 'web' && agent.appPath != null;
+  const webOpen =
+    agent.primaryInterface === 'web' && agent.appPath != null && agent.role !== 'admin';
   return (
     <Card>
       <CardHeader>

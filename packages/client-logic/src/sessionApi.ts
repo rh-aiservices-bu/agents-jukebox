@@ -37,6 +37,7 @@ import {
 import { AGENT_GONE_MESSAGE, UNEXPECTED_ERROR_MESSAGE } from './agentApi';
 import {
   ApiError,
+  AUTH_GROUP_REQUIRED_EVENT,
   AUTH_UNAUTHORIZED_EVENT,
   apiFetch,
   apiJson,
@@ -195,7 +196,11 @@ export function uploadFile(input: {
       } catch {
         body = undefined;
       }
-      reject(errorFromJson(xhr.status, body));
+      const err = errorFromJson(xhr.status, body);
+      if (xhr.status === 403 && err.code === 'group_required') {
+        window.dispatchEvent(new CustomEvent(AUTH_GROUP_REQUIRED_EVENT));
+      }
+      reject(err);
     };
     xhr.onerror = () =>
       reject(new ApiError(0, 'network_error', 'The server could not be reached.'));

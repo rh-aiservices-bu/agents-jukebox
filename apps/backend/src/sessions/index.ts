@@ -2,7 +2,7 @@
 // channel stores and the session API store slice once (the
 // `bindAgentStore` pattern) and exposes the channel registration, the
 // in-process bus, the service and the API/stream routes.
-import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, type SessionEventDraft } from '@agents-jukebox/shared';
 
 import type { TransactionalDb } from '../db/connection.js';
 import {
@@ -22,6 +22,7 @@ import {
   listUndeliveredOutboxSessions,
   markOutboxDelivered,
 } from '../db/stores/session-outbox-store.js';
+import type { InsertPermissionRequestInput } from '../db/stores/session-permission-store.js';
 import {
   decidePermissionRequest,
   expireDuePermissionRequests,
@@ -72,7 +73,10 @@ export interface SessionStores {
   firstTasks: FirstTaskStore;
 }
 
-export function bindSessionStores(db: TransactionalDb): SessionStores {
+export function bindSessionStores(
+  db: TransactionalDb,
+  options?: { sessionEventLimitBytes?: number },
+): SessionStores {
   return {
     keyStore: {
       get: (agentId) => getChannelKey(db, agentId),
@@ -87,38 +91,102 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
         replaceHarnessSession(db, sessionId, harnessSessionId),
       end: (sessionId) => endSession(db, sessionId),
     },
-    eventStore: {
-      // #390 — a turn end records one content-free notification in the SAME
-      // transaction as its lifecycle event (new-row branch only: a duplicate
-      // host_event_id rolls the append back and writes nothing). Ids and a
-      // fixed kind only — the projection has no content column.
-      append: (draft) =>
-        appendSessionEventWithEffect(
-          db,
-          draft,
-          draft.type === 'lifecycle' && draft.payload.state === 'turn_ended'
-            ? (client) =>
-                insertChannelNotification(client, {
-                  sessionId: draft.sessionId,
-                  kind: 'turn_finished',
-                })
-            : undefined,
-        ),
-      // #356 — the row and the `requested` event commit in one transaction;
-      // the permission store is bound as the effect, so the event store never
-      // imports it (one transaction implementation, no second convention).
-      // #390 — the content-free notification rides the same transaction;
-      // its ON CONFLICT cannot duplicate a message for a replayed request.
-      appendPermissionRequested: (draft, input) =>
-        appendSessionEventWithEffect(db, draft, async (client) => {
-          await insertPermissionRequest(client, input);
-          await insertChannelNotification(client, {
-            sessionId: input.sessionId,
-            kind: 'permission_requested',
-            requestId: input.requestId,
+    // #607 — per-agent caps for the channel path: resolve the agent from
+    // the session row inside the same transaction (channel path only; the HTTP
+    // message path passes agentId explicitly via SessionApiStores).
+    eventStore: (() => {
+      const limitBytes = options?.sessionEventLimitBytes ?? 0;
+      const capped = limitBytes > 0;
+      // Channel path cannot pre-resolve agentId (no caller-provided agentId);
+      // instead we pass a lazy resolver that the store's advisory-lock path
+      // will use. Until the store supports async limit resolution, enforce it
+      // here by wrapping append with a session->agent lookup.
+      if (!capped) {
+        return {
+          append: (draft: SessionEventDraft) =>
+            appendSessionEventWithEffect(
+              db,
+              draft,
+              draft.type === 'lifecycle' &&
+                typeof draft.payload === 'object' &&
+                draft.payload !== null &&
+                'state' in draft.payload &&
+                (draft.payload as { state: string }).state === 'turn_ended'
+                ? (client) =>
+                    insertChannelNotification(client, {
+                      sessionId: draft.sessionId,
+                      kind: 'turn_finished',
+                    })
+                : undefined,
+            ),
+          appendPermissionRequested: (
+            draft: SessionEventDraft,
+            input: InsertPermissionRequestInput,
+          ) =>
+            appendSessionEventWithEffect(db, draft, async (client) => {
+              await insertPermissionRequest(client, input);
+              await insertChannelNotification(client, {
+                sessionId: input.sessionId,
+                kind: 'permission_requested',
+                requestId: input.requestId,
+              });
+            }),
+        } satisfies SessionEventStore;
+      }
+      const resolveAgentLimit = (
+        draft: SessionEventDraft,
+      ): Promise<{ agentId: string; limitBytes: number } | undefined> =>
+        db
+          .query<{ agent_id: string }>('SELECT agent_id FROM sessions WHERE id = $1', [
+            draft.sessionId,
+          ])
+          .then((r) => {
+            const row = r.rows[0];
+            if (row === undefined) return undefined;
+            return { agentId: row.agent_id, limitBytes };
           });
-        }),
-    },
+      const isTurnEnded = (draft: SessionEventDraft): boolean => {
+        if (draft.type !== 'lifecycle') return false;
+        const payload = draft.payload;
+        if (payload === null || typeof payload !== 'object') return false;
+        if (!('state' in payload)) return false;
+        const state = (payload as { state: unknown }).state;
+        return state === 'turn_ended';
+      };
+      return {
+        append: async (draft) => {
+          const enforceLimit = await resolveAgentLimit(draft);
+          return appendSessionEventWithEffect(
+            db,
+            draft,
+            isTurnEnded(draft)
+              ? (client) =>
+                  insertChannelNotification(client, {
+                    sessionId: draft.sessionId,
+                    kind: 'turn_finished',
+                  })
+              : undefined,
+            enforceLimit === undefined ? undefined : { enforceLimit },
+          );
+        },
+        appendPermissionRequested: async (draft, input) => {
+          const enforceLimit = await resolveAgentLimit(draft);
+          return appendSessionEventWithEffect(
+            db,
+            draft,
+            async (client) => {
+              await insertPermissionRequest(client, input);
+              await insertChannelNotification(client, {
+                sessionId: input.sessionId,
+                kind: 'permission_requested',
+                requestId: input.requestId,
+              });
+            },
+            enforceLimit === undefined ? undefined : { enforceLimit },
+          );
+        },
+      } satisfies SessionEventStore;
+    })(),
     outboxStore: {
       listPendingSessions: (agentId) => listUndeliveredOutboxSessions(db, agentId),
       listUndelivered: (agentId, sessionId, limit, after) =>
@@ -140,11 +208,16 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
 /** #355 — the session API's store slice. The two `…WithOutbox` functions
  *  keep the exactly-once writes atomic (event + prompt command commit in one
  *  transaction; session row + `session_new` likewise). */
-export function bindSessionApiStores(db: TransactionalDb): SessionApiStores {
+export function bindSessionApiStores(
+  db: TransactionalDb,
+  options?: { sessionEventLimitBytes?: number },
+): SessionApiStores {
+  const limitBytes = options?.sessionEventLimitBytes ?? 0;
   return {
     create: (input, outbox) => createSessionWithOutbox(db, input, outbox),
     get: (agentId, sessionId) => getSessionForAgent(db, agentId, sessionId),
     list: (agentId, limit) => listSessionsForAgent(db, agentId, limit),
+    eventLimitForAgent: limitBytes <= 0 ? undefined : async (agentId) => ({ agentId, limitBytes }),
     appendEvent: (draft, outbox, effects, options) =>
       appendSessionEventWithOutbox(db, draft, outbox, effects, options),
     listEvents: (sessionId, afterSeq, limit) => listSessionEvents(db, sessionId, afterSeq, limit),

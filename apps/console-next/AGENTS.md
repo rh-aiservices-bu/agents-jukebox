@@ -48,9 +48,10 @@ The replacement rule is stricter where it matters:
   four enum values `theme`, `sidebarGrouping`, `terminalMode`, `dock`. Never
   a message, session title, file name or dock width (invariant 9).
 - **Wake on explicit action only.** A stopped agent starts on a Start click,
-  a Send (the backend's wake), or an explicit file drop/attach — the file
-  surfaces start it, wait for `running` plus the live session channel, then
-  upload. Rendering or re-opening a pane never starts anything.
+  the first composer focus/keystroke, choosing or creating a session, a Send
+  (the backend's wake), or an explicit file drop/attach — the file surfaces
+  start it, wait for `running` plus the live session channel, then upload.
+  Rendering or re-opening a page, pane or tab never starts anything (#587).
 - **Themes are data.** A theme changes tokens only; one shared layout. A
   third theme is a file under `public/themes/extra/` mounted from a
   ConfigMap — no rebuild.

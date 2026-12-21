@@ -404,6 +404,13 @@ _console_client_secret_values() {
     '      secretKey: client-secret'
 }
 
+# #627 — console.auth.allowedGroups. Empty = no line at all, so the values
+# file stays byte-identical to the pre-#627 render.
+_console_allowed_groups_values() {
+  [ -n "${CONSOLE_ALLOWED_GROUPS:-}" ] || return 0
+  printf '\n    allowedGroups: "%s"' "$CONSOLE_ALLOWED_GROUPS"
+}
+
 # #285 — the console's OIDC client id. Flag on: the dedicated confidential
 # web client (#255's D8(b) fallback), so the shared public
 # agents-jukebox-console client keeps the CLI device grant. Flag off: the
@@ -466,7 +473,7 @@ console:
   auth:
     issuer: "${issuer}"
     clientId: $(_console_auth_client_id)
-    publicUrl: "${PUBLIC_URL}"$(_console_client_secret_values)
+    publicUrl: "${PUBLIC_URL}"$(_console_client_secret_values)$(_console_allowed_groups_values)
 agentVolumes:
   storageClass: "${AGENT_VOLUME_STORAGE_CLASS}"
   accessMode: "${AGENT_VOLUME_ACCESS_MODE}"

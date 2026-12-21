@@ -25,6 +25,7 @@
 // `AgentCredential` no-value precedent, agents.ts:110).
 
 import type { Harness } from './index.js';
+import { hasControlChar } from './index.js';
 
 /** `providerName` is a gateway provider instance name: bounded text,
  *  not a pattern. */
@@ -64,6 +65,8 @@ export interface SharedProviderSummary {
    *  (`bindingRef` resolution tries them before `providerName`). Empty for a
    *  row registered before migration 041. */
   bindingRefs: string[];
+  /** #608 — who may attach; `everyone` (default) or `restricted` users/groups. */
+  accessRule: SharedProviderAccessRule;
 }
 
 export interface SharedProvider extends SharedProviderSummary {
@@ -80,6 +83,71 @@ export interface SharedVolumeSummary {
 export interface SharedVolume extends SharedVolumeSummary {
   createdBy: string;
   createdAt: string;
+}
+
+/** #608 — who may attach this shared provider. `everyone` (default) or a
+ *  `restricted` list of user subs and full Keycloak group paths. Groups are
+ *  compared as exact full paths, same as agent shares. */
+export type SharedProviderAccessRule =
+  | { kind: 'everyone' }
+  | { kind: 'restricted'; users: string[]; groups: string[] };
+
+export const SHARED_PROVIDER_ACCESS_RULE_KINDS = ['everyone', 'restricted'] as const;
+
+/** #608 — validate a raw accessRule value; never throws. `restricted` needs
+ *  ≥1 user or group, each bounded text without control chars; groups must be
+ *  full paths (`/…`). */
+export function isValidAccessRule(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (obj.kind === 'everyone') {
+    return Object.keys(obj).length === 1;
+  }
+  if (obj.kind === 'restricted') {
+    if (
+      !Object.keys(obj as Record<string, unknown>).every((k) =>
+        ['kind', 'users', 'groups'].includes(k),
+      )
+    )
+      return false;
+    const users = obj.users;
+    const groups = obj.groups;
+    if (!Array.isArray(users) || !Array.isArray(groups)) return false;
+    if (users.length === 0 && groups.length === 0) return false;
+    for (const entry of users) {
+      if (
+        typeof entry !== 'string' ||
+        entry.length === 0 ||
+        entry.length > SHARED_REGISTRY_TEXT_MAX_LENGTH ||
+        hasControlChar(entry)
+      )
+        return false;
+    }
+    for (const entry of groups) {
+      if (
+        typeof entry !== 'string' ||
+        entry.length === 0 ||
+        entry.length > SHARED_REGISTRY_TEXT_MAX_LENGTH ||
+        hasControlChar(entry)
+      )
+        return false;
+      if (!(entry as string).startsWith('/')) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/** #608 — normalize an accessRule after validation: trim + dedupe users/groups. */
+export function normalizeAccessRule(value: unknown): SharedProviderAccessRule | undefined {
+  if (!isValidAccessRule(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (obj.kind === 'everyone') return { kind: 'everyone' };
+  const raw = obj as { kind: 'restricted'; users: string[]; groups: string[] };
+  const users = [...new Set(raw.users.map((s) => s.trim()).filter((s) => s.length > 0))];
+  const groups = [...new Set(raw.groups.map((s) => s.trim()).filter((s) => s.length > 0))];
+  if (users.length === 0 && groups.length === 0) return undefined;
+  return { kind: 'restricted', users, groups };
 }
 
 /** `GET /api/admin/shared-volumes`: the row plus how many agents use it. */
@@ -120,6 +188,12 @@ export interface CreateSharedProviderRequest {
   /** #454 — optional logical binding names this registration answers (1–8,
    *  unique across the registry). */
   bindingRefs?: string[];
+  /** #608 — optional access rule; absent = everyone (existing rows migrate to everyone). */
+  accessRule?: SharedProviderAccessRule;
+}
+
+export interface UpdateSharedProviderRequest {
+  accessRule: SharedProviderAccessRule;
 }
 
 export interface CreateSharedVolumeRequest {

@@ -32,7 +32,7 @@
 // on the console app instance maps to exactly one event or an exemption.
 import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 
-/** One member per auditable unsafe route — 43 route-mapped events today;
+/** One member per auditable unsafe route — 44 route-mapped events today;
  *  `ROUTE_EVENTS` in `__tests__/audit-coverage.test.ts` maps each to exactly
  *  one route and the test asserts the sets are equal in both directions.
  *  TWO members have
@@ -51,6 +51,7 @@ export const AUDIT_EVENTS = {
   policyOverrideUpdate: 'policy-override.update',
   sharedProviderCreate: 'shared-provider.create',
   sharedProviderDelete: 'shared-provider.delete',
+  sharedProviderUpdate: 'shared-provider.update',
   sharedVolumeCreate: 'shared-volume.create',
   sharedVolumeDelete: 'shared-volume.delete',
   agentCreate: 'agent.create',

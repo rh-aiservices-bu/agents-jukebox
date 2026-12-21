@@ -57,6 +57,16 @@ unsafe requests. When a request carries both the session cookie and an
 ignored. With the two settings unset the bearer path is off: every
 `Authorization: Bearer` header is ignored, exactly as before.
 
+**Allowed groups (#627).** With `AUTH_ALLOWED_GROUPS` set, a session or bearer
+subject outside the allowed groups (and not an administrator) answers
+`403 group_required` on every non-public route, including `/api/auth/me`.
+Public routes (logout included) are unchanged. The `/apps` upgrade answers a
+raw 403 `group_required`. A browser navigation to `/apps/<id>` by a refused
+session is redirected to `/?auth_error=group_required`. Both consoles treat a
+mid-session `group_required` as the end of the session and show the refusal
+page. A refused sign-in also clears the browser's older session cookie. A
+session cookie without a `groups` array answers 401 `unauthenticated` (#632).
+
 **Telegram channel service credential (#390).** When the console is
 configured with `TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH` (chart
 `channels.telegram.enabled`), the Telegram bot authenticates with
@@ -211,10 +221,14 @@ admin_metadata_only` (#355).
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
 ("operable" per the ADR-011 amendment below): owner, shared and admin
 callers may all trigger them, recreate included.
-`POST /api/agents/:id/term/ticket` is also `requireOwner: false` (#81):
-opening a terminal is an operable action, not a management one. See the
-[ADR-011 amendment](adrs/ADR-011-users-ownership-sharing-admin.md) for
-why.
+**Since #581 the content boundary covers the terminal and the proxied
+app too.** A terminal is a shell in the sandbox and `/apps` proxies the
+harness UI — both are content, not operation. `POST
+/api/agents/:id/term/ticket` and `/apps/:agentId/*` (HTTP and websocket)
+answer a non-owner administrator `403 admin_metadata_only`, while the
+owner and every shared principal keep them. The [ADR-011
+amendment](adrs/ADR-011-users-ownership-sharing-admin.md) records why the #81
+"operable" reading stopped at the ticket.
 
 The kept-volume routes (#143) are NOT by-agent routes: `GET
 /api/kept-volumes` is caller-scoped (any session, the caller's own ledger
@@ -1216,7 +1230,7 @@ work happens in the session host; the backend only carries frames
 
 | Method and path | Query / body | Access | Success |
 |---|---|---|---|
-| `GET /api/agents/:id/save-points` | — | owner, shared, admin (metadata) | `200 { savePoints: [{ id, time, sessionId, turn, filesChanged, tags }], memory: { ready, lastErrorCode } }` |
+| `GET /api/agents/:id/save-points` | — | owner, shared; non-owner admin `403 admin_metadata_only` (#581: tags and file counts are content) | `200 { savePoints: [{ id, time, sessionId, turn, filesChanged, tags }], memory: { ready, lastErrorCode } }` |
 | `POST /api/agents/:id/save-points/:commit/revert` | — | owner only | `200 { commit, savePoint? }` (the new revert commit) |
 | `POST /api/agents/:id/save-points/:commit/tag` | `{ name }` | owner only | `200 { commit, tag }` |
 | `GET /api/agents/:id/memory-remote` | — | owner, shared | `200 MemoryRemote` |
@@ -1853,8 +1867,10 @@ and
 
 ### `POST /api/agents/:id/term/ticket`
 
-Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`
-(#81) — opening a terminal is an operable action, not a management one.
+Who: owner or a shared principal. `loadAgentForUser(req, id, { requireOwner: false })`
+(#81) lets a shared caller mint, but a **non-owner administrator is refused
+`403 admin_metadata_only`** before the runtime probe (#581: the terminal is
+content, and an administrator never reads content).
 
 Mints a single-use, 30 s ticket bound to this agent id and the caller's
 principal snapshot (`sub`, groups, admin flag at mint time), for the
@@ -2265,12 +2281,20 @@ without recomposing, so it does not re-check the admission (see
 Success: 200 `AgentSharedProvidersResponse` — a fresh read of attached +
 available, so the UI re-renders from the response.
 
+Every attach enforces the provider's `accessRule` (#608): `everyone` is
+open, `restricted` allows only listed users (by sub) or groups (exact
+full-path) and administrators (admin bypass); mismatch is
+`403 provider_access_denied`. Already-attached providers keep working —
+a rule change is not retroactive (matches the volume precedent); only
+new attaches are refused. Provisioning from an offering enforces the same
+rule.
+
 Errors (check order): 401; 403 `origin_mismatch`; 404 `agent_not_found`;
 403 `agent_owner_required`; 503 `shared_registry_unavailable`; 400
 `invalid_shared_providers`; 409 `agent_busy` (the lock wait); 404
 `agent_not_found` (the in-lock liveness re-check); 400
 `shared_provider_not_registered` / `shared_provider_harness_mismatch`;
-502 `shared_provider_env_check_unavailable` (the live env-var read runs
+403 `provider_access_denied` (ACL); 502 `shared_provider_env_check_unavailable` (the live env-var read runs
 before the conflict check — fail-closed, nothing written); 400
 `shared_provider_env_var_conflict`; 400 `console_host_reserved`; 409
 `shared_provider_rule_budget_exceeded`; 400
@@ -2804,7 +2828,12 @@ provider instance name — the registry key; ≤ 255 characters),
 `displayName` (≤ 63),
 `harness` (absent or null = any harness, else one of the fixed five),
 `hosts` (1..100 exact hostnames — `*.domain` wildcards refused;
-normalized and deduped) and `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128).
+normalized and deduped), `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128) and
+`accessRule` (#608 optional; `{kind:'everyone'}` or
+`{kind:'restricted', users:[...], groups:[...]}` — exact full-path group
+compare, same as agent shares; absent = `everyone` except when the
+profile is `github-https`, where absent defaults to restricted to the
+creator; admins always pass the ACL regardless of the list).
 
 The backend resolves the named provider instance on the gateway and
 validates against the profile that instance was created from: an
@@ -2847,6 +2876,20 @@ no matching platform profile); 400 `invalid_shared_provider` (a host
 that is not an endpoint host of the profile on port 443, or an env var
 its credentials do not carry); 409 `shared_provider_exists` (either
 unique constraint — provider name or display name); 500.
+
+### `PATCH /api/admin/shared-providers/:providerName` (#608)
+
+Who: administrator. Update who may attach this provider. Body
+`{ accessRule }` (`UpdateSharedProviderRequest`): `{kind:'everyone'}` or
+`{kind:'restricted', users:[...sub…], groups:[...'/full/path'…]}` — same
+validation as POST; `restricted` needs ≥1 user or group. Already-attached
+agents keep their provider (documented in `PUT /api/agents/:id/shared-providers`);
+only new attaches are refused.
+
+Audited `shared-provider.update` (provider - kind only).
+
+Success: 200 `SharedProvider`; 400 `invalid_shared_provider`; 404
+`shared_provider_not_found`; 500.
 
 ### `DELETE /api/admin/shared-providers/:providerName` (#92)
 
@@ -2934,9 +2977,10 @@ query. The session cookie is required (a document navigation — GET/HEAD with
 `Sec-Fetch-Mode: navigate`, or no such header with `Accept: text/html` —
 answers `302` to `/api/auth/login` instead of the 401 JSON); unsafe methods
 need the same Origin rule as `/api`; authorization is the agent matrix
-(owner/shared/admin served, a stranger gets `404 agent_not_found`, a
-malformed or empty id `404 route_not_found` on both legs — the HTTP and
-upgrade paths share one parser). Decisions, in order: the per-agent
+(owner and shared served; a **non-owner administrator gets `403
+admin_metadata_only`** — the proxied UI is content (#581); a stranger gets
+`404 agent_not_found`, a malformed or empty id `404 route_not_found` on both
+legs — the HTTP and upgrade paths share one parser). Decisions, in order: the per-agent
 in-flight cap is **reserved first** → `429 rate_limited`
 (`retry-after: 1`), so a cold burst cannot fan out the decision; then no
 exposure declared → `404 app_not_found`; the cached status sweep not

@@ -10,11 +10,14 @@ import type { FastifyInstance } from 'fastify';
 import { sha256CodeChallenge } from './oidc.js';
 import type { AuthDeps } from './plugin.js';
 import {
+  HOST_STATE_COOKIE,
   MAX_SESSION_TOKEN_BYTES,
+  mayUseConsole,
   rolesOf,
-  SESSION_COOKIE,
   STATE_COOKIE,
   STATE_TTL_SECONDS,
+  sessionCookieName,
+  stateCookieName,
 } from './session.js';
 
 function redirectToError(
@@ -85,11 +88,13 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
       return redirectToError(reply, config.publicUrl, 'idp_unavailable');
     }
 
-    reply.setCookie(STATE_COOKIE, state, {
+    // #634 — __Host- cookies require Path=/ (browsers reject __Host- with any
+    // other path); plain http keeps the narrower callback path.
+    reply.setCookie(stateCookieName(config.secureCookies), state, {
       httpOnly: true,
       secure: config.secureCookies,
       sameSite: 'lax',
-      path: '/api/auth/callback',
+      path: config.secureCookies ? '/' : '/api/auth/callback',
       maxAge: STATE_TTL_SECONDS,
     });
     return reply.redirect(authorizationUrl);
@@ -130,7 +135,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     },
     async (request, reply) => {
       const clearStateCookie = (): void => {
-        reply.clearCookie(STATE_COOKIE, { path: '/api/auth/callback' });
+        const name = stateCookieName(config.secureCookies);
+        const path = config.secureCookies ? '/' : '/api/auth/callback';
+        reply.clearCookie(name, { path, secure: config.secureCookies });
       };
       const fail = (code: AuthErrorCode): unknown => {
         clearStateCookie();
@@ -145,7 +152,13 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
         return fail('invalid_callback');
       }
 
-      const cookieState = request.cookies[STATE_COOKIE];
+      // #634 — accept either cookie name on read so a rolling deploy (old
+      // cookie, new code or vice versa) does not lock the user out; the
+      // next successful sign-in overwrites with the correct name.
+      const cookieState =
+        request.cookies[stateCookieName(config.secureCookies)] ??
+        request.cookies[STATE_COOKIE] ??
+        request.cookies[HOST_STATE_COOKIE];
       if (cookieState === undefined || !timingSafeStringEqual(cookieState, state)) {
         // Do NOT consume on mismatch — the real state (if any) remains
         // single-use for a legitimate retry.
@@ -214,6 +227,23 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
         );
       }
 
+      // #627 — refused before any users row or session is written. Count and
+      // code only: never a group name, the username or the sub.
+      if (!mayUseConsole(claims.groups, config)) {
+        request.log.warn(
+          { code: 'group_required', groupCount: claims.groups.length },
+          'sign-in refused: the account is in no allowed group',
+        );
+        // #632 — the browser's older session (possibly of the same person, from
+        // before they left the group) must not outlive the refusal. Same
+        // attributes as sign-out (POST /api/auth/logout below).
+        reply.clearCookie(sessionCookieName(config.secureCookies), {
+          path: '/',
+          secure: config.secureCookies,
+        });
+        return fail('group_required');
+      }
+
       try {
         await stores.upsertUser({
           sub: claims.sub,
@@ -237,7 +267,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
         return fail('session_too_large');
       }
 
-      reply.setCookie(SESSION_COOKIE, token, {
+      reply.setCookie(sessionCookieName(config.secureCookies), token, {
         httpOnly: true,
         secure: config.secureCookies,
         sameSite: 'lax',
@@ -277,7 +307,10 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
   );
 
   app.post('/api/auth/logout', async (_request, reply): Promise<LogoutResponse> => {
-    reply.clearCookie(SESSION_COOKIE, { path: '/' });
+    reply.clearCookie(sessionCookieName(config.secureCookies), {
+      path: '/',
+      secure: config.secureCookies,
+    });
     const endSessionUrl = await oidc.endSessionUrl(`${config.publicUrl}/`);
     const response: LogoutResponse = { status: 'success' };
     if (endSessionUrl !== undefined) {

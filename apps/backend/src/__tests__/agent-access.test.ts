@@ -6,6 +6,7 @@ import {
   AGENT_OWNER_REQUIRED,
   type AgentCaller,
   callerFromRequest,
+  contentDeniedFor,
   decideAgentAccess,
 } from '../agents/access.js';
 
@@ -41,6 +42,14 @@ function makeShare(overrides: Partial<AgentShare> = {}): AgentShare {
 function caller(overrides: Partial<AgentCaller> = {}): AgentCaller {
   return { sub: 'stranger-sub', groups: [], admin: false, ...overrides };
 }
+
+describe('contentDeniedFor (#581)', () => {
+  it('denies only the non-owner administrator role', () => {
+    expect(contentDeniedFor('admin')).toBe(true);
+    expect(contentDeniedFor('owner')).toBe(false);
+    expect(contentDeniedFor('shared')).toBe(false);
+  });
+});
 
 describe('decideAgentAccess', () => {
   for (const requireOwner of [false, true]) {

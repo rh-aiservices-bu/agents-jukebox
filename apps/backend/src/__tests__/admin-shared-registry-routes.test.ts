@@ -354,6 +354,7 @@ describe('GET /api/admin/shared-providers', () => {
     expect(rows.map((row) => row.displayName)).toEqual(['Aardvark shared', 'Claude shared']);
     const row = rows[1] as Record<string, unknown>;
     expect(Object.keys(row).sort()).toEqual([
+      'accessRule',
       'bindingRefs',
       'createdAt',
       'createdBy',

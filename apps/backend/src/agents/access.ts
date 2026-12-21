@@ -44,6 +44,15 @@ export const ADMIN_METADATA_ONLY: AgentErrorBody = agentError(
   'administrators can see session metadata only',
 );
 
+/** #581 — the content boundary's one spelling. A non-owner administrator is
+ *  metadata-only (#355), so every surface that exposes an agent's content —
+ *  the session API, the `/term` terminal and the `/apps` proxied UI — refuses
+ *  role `admin`. Operating routes (start/stop/recreate, config, credentials,
+ *  network decisions) keep `requireOwner: false`. */
+export function contentDeniedFor(role: AgentRole): boolean {
+  return role === 'admin';
+}
+
 /** #185 — the one route error handler: 4xx → the family's `invalidBody`,
  *  everything else → logged with the cause and answered as the fixed
  *  `internal` body (never the message).

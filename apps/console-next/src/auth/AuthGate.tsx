@@ -4,7 +4,7 @@
 import type { CurrentUserResponse } from '@agents-jukebox/shared';
 import { createContext, type ReactElement, type ReactNode, useContext } from 'react';
 import { SignIn } from './SignIn';
-import { type AuthNotice, useAuth } from './useAuth';
+import { useAuth } from './useAuth';
 
 export interface SessionUser {
   user: CurrentUserResponse;
@@ -38,15 +38,14 @@ export function AuthGate({ children }: AuthGateProps): ReactElement {
     );
   }
   if (auth.status === 'signed-out' || auth.user === null) {
-    const notice: AuthNotice | null =
-      auth.notice === 'auth_unavailable' ? 'auth_unavailable' : null;
     return (
       <SignIn
         authInfo={auth.authInfo}
-        notice={notice}
+        notice={auth.notice}
         popupBlocked={auth.popupBlocked}
         waiting={auth.waiting}
         onSignIn={auth.signIn}
+        onSignOut={() => void auth.signOut()}
       />
     );
   }

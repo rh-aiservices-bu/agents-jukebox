@@ -16,15 +16,23 @@ import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import {
+  ADMIN_METADATA_ONLY,
   AGENT_NOT_RUNNING,
   agentError,
+  contentDeniedFor,
   decideAgentAccess,
   type LoadAgentForUser,
 } from '../agents/access.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { isSameOrigin } from '../auth/origin.js';
-import { isAdmin, SESSION_COOKIE, type SessionClaims } from '../auth/session.js';
+import {
+  HOST_SESSION_COOKIE,
+  isAdmin,
+  mayUseConsole,
+  SESSION_COOKIE,
+  type SessionClaims,
+} from '../auth/session.js';
 import { APP_PROXY_DEFAULTS, type BackendConfig } from '../config.js';
 import { errorCode, type SandboxSummary } from '../gateway/client.js';
 import type { TermRevocation } from '../term/revocation.js';
@@ -71,6 +79,8 @@ export interface AppProxyDeps {
    *  `X-Forwarded-Proto`; the proxied app never sees the origin itself. */
   publicOrigin?: string;
   adminGroup: string | undefined;
+  /** #627 — `AUTH_ALLOWED_GROUPS`; absent = everyone the realm authenticates. */
+  allowedGroups?: readonly string[];
 }
 
 function appRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
@@ -151,6 +161,9 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
   }
 
   async function decideFor(agent: Agent): Promise<AppDecision> {
+    if (appProxy.enabled === false) {
+      return { kind: 'none' };
+    }
     const exposure = deps.appExposure;
     if (exposure === undefined) {
       return { kind: 'none' };
@@ -193,44 +206,49 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
     }
   }
 
-  async function proxyHttp(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+  async function proxyHttp(req: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
     const startedAt = process.hrtime.bigint();
     let agentId: string | undefined;
     let counted = false;
     try {
       await scope.authenticate(req, reply, { redirectTo: LOGIN_PATH });
-      if (reply.sent) return;
+      if (reply.sent) return reply;
       if (UNSAFE_METHODS[req.method] === true && !isSameOrigin(req, deps.allowedOrigin)) {
-        reply.code(403).send(ORIGIN_MISMATCH);
-        return;
+        return reply.code(403).send(ORIGIN_MISMATCH);
       }
       const target = upstreamTarget(req.raw.url ?? '');
       if (target === undefined || !AGENT_ID_PATTERN.test(target.agentId)) {
-        reply.code(404).send(ROUTE_NOT_FOUND);
-        return;
+        return reply.code(404).send(ROUTE_NOT_FOUND);
       }
       const lookup = await deps.loadAgentForUser(req, target.agentId, { requireOwner: false });
       if (!lookup.ok) {
-        reply.code(lookup.status).send(lookup.body);
-        return;
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      // #581 — the proxied harness UI is content; a non-owner administrator
+      // is metadata-only, like the session API and the terminal.
+      if (contentDeniedFor(lookup.role)) {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       agentId = lookup.agent.id;
+      if (appProxy.enabled === false) {
+        return reply.code(404).send(APP_NOT_FOUND);
+      }
       // Reserve BEFORE the exposure decision (released in `finally`): a cold
       // decision cache must not fan out one gateway resolution per concurrent
       // request — the cap is what bounds a client's concurrency, so it has to
       // precede the work it protects. The decision itself is single-flight.
       const inflight = inflightByAgent.get(agentId) ?? 0;
       if (inflight >= appProxy.maxInflightPerAgent) {
-        reply.header('retry-after', '1').code(429).send(RATE_LIMITED);
-        return;
+        return reply.header('retry-after', '1').code(429).send(RATE_LIMITED);
       }
       inflightByAgent.set(agentId, inflight + 1);
       counted = true;
       const decision = await decideFor(lookup.agent);
       if (decision.kind !== 'endpoint') {
         rejectDecision(reply, decision);
-        return;
+        return reply;
       }
+      // forwardHttp always answers: a 502/504, or a hijacked stream.
       await forwardHttp({
         req,
         reply,
@@ -240,8 +258,10 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         publicOrigin: deps.publicOrigin,
         config: deps.config,
       });
+      return reply;
     } catch (err) {
       appRouteErrorHandler(err as FastifyError, req, reply);
+      return reply;
     } finally {
       if (counted && agentId !== undefined) {
         const next = (inflightByAgent.get(agentId) ?? 1) - 1;
@@ -270,18 +290,24 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
   // It carries no agent data (a well-formed id redirects whether or not the
   // agent exists — no existence oracle), needs only the session, preserves
   // the raw query and never reflects an origin.
-  async function redirectToSlash(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+  async function redirectToSlash(req: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
     await scope.authenticate(req, reply, { redirectTo: LOGIN_PATH });
-    if (reply.sent) return;
+    if (reply.sent) return reply;
     const target = appsRedirectTarget(req.raw.url ?? '');
     if (target === undefined || !AGENT_ID_PATTERN.test(target.agentId)) {
-      reply.code(404).send(ROUTE_NOT_FOUND);
-      return;
+      return reply.code(404).send(ROUTE_NOT_FOUND);
     }
-    reply.header('location', `${APPS_PREFIX}/${target.rawId}/${target.search}`).code(308).send();
+    return reply
+      .header('location', `${APPS_PREFIX}/${target.rawId}/${target.search}`)
+      .code(308)
+      .send();
   }
 
   async function appUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    if (appProxy.enabled === false) {
+      rejectUpgrade(socket, 404, 'app_not_found');
+      return;
+    }
     // The reservation outlives the `try` so a failure after it is released
     // exactly once (a socket close covers the same case asynchronously).
     let releaseSlot: (() => void) | undefined;
@@ -289,7 +315,14 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
       // 1. Session cookie — a proxied third-party UI cannot mint a /term
       // ticket, so the upgrade authenticates with what a browser sends
       // automatically, verified with the REAL registered verify options.
-      const token = scope.parseCookie(req.headers.cookie ?? '')[SESSION_COOKIE];
+      // #634 — accept either cookie name on the upgrade so a rolling deploy
+      // does not break open WebSockets; the next sign-in overwrites with the
+      // correct name.
+      const parsedCookies = scope.parseCookie(req.headers.cookie ?? '') as Record<
+        string,
+        string | undefined
+      >;
+      const token = parsedCookies[SESSION_COOKIE] ?? parsedCookies[HOST_SESSION_COOKIE];
       if (typeof token !== 'string' || token === '') {
         rejectUpgrade(socket, 401, 'unauthenticated');
         return;
@@ -301,9 +334,20 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         rejectUpgrade(socket, 401, 'unauthenticated');
         return;
       }
-      const groups = Array.isArray(claims.groups) ? claims.groups : [];
+      // #632 — the same rule as `authenticate`: no `groups` array, no session.
+      if (!Array.isArray(claims.groups)) {
+        rejectUpgrade(socket, 401, 'unauthenticated');
+        return;
+      }
+      const groups = claims.groups;
       const admin =
         deps.adminGroup !== undefined && isAdmin(claims, { adminGroup: deps.adminGroup });
+      // #627 — the upgrade verifies the cookie itself (no `authenticate`), so it
+      // applies the same membership rule: a raw 403 before any lookup or dial.
+      if (!mayUseConsole(groups, deps)) {
+        rejectUpgrade(socket, 403, 'group_required');
+        return;
+      }
       // 2. The ONE parser both legs share (`prefix.ts`): the raw id keys the
       // cookie path and the upstream remainder, the decoded id keys the store
       // lookup, and a malformed id is the same 404 `route_not_found` the HTTP
@@ -338,6 +382,11 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         rejectUpgrade(socket, 404, 'agent_not_found');
         return;
       }
+      // #581 — same content boundary on the app socket.
+      if (contentDeniedFor(lookup.role)) {
+        rejectUpgrade(socket, 403, 'admin_metadata_only');
+        return;
+      }
       // The client may have reset during the await above.
       if (socket.destroyed || !socket.writable) {
         socket.destroy();
@@ -352,6 +401,8 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         rejectUpgrade(socket, 503, APP_LIMIT_REACHED.error.code);
         return;
       }
+      // #581 refuses a NON-OWNER admin above, so the admin exemption from
+      // the per-user bound now reaches only an admin who owns the agent.
       if (!principal.admin) {
         const subSet = socketsBySub.get(principal.sub);
         const subPending = pendingBySub.get(principal.sub) ?? 0;
