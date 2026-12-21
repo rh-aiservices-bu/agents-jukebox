@@ -89,6 +89,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   test now fails on the unsafe form). A refused sign-in also clears an older
   session cookie, and a session cookie without groups answers 401 instead
   of 500.
+- fix(auth): the console session cookie and the OAuth state cookie use the
+  `__Host-` prefix (`__Host-aj_session`, `__Host-aj_oauth_state`) with
+  `Path=/`, `Secure` and no `Domain` when the console is on https, so a
+  sibling application on the same parent domain cannot plant them (#634).
+  On plain http the plain names are kept (browsers reject `__Host-` without
+  `Secure`). The `/apps` reverse proxy never forwards any of these cookies
+  to an agent app and an app response cannot set them. Everyone must sign in
+  again after the upgrade. Browser proof is OWED until the dev cluster is
+  reachable.
 
 ### Fixed
 
