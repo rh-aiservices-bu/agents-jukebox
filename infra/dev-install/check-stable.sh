@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # check-stable.sh — verifies the STABLE instance after the owner installed
-# it (#400, M29 29.2). Runs the recipe's full `verify` step against that
+# it (#400/M39, separate cluster). Runs the recipe's full `verify` step against that
 # instance's params (console health/ready/login redirect, gateway OIDC, the
 # six provider profiles, and this instance's three suffixed OIDC clients),
 # then prints the live rows only a human can run.
@@ -60,9 +60,6 @@ main() {
   # make the params path absolute so no later step depends on the cwd.
   params_file="$(cd -- "$(dirname -- "$params_file")" && pwd)/$(basename -- "$params_file")"
   load_params "$params_file"
-  [ -n "${CLIENT_ID_SUFFIX:-}" ] ||
-    die "CLIENT_ID_SUFFIX must be non-empty for the stable instance (e.g. -stable)"
-
   "$SCRIPT_DIR/install.sh" -p "$params_file" verify
 
   # The recipe's `verify` covers the console/gateway surface; the three
@@ -80,13 +77,20 @@ Manual live rows (owner; quote the output in the gate ledger):
   0. Open the console Route and sign in via Keycloak SSO (the automated check
      only proves the /api/auth/login 302 to this realm); confirm
      GET /api/auth/me shows the admin role.
-  1. Create an agent in this instance, wait Ready, then run the sandbox
+  1. On the stable cluster — **before creating any other agent** — run the
+     cold-start rows of #613 (cold image pull / pre-pull DaemonSet #509 and
+     spike S23 rows E and F). These need nodes that have never pulled the
+     images, so this chance exists once.
+  2. Create an agent in this instance, wait Ready, then run the sandbox
      egress preflight (docs/architecture/deployment.md § Sandbox egress):
-     a `connect()` failure invalidates the row.
-  2. Upgrade/redeploy the DEVELOPMENT console (its own namespace) while the
-     stable agent runs: the stable agent must keep running and answering.
-  3. Ask the stable gateway for sandboxes and confirm it lists none of the
-     development instance's agents (and the reverse).
+     a connect() failure invalidates the row.
+  3. Isolation on a separate cluster is structural — the stable instance
+     uses nothing from the dev cluster (Keycloak, gateway, storage). Verify
+     by confirming the stable KUBECONFIG points at a different cluster than
+     the dev KUBECONFIG.
+  4. Run scripts/smoke-check.sh against the stable console (CONSOLE_URL,
+     KEYCLOAK_URL, TEST_PASSWORD from logs/credentials/dev-install/) — it
+     must pass 11/11 (egress preflight + OIDC + chat + terminal).
 ROWS
 }
 

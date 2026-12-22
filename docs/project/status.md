@@ -41,12 +41,19 @@ candidates). Order and dependencies: [`plans/phase-5.md`](plans/phase-5.md)
   2026-12-22 — egress `CONNECTED + POLICY_LOCAL`, OIDC session, chat reply
   and terminal stream. Evidence: `logs/status/smoke-2026-12-22.md`.
 - **No stable instance yet** (#400) — awaiting 0.10.1 deploy + #611/#612/#613.
+  Runbooks are ready: Keycloak (`docs/operations/stable-keycloak-runbook.md`),
+  backup/restore (`docs/operations/stable-backup-runbook.md`), and the
+  outstanding-rows ledger (`docs/operations/stable-live-rows.md`); the
+  stable install uses `infra/dev-install/params.stable.env.example` +
+  `stable-commands.sh` / `check-stable.sh` on a separate cluster (deployment
+  § Two instances — stable on its own cluster).
 
 ## Not proven live
 
-The single list is **#613**, with what each row needs. Two groups have
-their own issue: the token service (#615) and console-next (#546). A row
-without quoted output is owed, never passed.
+The single list is `docs/operations/stable-live-rows.md` (#613), with one
+line per check or written reason. Two groups have their own issue: the token
+service (#615) and console-next (#546). A row without quoted output is owed,
+never passed.
 
 ## Known limits
 

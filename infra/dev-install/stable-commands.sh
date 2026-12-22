@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # stable-commands.sh — prints, in order, the owner commands that install the
-# STABLE instance (#400, M29 29.2): the second, independent deployment on
-# the same cluster, in its own namespace with its own gateway, database,
-# Route and (suffixed) Keycloak clients.
+# STABLE instance (#400/M39): the separate-cluster deployment (own Keycloak,
+# own gateway, database and Route; 2026-12-16 decision). On its own cluster
+# the stable instance lives in its own realm, so CLIENT_ID_SUFFIX is now
+# optional (kept as -stable if you want it; empty is allowed).
 #
 # It never runs the commands and never talks to the cluster: params are
 # validated offline, then the exact `install.sh` invocations are printed.
@@ -54,11 +55,6 @@ main() {
   params_file="$(cd -- "$(dirname -- "$params_file")" && pwd)/$(basename -- "$params_file")"
   load_params "$params_file"
 
-  # The second instance must be distinguishable from the development one:
-  # without a suffix it would reconcile the dev instance's OIDC clients and
-  # redirect URIs in the shared realm.
-  [ -n "${CLIENT_ID_SUFFIX:-}" ] ||
-    die "CLIENT_ID_SUFFIX must be non-empty for the stable instance (e.g. -stable)"
   # A release tag alone can be re-pushed; the stable instance is pinned.
   [ -n "${CONSOLE_DIGEST:-}" ] ||
     die "CONSOLE_DIGEST must be set for the stable instance: use the console image digest of the release tag (never a branch build)"
@@ -66,29 +62,31 @@ main() {
   local repo
   repo=$(repo_root)
   cat <<CMDS
-# Stable instance (#400, M29 29.2)
+# Stable instance (#400/M39) — separate cluster, own Keycloak
+# (docs/operations/stable-keycloak-runbook.md must have been run first)
 # Namespace: ${NS}   OIDC clients: $(client_id_console) / $(client_id_console_web) / $(client_id_gateway)
 # Console image: ${CONSOLE_TAG}@${CONSOLE_DIGEST}
 #
 # Run from: ${repo}
-# The Agent Sandbox controller/CRD are SHARED with the development instance
-# and stay with the owner; this instance's cluster-scoped objects (its
-# console PVC-guard admission policy/binding and its gateway
-# ClusterRole/Binding) are namespace-suffixed and owner-managed. The steps
-# below intentionally omit 'controller'. The owner needs a cluster-admin
-# session (the gateway chart creates a ClusterRole/ClusterRoleBinding).
+# The Agent Sandbox controller/CRD are cluster-scoped and live on this
+# cluster — on the stable cluster they are not pre-installed; the `controller`
+# step installs them (idempotent). Cluster-scoped helper objects (PVC-guard
+# ValidatingAdmissionPolicy/Binding, gateway ClusterRole/Binding) are
+# namespace-suffixed and owner-managed. The owner needs a cluster-admin
+# session (controller + gateway create ClusterRole/Binding).
 
 cd "${repo}"
 
 # 0. Read-only preflight (tools, cluster access, storage classes, quota keys).
 ./infra/dev-install/install.sh -p "${params_file}" check
 
-# 1. Namespace, then the base (mTLS-only) gateway.
+# 1. Namespace and the Agent Sandbox controller, then the base (mTLS-only) gateway.
 ./infra/dev-install/install.sh -p "${params_file}" namespace
+./infra/dev-install/install.sh -p "${params_file}" controller
 ./infra/dev-install/install.sh -p "${params_file}" gateway
 
-# 2. Realm: creates/updates ONLY this instance's suffixed clients and their
-#    redirect URIs in the shared realm (the dev instance's are untouched).
+# 2. Realm: creates/updates the clients and redirect URIs in this
+#    cluster's own realm (docs/operations/stable-keycloak-runbook.md).
 ./infra/dev-install/install.sh -p "${params_file}" realm
 
 # 3. Relay the gateway client secret and enable gateway OIDC; then the

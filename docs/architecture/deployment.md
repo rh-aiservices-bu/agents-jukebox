@@ -2035,21 +2035,33 @@ Automated checks; the browser login and the checks
 [§ Fresh-namespace walk-through](#fresh-namespace-walk-through) lists
 stay manual.
 
-## Two instances on one cluster (#400, M29 29.2)
+## Two instances — stable on its own cluster (#400/M39, replaces "on one cluster" M29 29.2)
 
-The coding orchestra lives in a **stable instance**: a second, independent
-deployment on the same cluster, in its own namespace, with its own
-OpenShell gateway, PostgreSQL, Route and Keycloak clients. Work on the
-development instance (a console redeploy, a gateway chart upgrade, a broken
-namespace) must never reach it, and the stable instance runs a released tag
-with digest-pinned images, never a branch build.
+The **stable instance** is the release running on its **own cluster** with
+its **own Keycloak** — 2026-12-16 decision (own cluster + 0.10.1), which
+replaces the original "second instance on the same cluster, same realm"
+design. The orchestra's home (M29) will also live there eventually, but
+M39's job is to get 0.10.1 running there at all. Work on the development
+cluster (a console redeploy, a gateway upgrade, a broken namespace) can
+never reach a different cluster.
+
+> Historical note — the original 29.2 text described a second instance
+> on the same cluster behind a `CLIENT_ID_SUFFIX` in one shared realm.
+> The mechanism (`CLIENT_ID_SUFFIX`, the suffixed client ids and the
+> `included.client.audience` mapper) is still in the recipe and in
+> `params.stable.env.example`; on a single cluster it still works. The
+> 2026-12-16 decision chose separate clusters and separate realms instead,
+> so on the stable cluster the suffix is now optional (keep `-stable` for
+> continuity or leave it empty) and the `controller` step is required
+> (see install, below).
 
 **Owned by each instance** (its namespace): the console release
 (`agents-jukebox`) and its Deployment/Route/Secrets, the OpenShell gateway
 release (`openshell`) and its StatefulSet/Service, PostgreSQL and its PVC,
 the console and session Secrets, the storage `ResourceQuota`, the
-provider-profile settings, and the three OIDC clients it reconciles in the
-shared realm:
+provider-profile settings, and the three OIDC clients it reconciles in **its
+own realm** (own Keycloak — see `docs/operations/stable-keycloak-runbook.md`
+for the install that must happen first):
 
 | Client | Purpose |
 |---|---|
@@ -2057,61 +2069,73 @@ shared realm:
 | `agents-jukebox-console-web<SUFFIX>` | confidential console client (flag on) |
 | `agents-jukebox-gateway<SUFFIX>` | gateway resource-server client (audience + secret) |
 
-`CLIENT_ID_SUFFIX` (params file) is empty for the development instance and
-must be a distinct lowercase label starting with a dash (e.g. `-stable`)
-for a second instance. **One instance per suffix:** two namespaces that
-pick the same suffix share all three clients (the recipe cannot detect a
-reused suffix), and changing or clearing a suffix leaves the old clients
-and their service accounts in the realm — the recipe never deletes a
-client; remove them through the Keycloak admin API when retiring an
-instance. `realm` appends it to those three ids and to the
-gateway-audience mapper's `included.client.audience`, so the two instances
-never reconcile each other's clients or redirect URIs; `console`,
-`oidc-secret` and the gateway values derive the same ids. The shared
-`agents-jukebox-api*` clients, the client scopes, the groups
-(`agents-jukebox-admins`/`-users`) and the users stay common.
+On a shared realm `CLIENT_ID_SUFFIX` must be a distinct lowercase label
+starting with a dash (e.g. `-stable`) for the second instance; the recipe
+refuses ambiguity there. On separate clusters the suffix is optional —
+keep `-stable` or leave it empty; either way the realm is not shared,
+so no clash exists. Two namespaces on one cluster that pick the same
+suffix share all three clients (the recipe never deletes a client; remove
+them through the Keycloak admin API when retiring an instance).
 
-**Shared, and owner-owned:** the cluster and its nodes, the storage class,
-the Keycloak instance and realm, the RHOAI MaaS endpoint, the Agent Sandbox
-controller and its CRD (`agent-sandbox-system`), and therefore the
-cluster-wide sandbox controller upgrade. Four
-cluster-scoped objects are created per instance, all namespace-suffixed so
-two instances do not collide: the console chart's
-`ValidatingAdmissionPolicy` and its `Binding` (the console PVC guard,
-`<release>-<namespace>-console-pvc-guard…`) and the gateway chart's
-`ClusterRole`/`ClusterRoleBinding` (`…-node-reader-<namespace>`; the chart
-is pinned, its names were read from the pinned templates, not rendered
-here). They are cluster-wide and stay with the owner. Do **not** run `install.sh controller` for the stable
-instance: it is already installed and is not per-instance.
+**What is shared (same-cluster era) vs what is separate (now):**
+
+| Aspect | Same cluster (original 29.2) | Separate clusters (M39) |
+|---|---|---|
+| Keycloak / realm | One instance, one realm; clients suffixed by `CLIENT_ID_SUFFIX` | Each cluster has its own Keycloak and its own realm — see `stable-keycloak-runbook.md` |
+| Agent Sandbox controller + CRD | One cluster-scoped controller in `agent-sandbox-system`, owner-owned; stable never ran `controller` | Each cluster installs its own controller — stable **does** run `install.sh controller` |
+| Cluster-scoped helper objects (PVC-guard Policy/Binding, gateway ClusterRole/Binding) | Four per instance, namespace-suffixed, owner-managed | Same shape per cluster, but on different clusters — no naming collision |
+| Nodes, storage class | Shared | Independent per cluster (agent volumes are single-attach; shared CephFS only for admin shared volumes) |
 
 The console Route omits `spec.host`: the router assigns
 `https://agents-jukebox-<namespace>.<apps-domain>`, which is exactly the
 recipe's derived `PUBLIC_URL` and what the OIDC redirect URIs and the check
 use. Do not set a custom `PUBLIC_URL` host — the Route would not serve it.
-**Install (owner-run).** Copy `infra/dev-install/params.stable.env.example`
-to `logs/dev-install/<NS>.env`, fill the values, and pin `CONSOLE_DIGEST`
-to the release tag's console image digest. `stable-commands.sh -p <file>`
-prints the ordered `install.sh` invocations (it refuses without a suffix
-and a digest; it intentionally omits `controller`; the example sets
-`CONSOLE_ALLOWED_GROUPS=/agents-jukebox-users`, #627), and
-`check-stable.sh -p <file>` runs the recipe's `verify` against the
-instance — console health/ready, the login redirect to the realm, the
-gateway's OIDC log line, the six provider profiles, and the three
-suffixed clients — then prints the live rows only a human can run.
 
-**Storage.** Until #401 (29.3) lands, the stable instance still needs the
-current shared (RWX) class for agent volumes; it requires no snapshots.
-**Isolation caveat.** The two instances share the controller, the Keycloak
-realm and the cluster; a cluster-wide controller/CRD upgrade or a realm
-change is owner-run and affects both — announce it. Everything
-namespace-scoped (console/gateway release, database, Route, clients,
-secrets, quota) is independent.
+**Install (owner-run).** On the **stable cluster**:
+
+1. Deploy Keycloak per `docs/operations/stable-keycloak-runbook.md`.
+   The result must satisfy `install.sh check` — a `keycloak-initial-admin`
+   Secret in `KEYCLOAK_NAMESPACE` and a `KEYCLOAK_URL` reachable from the
+   shell and from the cluster.
+2. Copy `infra/dev-install/params.stable.env.example` to
+   `logs/dev-install/<NS>.env`, fill the values, and pin `CONSOLE_DIGEST`
+   to the release tag's console image digest (0.10.1, #610 — 0.10.0 is not
+   eligible because it lacks #581).
+3. `stable-commands.sh -p <file>` prints the ordered `install.sh`
+   invocations — on a separate cluster it **includes** `controller`
+   (see above) and refuses only a missing `CONSOLE_DIGEST`.
+4. `check-stable.sh -p <file>` runs the recipe's `verify` against the
+   instance — console health/ready, the login redirect to the realm, the
+   gateway's OIDC log line, the six provider profiles, and the three
+   (optionally suffixed) clients — then prints the live rows only a human
+   can run (see live rows, below).
+
+`params.stable.env.example` sets
+`CONSOLE_ALLOWED_GROUPS=/agents-jukebox-users` (#627).
+
+**Storage.** Stable agent volumes run on ordinary single-attach storage;
+PostgreSQL keeps its RWO class. No shared (RWX) class is needed; point
+`AGENT_VOLUME_STORAGE_CLASS` at a single-attach class. Admin shared volumes
+(`ReadWriteMany`) still need CephFS where offered.
+
+**Isolation.** With separate clusters, "work on dev must not reach stable
+(and vice versa)" is structural: each instance lives on a different cluster.
+The live-row check becomes: the stable instance uses nothing from the dev
+cluster (different `KUBECONFIG`, different Keycloak, different gateway and
+storage).
 
 **Live rows** (owner; a row without quoted output is owed, not passed):
-open the Route, sign in via SSO and confirm `/api/auth/me`; create an
-agent and run the egress preflight in the stable instance;
-redeploy the development console while a stable agent runs (it must keep
-running); confirm each gateway lists only its own sandbox's agents.
+
+1. On the stable cluster — **before creating any other agent** — run the
+   cold-start rows of #613 (cold image pull / pre-pull DaemonSet #509 and
+   spike S23 rows E and F). These need nodes that have never pulled the
+   images, so this chance exists once.
+2. Create an agent in the stable instance, wait Ready, then run the
+   sandbox egress preflight (`§ Sandbox egress`) — a `connect()` failure
+   invalidates the row.
+3. Run `scripts/smoke-check.sh` against the stable console (`CONSOLE_URL`,
+   `KEYCLOAK_URL`, `TEST_PASSWORD` from `logs/credentials/dev-install/`);
+   it must pass 11/11.
 
 ## Upgrading from a 0.3.x install
 
