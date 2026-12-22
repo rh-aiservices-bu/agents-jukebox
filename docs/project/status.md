@@ -4,7 +4,7 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-21, release 0.10.1 cut (M39 hardening).
+Updated: 2026-12-22, 0.10.1 on dev; realm fix merged (PR #674).
 
 ## Where we are
 
@@ -33,9 +33,13 @@ candidates). Order and dependencies: [`plans/phase-5.md`](plans/phase-5.md)
 
 ## Live state
 
-- **No dev cluster.** `aj-dev` (`apps.cluster-rx46t…`) is dead; a
-  replacement is provisioning. OpenShift 4.21, OpenShell 0.1.11, PostgreSQL 16
-  expected.
+- **aj-dev** (`apps.cluster-9szds…`, OpenShift 4.21, OpenShell 0.1.11)
+  is up: console `dev-bda206e@sha256:22c0d4b7…` (0.10.1, 47 migrations),
+  2 replicas (`ce65ea5b5`), Keycloak `agents-jukebox` with
+  `directAccessGrantsEnabled=true` on `agents-jukebox-console` (PR #674,
+  `a3c5157e`). Smoke `smoke-check` (hmbox, `5f2464b7…`) PASSED 11/11 on
+  2026-12-22 — egress `CONNECTED + POLICY_LOCAL`, OIDC session, chat reply
+  and terminal stream. Evidence: `logs/status/smoke-2026-12-22.md`.
 - **No stable instance yet** (#400) — awaiting 0.10.1 deploy + #611/#612/#613.
 
 ## Not proven live
