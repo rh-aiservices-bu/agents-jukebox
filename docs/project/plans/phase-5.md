@@ -773,7 +773,6 @@ through Jukebox); namespace-per-user tenancy and per-user sessions
 inside a shared agent; budgets and spend limits beyond metering, and a
 per-agent list of allowed models; storage snapshots, shared (RWX)
 volumes as a requirement, memory snapshots and density work; a companion
-Git server for team memory (a spike first); a user-facing "Connect
-GitHub" flow; Artie and a Record Store catalog page; a sandbox runtime
+Git server for team memory (a spike first); Artie and a Record Store catalog page; a sandbox runtime
 other than OpenShell; Kata as a default; the policy advisor's
 auto-approval mode.
