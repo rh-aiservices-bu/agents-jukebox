@@ -2124,7 +2124,8 @@ The live-row check becomes: the stable instance uses nothing from the dev
 cluster (different `KUBECONFIG`, different Keycloak, different gateway and
 storage).
 
-**Live rows** (owner; a row without quoted output is owed, not passed):
+**Live rows** (owner; a row without quoted output is owed, not passed —
+see `docs/operations/stable-live-rows.md` for the full #613 ledger):
 
 1. On the stable cluster — **before creating any other agent** — run the
    cold-start rows of #613 (cold image pull / pre-pull DaemonSet #509 and
