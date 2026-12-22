@@ -69,7 +69,7 @@ main() {
 #
 # Run from: ${repo}
 # The Agent Sandbox controller/CRD are cluster-scoped and live on this
-# cluster - on the stable cluster they are not pre-installed; the `controller`
+# cluster - on the stable cluster they are not pre-installed; the controller
 # step installs them (idempotent). Cluster-scoped helper objects (PVC-guard
 # ValidatingAdmissionPolicy/Binding, gateway ClusterRole/Binding) are
 # namespace-suffixed and owner-managed. The owner needs a cluster-admin
