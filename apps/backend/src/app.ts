@@ -131,6 +131,15 @@ import { createTermAttachments, type TermAttachments } from './term/attachments.
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
 import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
+import { randomUUID } from 'node:crypto';
+import type { GithubAccessReplyFrame, GithubAccessRequestFrame } from '@agents-jukebox/shared';
+import {
+  createGithubAccessSweeper,
+  registerGithubAccessRoutes,
+  registerGithubGrantsRoute,
+  type GithubAccessRouteDeps,
+  type GithubAccessSweeper,
+} from './github-access/index.js';
 import { registerUsageRoutes, type UsageRouteDeps } from './usage/index.js';
 
 export interface CreateAppOptions {
@@ -405,6 +414,27 @@ export interface CreateAppOptions {
     };
   };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
+  /** #638 — GitHub access on demand. Present = the connect flow + installations
+   *  read + the per-agent grants routes + the internal grants projection
+   *  register. Absent = the whole surface is off (the default for every
+   *  deployment that has no GitHub App configured). Production wires it
+   *  whenever config loads a GitHub App (index.ts); the enumeration app passes
+   *  a stub with no App to keep the audit table total. */
+  githubAccess?: Pick<
+    GithubAccessRouteDeps,
+    | 'store'
+    | 'publicUrl'
+    | 'pending'
+    | 'githubApp'
+    | 'oauthStateStore'
+    | 'oauthClient'
+    | 'notify'
+  > & {
+    /** #271 — the cluster-channel registry the sweeper pushes replies through
+     *  (cross-pod via the relay when the channel is elsewhere). Required in
+     *  production; absent = the sweeper pushes nothing. */
+    channels?: Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
+  };
   /** #388 — usage metering: present = GET /api/usage, GET /api/admin/usage and
    *  the internal POST /internal/usage/maas register. `ingestSecret` absent =
    *  the ingest route answers 404 (D2). Production always wires it (index.ts). */
@@ -898,6 +928,53 @@ export async function registerRoutes(
   // #353 — the channel needs the term/apps dispatcher's shared table and the
   // agent store. Registered after the term surface (order is irrelevant: the
   // dispatcher closes over the array and is installed once below).
+  // #638 (M43) — the waiting `git`/`gh` helper asks the console whether the
+  // agent may use `owner/repo`. The handler creates (or finds) the pending
+  // request and answers on the socket when delivery is already possible.
+  // The handler lives beside the channel wiring so it can close over the
+  // shared bound store (like the memory credential lookup).
+  const gh = options?.githubAccess;
+  const githubAccessHandler:
+    | ((
+        agentId: string,
+        frame: GithubAccessRequestFrame,
+      ) => Promise<GithubAccessReplyFrame>)
+    | undefined = gh === undefined
+    ? undefined
+    : async (agentId, frame) => {
+        const fullName = frame.repository.toLowerCase();
+        const outcome = await gh.store.snapshotAnswer({ agentId, repositoryFullName: fullName });
+        // Ensure a pending row exists (bounded by the deployment's cap; the
+        // helper blocks on it). Already-resolved rows are never reopened.
+        try {
+          await gh.store.getOrCreatePendingRequest({
+            id: randomUUID(),
+            agentId,
+            requestId: frame.requestId,
+            repositoryFullName: fullName,
+            expiresAt: new Date(Date.now() + gh.pending.waitSeconds * 1000),
+            pendingCap: gh.pending.maxPendingPerAgent,
+          });
+        } catch {
+          // At the per-agent pending cap: the helper has already been told
+          // how to stop retrying; surface not_possible so it can bail.
+          return { type: 'github_access_reply', requestId: frame.requestId, state: 'not_possible' };
+        }
+        let state: GithubAccessReplyFrame['state'] = outcome.outcome;
+        if (outcome.outcome === 'allowed') {
+          // A grant exists; the token service's delivery-done resolves the
+          // open row when it lands. The helper must wait — never answer
+          // allowed before a token is in the slot.
+          state = 'pending';
+        } else {
+          // Every other snapshot answer is terminal: resolve THIS open row
+          // (single-shot; idempotent). The waiting helper gets its terminal
+          // answer on the frame; the delivery-done route only ever moves
+          // rows that are still pending (all resolved rows are skipped).
+          await gh.store.resolvePendingRequest(agentId, frame.requestId, outcome.outcome);
+        }
+        return { type: 'github_access_reply', requestId: frame.requestId, state };
+      };
   if (options?.sessions !== undefined && options.agents !== undefined) {
     const agentStore = options.agents.store;
     registerSessionChannelRoutes({
@@ -925,6 +1002,7 @@ export async function registerRoutes(
       ...(options.agents.provisioning === undefined
         ? {}
         : { skills: options.agents.provisioning.offerings.skills }),
+      ...(githubAccessHandler === undefined ? {} : { githubAccess: githubAccessHandler }),
       setOfferingStartError: (agentId, error) => agentStore.setOfferingStartError(agentId, error),
       ...(sessionBus === undefined
         ? {}
@@ -1076,6 +1154,8 @@ export async function registerRoutes(
       // (a router-only test app).
       sessionChannel:
         options.auth === undefined ? undefined : { publicOrigin: options.auth.config.publicOrigin },
+      // #638 — githubApp on = GITHUB_TOKEN is reserved for the App's slot.
+      ...(options.githubAccess?.githubApp === undefined ? {} : { githubReserved: true }),
     });
     // #367 — from-offering provisioning and the setup status. Registered
     // beside the agent routes, sharing the one `loadAgentForUser`, ceiling,
@@ -1104,6 +1184,7 @@ export async function registerRoutes(
           options.auth === undefined
             ? undefined
             : { publicOrigin: options.auth.config.publicOrigin },
+        ...(options.githubAccess?.githubApp === undefined ? {} : { githubReserved: true }),
         offerings: options.agents.provisioning.offerings,
         requests: options.agents.provisioning.requests,
         ...(options.agents.skillInstalls === undefined
@@ -1223,6 +1304,69 @@ export async function registerRoutes(
   // console that serves no agent routes too); `usage` absent = no routes.
   if (options?.usage !== undefined) {
     registerUsageRoutes(app, options.usage);
+  }
+
+  // #638 — GitHub access (off by default; `githubAccess` present = register).
+  if (options?.githubAccess !== undefined) {
+    const gh = options.githubAccess;
+    const publicUrl = (options.auth?.config.publicUrl ?? '').replace(/\/+$/, '');
+    const sendGithubReply = (agentId: string, requestId: string, state: string): void => {
+      const registry = options.sessions?.registry ?? options.githubAccess?.channels;
+      if (registry === undefined) return;
+      try {
+        registry.send(agentId, { type: 'github_access_reply', requestId, state } as never);
+      } catch {
+        // The channel may have closed mid-resolution; the row is already resolved.
+      }
+    };
+    // The agent store is required for the per-agent grants' owner-or-admin
+    // check; without it (a DB-free app) the github routes still register but
+    // every agent-scoped route answers 404 — the pre-#638 posture.
+    const agentStore = options.agents?.store;
+    const loadAgentForUser =
+      agentStore === undefined
+        ? async () => ({
+            ok: false as const,
+            status: 404 as const,
+            body: { error: { code: 'not_found', message: 'agent not found' } },
+          })
+        : createAgentAccess({ store: agentStore, adminGroup: options.auth?.config.adminGroup });
+    registerGithubAccessRoutes(app, {
+      store: gh.store,
+      githubApp: gh.githubApp,
+      oauthStateStore: gh.oauthStateStore,
+      oauthClient: gh.oauthClient,
+      pending: gh.pending,
+      publicUrl: gh.publicUrl ?? publicUrl,
+      loadAgentForUser,
+      currentUserSub: (req) => (req.user?.sub !== undefined ? { sub: req.user.sub } : undefined),
+      adminGroup: options.auth?.config.adminGroup,
+      notify: sendGithubReply,
+    });
+    registerGithubGrantsRoute(app, {
+      store: gh.store,
+      issuer: options.auth?.config.issuer ?? '',
+      audience: options.auth?.config.delegatedAudience ?? '',
+      allowedClients: options.auth?.config.delegatedClients ?? [],
+      notify: sendGithubReply,
+      log: app.log,
+      configured: gh.githubApp !== undefined,
+    });
+    // The sweeper: bounded expiry of pending requests (deployment setting is
+    // the wait bound; requests past their deadline resolve as not_possible
+    // and the helper is answered). Cross-pod reply delivery goes through the
+    // cluster registry when wired.
+    const githubSweeper = createGithubAccessSweeper({
+      store: gh.store,
+      channels:
+        options.sessions?.registry ?? options.githubAccess?.channels ?? createChannelRegistry(),
+      log: app.log,
+      waitSeconds: gh.pending.waitSeconds,
+    });
+    githubSweeper.start();
+    app.addHook('onClose', async () => {
+      githubSweeper.stop();
+    });
   }
 
   // #87 — one `loadAgentForUser` instance, not a second (ADR-012 § Design 9):

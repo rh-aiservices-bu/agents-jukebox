@@ -32,6 +32,7 @@ import { createMemorySessions } from './sessions.js';
 import { createMemorySharedRegistryStore } from './shared-registry.js';
 import { createMemoryTelegramChannelStore } from './telegram-channel.js';
 import { createMemoryUsageStore } from './usage.js';
+import { createMemoryGithubAccessStore } from './github-access.js';
 
 // The gate is global today, so these routes never reach a handler — the
 // stub below is never actually called. It exists so EVERY route module is
@@ -96,6 +97,19 @@ export async function createEnumerationApp(deps?: {
     usage: {
       store: createMemoryUsageStore(),
       ingestSecret: 'test-usage-ingest-secret',
+    },
+    // #638 — the github access routes register so the audit inventory is
+    // total (`POST /internal/github-grants/resolve` is the named exemption);
+    // no App configured = connect flow 404s, the grants and internal routes
+    // register regardless.
+    githubAccess: {
+      store: createMemoryGithubAccessStore(),
+      publicUrl: TEST_PUBLIC_URL,
+      pending: {
+        waitSeconds: 120,
+        maxPendingPerAgent: 5,
+        pollMs: 2_000,
+      },
     },
     term: { gateway, config },
     agents: {

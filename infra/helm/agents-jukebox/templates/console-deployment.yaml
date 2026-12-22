@@ -1,3 +1,13 @@
+{{- $githubApp := .Values.console.auth.githubApp | default dict }}
+{{- $githubClientSecretName := $githubApp.clientSecretSecretName | default "" }}
+{{- $githubClientSecretKey := $githubApp.clientSecretSecretKey | default "client-secret" }}
+{{- $githubPending := $githubApp.pending | default dict }}
+{{- $githubMount := $githubApp.clientSecretMountPath | default "/etc/agents-jukebox-github-apps" }}
+{{- if $githubClientSecretName }}
+{{- if not ($githubApp.appId | default "") }}{{- fail "console.auth.githubApp.clientSecretSecretName is set but console.auth.githubApp.appId is empty: the feature requires appId/appSlug/clientId too" }}{{- end }}
+{{- if not ($githubApp.appSlug | default "") }}{{- fail "console.auth.githubApp.clientSecretSecretName is set but console.auth.githubApp.appSlug is empty: the install URL needs the slug" }}{{- end }}
+{{- if not ($githubApp.clientId | default "") }}{{- fail "console.auth.githubApp.clientSecretSecretName is set but console.auth.githubApp.clientId is empty: the OAuth round-trip needs the client id" }}{{- end }}
+{{- end }}
 {{- if .Values.backend }}
 {{- fail "values key backend.* was renamed to console.* (issue #72) — move the overlay keys under console:" }}
 {{- end }}
@@ -398,6 +408,24 @@ spec:
               value: {{ .Values.console.auth.sessionHours | quote }}
             - name: AUTH_SESSION_SECRET_PATH
               value: {{ .Values.console.auth.mountPath }}/session-secret
+            {{- if $githubClientSecretName }}
+            # #638 — the GitHub App's OAuth client secret: the mounted file
+            # PATH only (invariant 6; never the value, never env).
+            - name: GITHUB_ACCESS_APP_ID
+              value: {{ $githubApp.appId | quote }}
+            - name: GITHUB_ACCESS_APP_SLUG
+              value: {{ $githubApp.appSlug | quote }}
+            - name: GITHUB_ACCESS_CLIENT_ID
+              value: {{ $githubApp.clientId | quote }}
+            - name: GITHUB_ACCESS_CLIENT_SECRET_PATH
+              value: {{ printf "%s/%s" $githubMount $githubClientSecretKey | quote }}
+            - name: GITHUB_ACCESS_PENDING_WAIT_SECONDS
+              value: {{ $githubPending.waitSeconds | default 120 | int | quote }}
+            - name: GITHUB_ACCESS_PENDING_MAX_PER_AGENT
+              value: {{ $githubPending.maxPendingPerAgent | default 5 | int | quote }}
+            - name: GITHUB_ACCESS_PENDING_POLL_MS
+              value: {{ $githubPending.pollMs | default 2000 | int | quote }}
+            {{- end }}
             {{- if $usageSecret.secretName }}
             # #388 — the usage ingest bearer: the mounted file PATH only
             # (invariant 3/6; the Secret is mounted below).
@@ -542,6 +570,12 @@ spec:
               mountPath: {{ $usageMount | quote }}
               readOnly: true
             {{- end }}
+            {{- if $githubClientSecretName }}
+            # #638 — the GitHub App client secret, name-only mount (invariant 6).
+            - name: github-app-client
+              mountPath: {{ $githubMount | quote }}
+              readOnly: true
+            {{- end }}
             {{- if $ca.name }}
             - name: postgresql-ca
               mountPath: /etc/agents-jukebox-postgresql-ca
@@ -635,6 +669,17 @@ spec:
             items:
               - key: {{ $usageSecret.secretKey | quote }}
                 path: {{ $usageSecret.secretKey | quote }}
+        {{- end }}
+        {{- if $githubClientSecretName }}
+        # #638 — only the configured client-secret key is projected (the
+        # offering-token pattern).
+        - name: github-app-client
+          secret:
+            secretName: {{ $githubClientSecretName | quote }}
+            defaultMode: 0400
+            items:
+              - key: {{ $githubClientSecretKey | quote }}
+                path: {{ $githubClientSecretKey | quote }}
         {{- end }}
         {{- if $ca.name }}
         # #107 — the operator's private CA Secret, by name only (no material

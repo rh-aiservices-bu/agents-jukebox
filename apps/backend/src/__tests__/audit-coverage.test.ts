@@ -98,6 +98,12 @@ const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'POST /api/agents/:id/channels/telegram/claims/:claimId/deny': AUDIT_EVENTS.channelLinkDeny,
   'DELETE /api/agents/:id/channels/telegram/links/:linkId': AUDIT_EVENTS.channelUnlink,
   'POST /api/channels/telegram/service/link-claims': AUDIT_EVENTS.channelLinkClaim,
+  // #638 — the two grant writes and the service-credentialed delivery-done
+  // signal (ids + count only; the credential is not a user actor, but the
+  // line itself is the trail — no exemption needed).
+  'POST /api/agents/:id/github-grants': AUDIT_EVENTS.githubGrant,
+  'DELETE /api/agents/:id/github-grants/:repositoryId': AUDIT_EVENTS.githubGrantRemove,
+  'POST /internal/github-grants/resolve': AUDIT_EVENTS.githubResolve,
 };
 
 /** Every unsafe route registered on the console app instance (#113 widened
@@ -170,9 +176,9 @@ describe('#194 audit coverage', () => {
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('44 mapped + 7 exempt = 51 unsafe routes', async () => {
-    // 51 = 44 audited + 3 exemptions (logout, term ticket, #388 ingest)
-    //      + #113's four-row transport class
+  it('47 mapped + 7 exempt = 54 unsafe routes', async () => {
+    // 54 = 47 audited + 3 exemptions (logout, term ticket, #388 ingest)
+    //     + #113's four-row transport class
     // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
     // a route also disappeared. Each lane added its rows:
     // `POST /api/agents/from-offering` (#367, M25),
@@ -180,8 +186,8 @@ describe('#194 audit coverage', () => {
     // `POST /api/agents/:id/files` (#379, M27), #381's five save-point /
     // archive writes, #390's five Telegram channel routes and #608's PATCH ACL.
     const routes = await unsafeRoutes();
-    expect(routes).toHaveLength(51);
-    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(44);
+    expect(routes).toHaveLength(54);
+    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(47);
     expect(EXEMPT.size).toBe(7);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.

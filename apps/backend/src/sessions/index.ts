@@ -333,6 +333,9 @@ export {
   type SkillInstallStore,
 } from './channel.js';
 export {
+  bindGithubProviderStore,
+} from './github-provider-store.js';
+export {
   CHANNEL_PROVIDER_NAME_PATTERN,
   type ChannelAgent,
   type ChannelCredentialGateway,
@@ -342,6 +345,12 @@ export {
   channelSecretHash,
   type EnsureChannelCredentialDeps,
   ensureChannelCredential,
+  type EnsureGithubProviderDeps,
+  type GithubProviderStore,
+  ensureGithubProvider,
+  GITHUB_PROVIDER_NAME_PATTERN,
+  githubProviderName,
+  githubSentinel,
 } from './channel-credential.js';
 export {
   contentDisposition,

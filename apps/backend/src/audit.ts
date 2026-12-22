@@ -96,6 +96,17 @@ export const AUDIT_EVENTS = {
   channelLinkConfirm: 'channel.link_confirm',
   channelLinkDeny: 'channel.link_deny',
   channelUnlink: 'channel.unlink',
+  // #638 — GitHub access. Ids and codes only (invariant 3/9): never a
+  // repository name, a token, a user login or an App key. The connect flow's
+  // OAuth round-trip is a GET (not audited; a read of GitHub's own pages);
+  // the grant writes are the two auditable mutations (ADR-015: one line each).
+  githubGrant: 'github.grant',
+  githubGrantRemove: 'github.grant-remove',
+  // #638 — the delivery-done signal the token service posts after it wrote
+  // an installation token into the provider (ids only; system actor omitted
+  // — the internal route verifies the service credential and is exempt in
+  // the audit-coverage table).
+  githubResolve: 'github.resolve',
 } as const;
 
 export type AuditEvent = (typeof AUDIT_EVENTS)[keyof typeof AUDIT_EVENTS];

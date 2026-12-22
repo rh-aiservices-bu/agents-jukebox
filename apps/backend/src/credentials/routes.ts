@@ -105,6 +105,11 @@ export interface CredentialRouteDeps {
   // error. '' = no platform provider attached, so the collision check and
   // its profile read are skipped for that harness.
   platformProviders: Record<Harness, string>;
+  // #638 — the deployment configured a GitHub App: the agent carries the
+  // `aj-github-<agentId>` provider slot which injects GITHUB_TOKEN.
+  // Optional: absent (DB-free tests, a deployment with no App) = the name is
+  // not reserved.
+  githubReserved?: boolean;
   // #302 — the endpoint path a relayed credential's profile grants for one
   // harness, derived from the deployment's MaaS Anthropic base
   // (`relayEndpointPath`). Optional: absent = `/v1/**`, the pre-#302
@@ -186,7 +191,7 @@ const CREDENTIAL_ENV_CHECK_UNAVAILABLE: AgentErrorBody = agentError(
 type EnvVarConflictSource = TakenEnvVarSource;
 
 function credentialEnvVarConflict(envVar: string, source: EnvVarConflictSource): AgentErrorBody {
-  let message: string;
+  let message = `${envVar} is reserved or in use; choose a different environment variable name`;
   switch (source.kind) {
     case 'harness':
       message = `${envVar} is consumed by the ${source.harness} harness (x-api-key) and would override the platform provider's bearer token; choose a different environment variable name`;
@@ -199,6 +204,9 @@ function credentialEnvVarConflict(envVar: string, source: EnvVarConflictSource):
       break;
     case 'channel':
       message = `${envVar} is reserved by the console for this agent's session channel; choose a different environment variable name`;
+      break;
+    case 'github':
+      message = `${envVar} is reserved by the console for the GitHub access provider; choose a different environment variable name`;
       break;
     case 'credential':
       message = `${envVar} is already used by the agent credential ${source.credentialName}; choose a different environment variable name`;
@@ -243,6 +251,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     listSharedProviderEnvVars,
     adminGroup,
     afterCredentialCreated,
+    githubReserved,
   } = deps;
   // #176 — the same compiled-in default as the agent DELETE/config PUT
   // (`AgentRouteDeps.lockWaitMs` in agents/routes.ts); production wires
@@ -407,6 +416,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             liveProfiles: [],
             existingCredentials,
             channelReserved: false,
+            githubReserved: githubReserved,
             sharedProviders: [],
           });
           const rowConflict = rowTaken.get(fields.envVar);
@@ -447,6 +457,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             liveProfiles,
             existingCredentials: [],
             channelReserved,
+            githubReserved,
             sharedProviders,
           });
           const conflict = taken.get(fields.envVar);

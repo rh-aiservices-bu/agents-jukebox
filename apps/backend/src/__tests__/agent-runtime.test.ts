@@ -979,6 +979,11 @@ function makeGateway(overrides: Partial<AgentRuntimeGateway> = {}): AgentRuntime
     createProvider: vi.fn(async () => {}),
     deleteProvider: vi.fn(async () => {}),
     deleteProviderProfile: vi.fn(async () => {}),
+    // #638 (M43) — the github provider slot's facade surface.
+    getProvider: vi.fn(async () => {
+      throw new SdkError('not_found', 'no provider');
+    }),
+    updateProvider: vi.fn(async () => ({ mutationId: 'mutation-1', targets: 0 })),
     // #373 — the supervision step's one bounded exec.
     execStream: vi.fn(async function* () {
       yield { type: 'exit' as const, exitCode: 0 };

@@ -294,6 +294,9 @@ export interface AgentRouteDeps {
   // attach). Optional like the rest of the block: absent = pre-#354
   // composition. Production always wires it (app.ts from `options.auth`).
   sessionChannel?: { publicOrigin: string };
+  /** #638 — the deployment configured a GitHub App: the agent carries the
+   *  `aj-github-<agentId>` provider slot. Optional: absent = not reserved. */
+  githubReserved?: boolean;
 }
 
 // #212 — the gateway refused a create because a credentialed host sat in an
@@ -645,6 +648,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     skillInstalls,
     inspectSetup,
     onStarted,
+    githubReserved,
   } = deps;
   /** #368 r3 — true while any recorded offering skill lacks a confirmation
    *  row for the agent's current generation. A missing seam fails closed. */
@@ -2458,6 +2462,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                 listCredentialEnvVars,
                 store,
                 sessionChannel,
+                githubReserved,
                 caller: {
                   sub: req.user.sub,
                   groups: req.user.groups ?? [],

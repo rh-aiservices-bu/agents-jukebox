@@ -844,6 +844,9 @@ cannot lose the line; and the shared-providers PUT writes
 | `save_point.tag` | `POST /api/agents/:id/save-points/:commit/tag` | `agentId`, `commit` (12-char), `tag`, `outcome` |
 | `memory.remote.set` | `PUT /api/agents/:id/memory-remote` | `agentId`, `haveUrl`, `haveCredential`, `outcome` (never the URL) |
 | `memory.remote.push` | `POST /api/agents/:id/memory-remote/push` | `agentId`, `haveUrl`, `haveCredential`, `outcome` |
+| `github.grant` | `POST /api/agents/:id/github-grants` | `agentId`, `installationId`, `repositoryId` |
+| `github.grant-remove` | `DELETE /api/agents/:id/github-grants/:repositoryId` | `agentId`, `repositoryId` |
+| `github.resolve` | `POST /internal/github-grants/resolve` | `agentId`, `resolved` (count of open requests the delivery landed; never the repository name) |
 
 Seven unsafe routes are deliberately **not** audited (three route exemptions
 plus the four-row transport class of #113):
@@ -867,7 +870,7 @@ reasons or whole `Agent`/config objects — names, keys, ids, counts, booleans
 and outcomes only (`AuditValue` makes an object literal a compile error).
 `__tests__/audit-coverage.test.ts` asserts that every unsafe route
 registered on the console app instance maps to exactly one event or one
-exemption (38 + 7 = 45 today), so a new write route cannot ship silent.
+exemption (47 + 7 = 54 today), so a new write route cannot ship silent.
 `session.permission` has one documented non-route emitter: the permission
 timeout sweeper writes one line per expiry (`option: 'expired'`, no actor
 binding — the sweep has no actor). The reconciler (`reconciler/`, #372) is

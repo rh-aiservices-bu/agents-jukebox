@@ -88,6 +88,9 @@ export interface ProvisionRouteDeps {
     providerNames: readonly string[],
   ) => Promise<readonly { providerName: string; envVars: readonly string[] }[]>;
   sessionChannel?: { publicOrigin: string };
+  /** #638 — the deployment configured a GitHub App: the agent carries the
+   *  `aj-github-<agentId>` provider slot. Optional: absent = not reserved. */
+  githubReserved?: boolean;
   offerings: Pick<Offerings, 'config' | 'resolveOffering'>;
   requests: ProvisionRequestStore;
   /** #368 r4 — the offering-skill confirmations for the setup readiness and
@@ -342,6 +345,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     platformProviders,
     providerEnvVars,
     sessionChannel,
+    githubReserved,
     offerings,
     requests,
     provisionPollMs,
@@ -444,6 +448,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
                 listCredentialEnvVars,
                 store,
                 sessionChannel,
+                githubReserved,
                 caller: {
                   sub: caller.sub,
                   groups: caller.groups ?? [],
