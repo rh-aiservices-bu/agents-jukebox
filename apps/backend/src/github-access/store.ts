@@ -168,6 +168,40 @@ export interface GithubAccessStore {
  *  Queryable directly. The interface takes the narrower Queryable so the
  *  test fakes satisfy it without a pool. */
 export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
+  // #638 — hoisted so `snapshotAnswer` can call them without relying on
+  // `this` (the returned object literal has no lexical `this`).
+  async function listInstallations(): Promise<GithubInstallation[]> {
+    const result = await db.query<InstallationRow>(
+      'SELECT * FROM github_installations ORDER BY updated_at DESC',
+    );
+    return result.rows.map(toInstallation);
+  }
+  async function listInstallationRepositories(
+    installationId: string,
+  ): Promise<GithubInstallationRepository[]> {
+    if (!isGithubNumericId(installationId)) {
+      return [];
+    }
+    const result = await db.query<InstallationRepositoryRow>(
+      `SELECT installation_id, repository_id, full_name, private
+         FROM github_installation_repositories
+        WHERE installation_id = $1
+        ORDER BY full_name`,
+      [installationId],
+    );
+    return result.rows.map(toInstallationRepository);
+  }
+  async function listGrants(agentId: string): Promise<GithubRepoGrant[]> {
+    if (!AGENT_ID_PATTERN.test(agentId)) {
+      return [];
+    }
+    const result = await db.query<GrantRow>(
+      `SELECT * FROM github_repo_grants WHERE agent_id = $1
+       ORDER BY created_at, repository_id`,
+      [agentId],
+    );
+    return result.rows.map(toGrant);
+  }
   return {
     async upsertInstallation(input) {
       if (!isGithubNumericId(input.installationId) || !isGithubNumericId(input.accountId)) {
@@ -239,12 +273,7 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
         client?.release();
       }
     },
-    async listInstallations() {
-      const result = await db.query<InstallationRow>(
-        'SELECT * FROM github_installations ORDER BY updated_at DESC',
-      );
-      return result.rows.map(toInstallation);
-    },
+    listInstallations,
     async hasInstallationClaim(installationId, sub) {
       if (!isGithubNumericId(installationId) || typeof sub !== 'string' || sub.length === 0) {
         return false;
@@ -290,30 +319,8 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
       const row = result.rows[0];
       return row === undefined ? undefined : toInstallation(row);
     },
-    async listInstallationRepositories(installationId) {
-      if (!isGithubNumericId(installationId)) {
-        return [];
-      }
-      const result = await db.query<InstallationRepositoryRow>(
-        `SELECT installation_id, repository_id, full_name, private
-           FROM github_installation_repositories
-          WHERE installation_id = $1
-          ORDER BY full_name`,
-        [installationId],
-      );
-      return result.rows.map(toInstallationRepository);
-    },
-    async listGrants(agentId) {
-      if (!AGENT_ID_PATTERN.test(agentId)) {
-        return [];
-      }
-      const result = await db.query<GrantRow>(
-        `SELECT * FROM github_repo_grants WHERE agent_id = $1
-         ORDER BY created_at, repository_id`,
-        [agentId],
-      );
-      return result.rows.map(toGrant);
-    },
+    listInstallationRepositories,
+    listGrants,
     async addGrant(input) {
       if (
         !AGENT_ID_PATTERN.test(input.agentId) ||
@@ -452,12 +459,12 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
       if (!/^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/.test(fullName)) {
         return { outcome: 'not_possible' };
       }
-      const grants = await this.listGrants(input.agentId);
+      const grants = await listGrants(input.agentId);
       const grant = grants.find((row) => row.repositoryFullName === fullName);
       if (grant !== undefined) {
         return { outcome: 'allowed', installationId: grant.installationId };
       }
-      const installations = await this.listInstallations();
+      const installations = await listInstallations();
       if (installations.length === 0) {
         return { outcome: 'app_not_installed' };
       }
@@ -465,7 +472,7 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
         if (installation.repositorySelection === 'all') {
           return { outcome: 'needs_grant', installationId: installation.installationId };
         }
-        const repos = await this.listInstallationRepositories(installation.installationId);
+        const repos = await listInstallationRepositories(installation.installationId);
         if (repos.some((repo) => repo.fullName === fullName)) {
           return { outcome: 'needs_grant', installationId: installation.installationId };
         }

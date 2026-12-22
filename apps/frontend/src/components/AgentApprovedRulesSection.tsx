@@ -110,6 +110,8 @@ const SOURCE_LABELS: Record<EffectiveNetworkHost['sources'][number], string> = {
   advisor: 'policy advisor',
   // #514 — the owner's save-point remote (the push rule's host).
   'memory-remote': 'save-point push remote',
+  // #638 — the hosts the GitHub App composes for git/gh.
+  'github-access': 'GitHub access',
   // #354 — the console's own session-channel endpoint (not removable).
   platform: 'platform (console channel)',
 };
