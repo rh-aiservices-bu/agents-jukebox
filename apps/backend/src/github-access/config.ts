@@ -59,7 +59,9 @@ export function loadGithubAppConfig(
     throw new Error('GITHUB_ACCESS_APP_SLUG is not a valid App slug');
   }
   if (clientSecretPath.length === 0) {
-    throw new Error('GITHUB_ACCESS_CLIENT_SECRET_PATH is required when GITHUB_ACCESS_CLIENT_ID is set');
+    throw new Error(
+      'GITHUB_ACCESS_CLIENT_SECRET_PATH is required when GITHUB_ACCESS_CLIENT_ID is set',
+    );
   }
   return {
     app: { appId, appSlug, clientId, clientSecretPath },
@@ -88,4 +90,3 @@ export function loadGithubAppConfig(
     },
   };
 }
-

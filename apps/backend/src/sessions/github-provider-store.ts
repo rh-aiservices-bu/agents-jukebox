@@ -1,11 +1,6 @@
-// #638 (M43) — the bound `github_agent_provider` store (migration 050): one
-// row per agent ties generation to the sentinel's sha256, so a start reuses
-// the slot and a recreate rotates it. The VALUE is never stored or logged.
-import { createHash } from 'node:crypto';
-
+import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 import type { Queryable } from '../db/connection.js';
 import type { GithubProviderStore } from './channel-credential.js';
-import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 
 export function bindGithubProviderStore(db: Queryable): GithubProviderStore {
   return {

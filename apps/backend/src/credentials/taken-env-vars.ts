@@ -5,9 +5,9 @@
 // supplies the live profile list, the attached shared providers and the
 // credential rows it already holds.
 import {
+  GITHUB_TOKEN_ENV,
   HARNESS_CONSUMED_ENV,
   type Harness,
-  GITHUB_TOKEN_ENV,
   SESSION_CHANNEL_TOKEN_ENV,
 } from '@agents-jukebox/shared';
 

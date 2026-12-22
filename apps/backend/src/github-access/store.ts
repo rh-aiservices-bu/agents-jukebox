@@ -10,13 +10,17 @@ import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 
 import type { Queryable } from '../db/connection.js';
 import type {
+  GithubAccessOutcome,
   GithubInstallation,
   GithubInstallationRepository,
   GithubPendingRequest,
   GithubRepoGrant,
-  GithubAccessOutcome,
 } from './github.js';
-import { isGithubAccessOutcome, isGithubNumericId, GITHUB_REPOSITORY_PATH_PATTERN } from './github.js';
+import {
+  GITHUB_REPOSITORY_PATH_PATTERN,
+  isGithubAccessOutcome,
+  isGithubNumericId,
+} from './github.js';
 
 interface InstallationRow {
   installation_id: string;
@@ -120,9 +124,7 @@ export interface GithubAccessStore {
    *  transaction in production, separately by the memory store. */
   claimInstallation(installationId: string, sub: string): Promise<void>;
   getInstallation(installationId: string): Promise<GithubInstallation | undefined>;
-  listInstallationRepositories(
-    installationId: string,
-  ): Promise<GithubInstallationRepository[]>;
+  listInstallationRepositories(installationId: string): Promise<GithubInstallationRepository[]>;
   listGrants(agentId: string): Promise<GithubRepoGrant[]>;
   addGrant(input: {
     agentId: string;
@@ -247,10 +249,9 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
         const row = result.rows[0] as InstallationRow;
         // The snapshot: `all` needs no rows; `selected` is replaced wholesale
         // with the connect-time truth (deleting stale entries is the point).
-        await q.query(
-          'DELETE FROM github_installation_repositories WHERE installation_id = $1',
-          [input.installationId],
-        );
+        await q.query('DELETE FROM github_installation_repositories WHERE installation_id = $1', [
+          input.installationId,
+        ]);
         if (input.repositorySelection === 'selected' && input.repositories.length > 0) {
           const ids = input.repositories.map((repo) => repo.id);
           const names = input.repositories.map((repo) => repo.fullName.toLowerCase());

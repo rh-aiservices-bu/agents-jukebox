@@ -37,10 +37,6 @@ import {
   TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT,
 } from './channels/telegram/index.js';
 import {
-  bindGithubAccessStore,
-  loadGithubAppConfig,
-} from './github-access/index.js';
-import {
   DEFAULT_HARNESS_CATALOG,
   loadConfig,
   SESSION_CHANNEL_FRAME_RATE_DEFAULT,
@@ -96,6 +92,7 @@ import {
   setMemoryRemote,
 } from './db/stores/memory-remote-store.js';
 import { createGatewayClient } from './gateway/client.js';
+import { bindGithubAccessStore, loadGithubAppConfig } from './github-access/index.js';
 import { relayEndpointPath } from './launch/inference-env.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
 import { createOfferings } from './offerings/index.js';
@@ -345,9 +342,7 @@ async function run(): Promise<void> {
     memoryRemote: { get: (agentId: string) => memoryRemoteStore.get(agentId) },
     // #638 — the deployment's GitHub App (undefined = the feature is off and
     // no provider slot is composed).
-    ...(githubApp === undefined
-      ? {}
-      : { githubApp: githubApp.app, githubProviderStore }),
+    ...(githubApp === undefined ? {} : { githubApp: githubApp.app, githubProviderStore }),
     // #372 — the loop's wake signal (repointed after the loop is built).
     notify: () => reconcilerSignal(),
     // #148 — dereference the late-bound sink per call, never a captured

@@ -15,7 +15,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose';
 
 import { agentError } from '../agents/access.js';
-import { AUDIT_EVENTS, auditLog, type AuditLog } from '../audit.js';
+import { AUDIT_EVENTS, type AuditLog, auditLog } from '../audit.js';
 import type { GithubAccessStore } from './store.js';
 
 export const GITHUB_GRANTS_PATH = '/internal/github-grants';
@@ -147,7 +147,13 @@ export function registerGithubGrantsRoute(
   processor: GithubGrantsProcessor,
 ): void {
   const authorized = async (req: FastifyRequest): Promise<boolean> =>
-    verifyServiceBearer(req, processor.issuer, processor.audience, processor.allowedClients, processor.fetch);
+    verifyServiceBearer(
+      req,
+      processor.issuer,
+      processor.audience,
+      processor.allowedClients,
+      processor.fetch,
+    );
   app.get(
     '/internal/github-grants',
     {
@@ -190,7 +196,11 @@ export function registerGithubGrantsRoute(
       }
       let resolved = 0;
       for (const fullName of names) {
-        const rows = await processor.store.resolveMatchingOpenRequests(agentId, fullName, 'allowed');
+        const rows = await processor.store.resolveMatchingOpenRequests(
+          agentId,
+          fullName,
+          'allowed',
+        );
         resolved += rows.length;
         for (const row of rows) {
           processor.notify?.(agentId, row.requestId, 'allowed');

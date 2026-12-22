@@ -11,13 +11,8 @@
 // returned to the owner, never logged).
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 
-import {
-  agentError,
-  type LoadAgentForUser,
-  routeErrorHandlerFor,
-} from '../agents/access.js';
+import { agentError, type LoadAgentForUser, routeErrorHandlerFor } from '../agents/access.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
-import { loadGithubAppConfig } from './config.js';
 import {
   completeGithubSetup,
   createGithubAuthorizeUrl,
@@ -25,13 +20,10 @@ import {
   type GithubOauthStateStore,
 } from './auth-flow.js';
 import { createGithubOAuthClient } from './client.js';
-import {
-  GITHUB_REPOSITORY_PATH_PATTERN,
-  githubInstallUrl,
-  isGithubNumericId,
-} from './github.js';
-import type { GithubAccessStore, GithubInstallation } from './store.js';
+import type { loadGithubAppConfig } from './config.js';
 import type { GithubPendingSettings } from './github.js';
+import { GITHUB_REPOSITORY_PATH_PATTERN, githubInstallUrl, isGithubNumericId } from './github.js';
+import type { GithubAccessStore, GithubInstallation } from './store.js';
 
 const INVALID_BODY = agentError('invalid_body', 'request body must be a JSON object');
 const NOT_CONFIGURED = agentError(
@@ -88,7 +80,7 @@ export function registerGithubAccessRoutes(
     }
     if (lazyClient === undefined) {
       try {
-        lazyClient = createGithubOAuthClient(deps.githubApp!.app);
+        lazyClient = createGithubOAuthClient(deps.githubApp?.app);
       } catch {
         return undefined;
       }
@@ -107,11 +99,10 @@ export function registerGithubAccessRoutes(
     if (!configured || client === undefined) {
       return reply.code(404).send(NOT_CONFIGURED);
     }
-    const { redirectUrl } = await createGithubAuthorizeUrl(
-      oauthStateStore,
-      client,
-      { publicUrl: deps.publicUrl, sub: user.sub },
-    );
+    const { redirectUrl } = await createGithubAuthorizeUrl(oauthStateStore, client, {
+      publicUrl: deps.publicUrl,
+      sub: user.sub,
+    });
     return reply.code(200).send({ redirectUrl });
   });
 
@@ -120,7 +111,11 @@ export function registerGithubAccessRoutes(
     if (!configured || client === undefined) {
       return reply.code(404).send(NOT_CONFIGURED);
     }
-    const query = (req.query ?? {}) as { code?: unknown; state?: unknown; installation_id?: unknown };
+    const query = (req.query ?? {}) as {
+      code?: unknown;
+      state?: unknown;
+      installation_id?: unknown;
+    };
     const code = typeof query.code === 'string' ? query.code : undefined;
     const state = typeof query.state === 'string' ? query.state : undefined;
     const installationId =
@@ -132,16 +127,12 @@ export function registerGithubAccessRoutes(
       return reply.redirect(`${deps.publicUrl.replace(/\/+$/, '')}/?auth_error=invalid_callback`);
     }
     const sub = consumed.sub;
-    const result = await completeGithubSetup(
-      deps.store,
-      client,
-      {
-        code,
-        installationId,
-        sub,
-        publicUrl: deps.publicUrl,
-      },
-    );
+    const result = await completeGithubSetup(deps.store, client, {
+      code,
+      installationId,
+      sub,
+      publicUrl: deps.publicUrl,
+    });
     const redirect = (fragment: string): string =>
       `${deps.publicUrl.replace(/\/+$/, '')}/agents?github=${fragment}`;
     if (!result.ok) {
@@ -158,7 +149,7 @@ export function registerGithubAccessRoutes(
       return reply.code(401).send(UNAUTHENTICATED);
     }
     const installations = await deps.store.listInstallationsForUser(user.sub);
-    const installUrl = configured ? githubInstallUrl(deps.githubApp!.app.appSlug) : undefined;
+    const installUrl = configured ? githubInstallUrl(deps.githubApp?.app.appSlug) : undefined;
     return reply.code(200).send({
       configured: configured,
       installUrl: installUrl ?? null,
@@ -236,7 +227,9 @@ export function registerGithubAccessRoutes(
         installation.repositorySelection === 'all' ||
         repos.some((repo) => repo.repositoryId === repositoryId);
       if (!covered) {
-        return reply.code(400).send(agentError('not_in_installation', 'repository is not in this installation'));
+        return reply
+          .code(400)
+          .send(agentError('not_in_installation', 'repository is not in this installation'));
       }
       const grant = await deps.store.addGrant({
         agentId: req.params.id,

@@ -3,9 +3,8 @@
 // the token is dropped the moment the snapshot is recorded (invariant 3) and
 // is never stored, logged or returned to the caller.
 import { randomBytes } from 'node:crypto';
-
-import type { GithubAccessStore } from './store.js';
 import type { GithubOAuthClient } from './client.js';
+import type { GithubAccessStore } from './store.js';
 
 export const GITHUB_OAUTH_STATE_TTL_S = 600;
 
@@ -51,12 +50,10 @@ export function createGithubAuthorizeUrl(
 ): Promise<{ redirectUrl: string; state: string }> {
   const state = randomBytes(24).toString('base64url');
   const redirectUri = `${input.publicUrl.replace(/\/+$/, '')}/api/github/access/callback`;
-  return store
-    .save({ state, sub: input.sub, ttlSeconds: GITHUB_OAUTH_STATE_TTL_S })
-    .then(() => ({
-      redirectUrl: client.authorizationUrl({ state, redirectUri }),
-      state,
-    }));
+  return store.save({ state, sub: input.sub, ttlSeconds: GITHUB_OAUTH_STATE_TTL_S }).then(() => ({
+    redirectUrl: client.authorizationUrl({ state, redirectUri }),
+    state,
+  }));
 }
 
 /** Exchange the one-time code, prove ownership of the installation GitHub

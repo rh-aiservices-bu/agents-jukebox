@@ -2,7 +2,6 @@
 // the route-facing semantics: the pending cap is enforced at insert,
 // resolution is single-shot, cascades are simulated by the deleteGrant path.
 import type {
-  GithubAccessOutcome,
   GithubInstallation,
   GithubInstallationRepository,
   GithubPendingRequest,
@@ -100,7 +99,8 @@ export function createMemoryGithubAccessStore(): MemoryGithubAccessStore {
     async getOrCreatePendingRequest(input) {
       const at = Date.now();
       const openForAgent = pendings.filter(
-        (row) => row.agentId === input.agentId && row.resolution === null && row.expiresAt.getTime() > at,
+        (row) =>
+          row.agentId === input.agentId && row.resolution === null && row.expiresAt.getTime() > at,
       ).length;
       const existing = pendings.find(
         (row) => row.agentId === input.agentId && row.requestId === input.requestId,

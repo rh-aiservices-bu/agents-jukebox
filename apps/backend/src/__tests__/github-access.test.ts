@@ -1,38 +1,25 @@
-// #638 (M43) — route/store-level tests for the GitHub access surface:
-// the connect round-trip's ownership proof, grants (list/add/remove, owner-
-// or-admin, claim-gated), the pending-request lifecycle, the internal
-// grants projection and its delivery-done resolve endpoint. GitHub itself
-// is never called: the OAuth client is a fake; the service-bearer verify is
-// exercised with a local JWKS. No database (memory stores).
-import { generateKeyPairSync } from 'node:crypto';
-
-import { SignJWT, exportJWK } from 'jose';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import { verifyServiceBearer } from '../github-access/internal-grants.js';
-import { createGithubOAuthClient } from '../github-access/client.js';
-import {
-  TEST_PUBLIC_URL,
-  testAuthDeps,
-  withSession,
-} from './helpers/auth.js';
+import type { createGithubOAuthClient } from '../github-access/client.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
+  GROUP_MEMBER,
   NO_AGENT_LIMIT,
   OWNER,
-  seedAgentFixture,
   STRANGER,
-  GROUP_MEMBER,
+  seedAgentFixture,
 } from './helpers/agents.js';
-import { createMemoryQuotasStore } from './helpers/quotas.js';
+import { TEST_PUBLIC_URL, testAuthDeps, withSession } from './helpers/auth.js';
 import {
   createMemoryGithubAccessStore,
-  seedGithubInstallation,
   type MemoryGithubAccessStore,
+  seedGithubInstallation,
 } from './helpers/github-access.js';
+import { createMemoryQuotasStore } from './helpers/quotas.js';
+
 const APP_PENDING = { waitSeconds: 120, maxPendingPerAgent: 5, pollMs: 2_000 } as const;
 const APP_CONFIG = {
   // These fields are never used by the routes when `oauthClient` is injected.
@@ -48,9 +35,12 @@ const APP_CONFIG = {
 };
 
 function fakeOauthClient() {
-  const installations: Array<{ id: number; accountId: number; targetType: string; repositorySelection: 'all' | 'selected' }> = [
-    { id: 555, accountId: 999, targetType: 'Organization', repositorySelection: 'selected' },
-  ];
+  const installations: Array<{
+    id: number;
+    accountId: number;
+    targetType: string;
+    repositorySelection: 'all' | 'selected';
+  }> = [{ id: 555, accountId: 999, targetType: 'Organization', repositorySelection: 'selected' }];
   const repos: Record<number, Array<{ id: number; fullName: string; private: boolean }>> = {
     555: [
       { id: 42, fullName: 'acme/infra', private: true },
@@ -71,7 +61,7 @@ function fakeOauthClient() {
   };
 }
 
-function capturedLogEvents() {
+function _capturedLogEvents() {
   const lines: Array<Record<string, unknown>> = [];
   return {
     lines,
@@ -134,7 +124,10 @@ describe('#638 — connect flow: ownership proof records only visible installati
     expect(state.length).toBeGreaterThan(10);
 
     // 2) Complete: GitHub answers with the installation id for a visible install.
-    const complete = await withSession(app, OWNER)({
+    const complete = await withSession(
+      app,
+      OWNER,
+    )({
       method: 'GET',
       url: `/api/github/access/callback?code=oauth-code&state=${encodeURIComponent(state)}&installation_id=555`,
     });
@@ -154,10 +147,16 @@ describe('#638 — connect flow: ownership proof records only visible installati
     const oauthClient = fakeOauthClient();
     (oauthClient.listUserInstallations as ReturnType<typeof vi.fn>).mockResolvedValueOnce([]);
     const { app } = await buildApp({ store, oauthClient });
-    const begin = await withSession(app, OWNER)({ method: 'GET', url: '/api/github/access/connect' });
+    const begin = await withSession(
+      app,
+      OWNER,
+    )({ method: 'GET', url: '/api/github/access/connect' });
     const redirectUrl = (begin.json() as { redirectUrl: string }).redirectUrl;
     const state = new URL(redirectUrl).searchParams.get('state') ?? '';
-    const complete = await withSession(app, OWNER)({
+    const complete = await withSession(
+      app,
+      OWNER,
+    )({
       method: 'GET',
       url: `/api/github/access/callback?code=oauth-code&state=${encodeURIComponent(state)}&installation_id=555`,
     });
@@ -188,7 +187,7 @@ describe('#638 — grants: list/add/remove, owner-or-admin, claim-gated', () => 
   }
 
   it('owner can add and remove a grant; audit line carries ids only', async () => {
-    const { app, store, agentA } = await setup();
+    const { app, agentA } = await setup();
     const inject = withSession(app, OWNER);
     const add = await inject({
       method: 'POST',
@@ -205,7 +204,9 @@ describe('#638 — grants: list/add/remove, owner-or-admin, claim-gated', () => 
       url: `/api/agents/${agentA.id}/github-grants/42`,
     });
     expect(del.statusCode).toBe(200);
-    expect((await inject({ method: 'GET', url: `/api/agents/${agentA.id}/github-grants` })).json()).toEqual({ grants: [] });
+    expect(
+      (await inject({ method: 'GET', url: `/api/agents/${agentA.id}/github-grants` })).json(),
+    ).toEqual({ grants: [] });
     void body;
     await app.close();
   });
@@ -265,7 +266,7 @@ describe('#638 — pending requests and internal grants projection', () => {
       recordedBy: OWNER.sub,
     });
     const { app, agentA } = await buildApp({ store });
-    const inject = withSession(app, OWNER);
+    const _inject = withSession(app, OWNER);
 
     // Simulate the helper's request: the store enforces the cap at insert.
     const expiresAt = new Date(Date.now() + 60_000);

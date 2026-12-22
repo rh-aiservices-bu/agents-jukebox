@@ -79,8 +79,7 @@ export function createGithubOAuthClient(
   ref: GitHubAppRef,
   deps?: { fetch?: GithubFetchLike; readClientSecret?: (path: string) => string },
 ): GithubOAuthClient {
-  const fetchImpl: GithubFetchLike =
-    deps?.fetch ?? ((url, init) => globalThis.fetch(url, init));
+  const fetchImpl: GithubFetchLike = deps?.fetch ?? ((url, init) => globalThis.fetch(url, init));
   const oauthBase = ref.oauthBaseUrl ?? DEFAULT_OAUTH_BASE;
   const apiBase = ref.apiBaseUrl ?? DEFAULT_API_BASE;
   const readSecret = deps?.readClientSecret ?? defaultReadClientSecret;
@@ -116,7 +115,10 @@ export function createGithubOAuthClient(
       try {
         res = await timedFetch(`${oauthBase}/login/oauth/access_token`, {
           method: 'POST',
-          headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+          headers: {
+            'content-type': 'application/x-www-form-urlencoded',
+            accept: 'application/json',
+          },
           body,
         });
       } catch (err) {
@@ -145,10 +147,9 @@ export function createGithubOAuthClient(
       for (;;) {
         let res: Response;
         try {
-          res = await timedFetch(
-            `${apiBase}/user/installations?per_page=100&page=${page}`,
-            { headers: apiHeaders(accessToken) },
-          );
+          res = await timedFetch(`${apiBase}/user/installations?per_page=100&page=${page}`, {
+            headers: apiHeaders(accessToken),
+          });
         } catch (err) {
           throw new GithubAccessError(
             isTimeoutError(err) ? 'github_timeout' : 'github_unreachable',

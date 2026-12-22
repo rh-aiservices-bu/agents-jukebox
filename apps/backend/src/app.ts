@@ -1,6 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import type {
   Agent,
   AgentSetupResponse,
+  GithubAccessReplyFrame,
+  GithubAccessRequestFrame,
   Harness,
   MemoryRemote,
   SessionFrame,
@@ -86,6 +89,12 @@ import {
 import { getSessionEvent, maxSessionEventSeq } from './db/stores/session-event-store.js';
 import { listOutboxAgents } from './db/stores/session-outbox-store.js';
 import type { GatewayClient } from './gateway/client.js';
+import {
+  createGithubAccessSweeper,
+  type GithubAccessRouteDeps,
+  registerGithubAccessRoutes,
+  registerGithubGrantsRoute,
+} from './github-access/index.js';
 import type { Offerings } from './offerings/index.js';
 import type { ProvisionRequestStore } from './offerings/provision.js';
 import {
@@ -131,15 +140,6 @@ import { createTermAttachments, type TermAttachments } from './term/attachments.
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
 import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
-import { randomUUID } from 'node:crypto';
-import type { GithubAccessReplyFrame, GithubAccessRequestFrame } from '@agents-jukebox/shared';
-import {
-  createGithubAccessSweeper,
-  registerGithubAccessRoutes,
-  registerGithubGrantsRoute,
-  type GithubAccessRouteDeps,
-  type GithubAccessSweeper,
-} from './github-access/index.js';
 import { registerUsageRoutes, type UsageRouteDeps } from './usage/index.js';
 
 export interface CreateAppOptions {
@@ -422,13 +422,7 @@ export interface CreateAppOptions {
    *  a stub with no App to keep the audit table total. */
   githubAccess?: Pick<
     GithubAccessRouteDeps,
-    | 'store'
-    | 'publicUrl'
-    | 'pending'
-    | 'githubApp'
-    | 'oauthStateStore'
-    | 'oauthClient'
-    | 'notify'
+    'store' | 'publicUrl' | 'pending' | 'githubApp' | 'oauthStateStore' | 'oauthClient' | 'notify'
   > & {
     /** #271 — the cluster-channel registry the sweeper pushes replies through
      *  (cross-pod via the relay when the channel is elsewhere). Required in
@@ -935,46 +929,48 @@ export async function registerRoutes(
   // shared bound store (like the memory credential lookup).
   const gh = options?.githubAccess;
   const githubAccessHandler:
-    | ((
-        agentId: string,
-        frame: GithubAccessRequestFrame,
-      ) => Promise<GithubAccessReplyFrame>)
-    | undefined = gh === undefined
-    ? undefined
-    : async (agentId, frame) => {
-        const fullName = frame.repository.toLowerCase();
-        const outcome = await gh.store.snapshotAnswer({ agentId, repositoryFullName: fullName });
-        // Ensure a pending row exists (bounded by the deployment's cap; the
-        // helper blocks on it). Already-resolved rows are never reopened.
-        try {
-          await gh.store.getOrCreatePendingRequest({
-            id: randomUUID(),
-            agentId,
-            requestId: frame.requestId,
-            repositoryFullName: fullName,
-            expiresAt: new Date(Date.now() + gh.pending.waitSeconds * 1000),
-            pendingCap: gh.pending.maxPendingPerAgent,
-          });
-        } catch {
-          // At the per-agent pending cap: the helper has already been told
-          // how to stop retrying; surface not_possible so it can bail.
-          return { type: 'github_access_reply', requestId: frame.requestId, state: 'not_possible' };
-        }
-        let state: GithubAccessReplyFrame['state'] = outcome.outcome;
-        if (outcome.outcome === 'allowed') {
-          // A grant exists; the token service's delivery-done resolves the
-          // open row when it lands. The helper must wait — never answer
-          // allowed before a token is in the slot.
-          state = 'pending';
-        } else {
-          // Every other snapshot answer is terminal: resolve THIS open row
-          // (single-shot; idempotent). The waiting helper gets its terminal
-          // answer on the frame; the delivery-done route only ever moves
-          // rows that are still pending (all resolved rows are skipped).
-          await gh.store.resolvePendingRequest(agentId, frame.requestId, outcome.outcome);
-        }
-        return { type: 'github_access_reply', requestId: frame.requestId, state };
-      };
+    | ((agentId: string, frame: GithubAccessRequestFrame) => Promise<GithubAccessReplyFrame>)
+    | undefined =
+    gh === undefined
+      ? undefined
+      : async (agentId, frame) => {
+          const fullName = frame.repository.toLowerCase();
+          const outcome = await gh.store.snapshotAnswer({ agentId, repositoryFullName: fullName });
+          // Ensure a pending row exists (bounded by the deployment's cap; the
+          // helper blocks on it). Already-resolved rows are never reopened.
+          try {
+            await gh.store.getOrCreatePendingRequest({
+              id: randomUUID(),
+              agentId,
+              requestId: frame.requestId,
+              repositoryFullName: fullName,
+              expiresAt: new Date(Date.now() + gh.pending.waitSeconds * 1000),
+              pendingCap: gh.pending.maxPendingPerAgent,
+            });
+          } catch {
+            // At the per-agent pending cap: the helper has already been told
+            // how to stop retrying; surface not_possible so it can bail.
+            return {
+              type: 'github_access_reply',
+              requestId: frame.requestId,
+              state: 'not_possible',
+            };
+          }
+          let state: GithubAccessReplyFrame['state'] = outcome.outcome;
+          if (outcome.outcome === 'allowed') {
+            // A grant exists; the token service's delivery-done resolves the
+            // open row when it lands. The helper must wait — never answer
+            // allowed before a token is in the slot.
+            state = 'pending';
+          } else {
+            // Every other snapshot answer is terminal: resolve THIS open row
+            // (single-shot; idempotent). The waiting helper gets its terminal
+            // answer on the frame; the delivery-done route only ever moves
+            // rows that are still pending (all resolved rows are skipped).
+            await gh.store.resolvePendingRequest(agentId, frame.requestId, outcome.outcome);
+          }
+          return { type: 'github_access_reply', requestId: frame.requestId, state };
+        };
   if (options?.sessions !== undefined && options.agents !== undefined) {
     const agentStore = options.agents.store;
     registerSessionChannelRoutes({

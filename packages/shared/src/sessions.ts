@@ -995,8 +995,7 @@ function isGithubRepository(value: unknown): value is string {
 
 function isGithubAccessResolution(value: unknown): value is GithubAccessResolution {
   return (
-    typeof value === 'string' &&
-    (GITHUB_ACCESS_RESOLUTIONS as readonly string[]).includes(value)
+    typeof value === 'string' && (GITHUB_ACCESS_RESOLUTIONS as readonly string[]).includes(value)
   );
 }
 

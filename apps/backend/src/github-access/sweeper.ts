@@ -7,9 +7,8 @@
 // whose installation has not recorded it yet. One tick resolves at most once
 // per open request; a failed tick is logged with a code, never with a name.
 import type { FastifyBaseLogger } from 'fastify';
-
-import type { GithubAccessStore } from './store.js';
 import type { ChannelSender } from '../sessions/permissions.js';
+import type { GithubAccessStore } from './store.js';
 
 export const GITHUB_SWEEP_BATCH = 64;
 
@@ -42,22 +41,22 @@ export function createGithubAccessSweeper(deps: {
       let resolved = 0;
       for (const request of open) {
         if (request.expiresAt.getTime() <= Date.now()) {
-          const row = await store.resolvePendingRequest(request.agentId, request.requestId, 'not_possible');
+          const row = await store.resolvePendingRequest(
+            request.agentId,
+            request.requestId,
+            'not_possible',
+          );
           if (row !== undefined) {
             resolved += 1;
             flushReply(channels, log, request.agentId, request.requestId, 'not_possible');
           }
-          continue;
         }
         // A grant write (or install connect) resolves open requests
         // synchronously; this sweep only expires stale ones.
       }
       return resolved;
     } catch (err) {
-      log.warn(
-        { code: (err as NodeJS.ErrnoException).code ?? null },
-        'github access sweep failed',
-      );
+      log.warn({ code: (err as NodeJS.ErrnoException).code ?? null }, 'github access sweep failed');
       return 0;
     } finally {
       ticking = false;

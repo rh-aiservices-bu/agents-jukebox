@@ -127,7 +127,7 @@ export const GITHUB_PENDING_DEFAULTS: GithubPendingSettings = {
 };
 
 const NUMERIC_ID = /^[1-9][0-9]{0,19}$/;
-const APP_ID = NUMERIC_ID;
+const _APP_ID = NUMERIC_ID;
 
 export function isGithubNumericId(value: string): boolean {
   return NUMERIC_ID.test(value);

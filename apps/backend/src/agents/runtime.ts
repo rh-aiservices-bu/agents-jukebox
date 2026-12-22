@@ -80,8 +80,8 @@ import {
   type ChannelKeyStore,
   ensureChannelCredential,
   ensureGithubProvider,
-  githubProviderName as githubProviderNameFor,
   type GithubProviderStore,
+  githubProviderName as githubProviderNameFor,
 } from '../sessions/index.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY, type AgentVolumes } from './volumes.js';
@@ -1553,9 +1553,7 @@ export function createAgentRuntime(deps: {
       requestId,
       ...(serviceExposure !== undefined ? { serviceExposure } : {}),
       ...(session !== undefined ? { session } : {}),
-      ...(githubProvider === undefined
-        ? {}
-        : { github: { providerName: githubProvider } }),
+      ...(githubProvider === undefined ? {} : { github: { providerName: githubProvider } }),
       hostStart,
     });
     // Recreate deletes the old sandbox then calls createSandbox(fresh) — the

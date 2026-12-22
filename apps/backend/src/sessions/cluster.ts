@@ -190,7 +190,6 @@ export function createClusterRegistry(
       if (!RELAYABLE_FRAME_TYPES.has(frame.type)) return false;
       relay.enqueue(agentId, frame);
       return true;
-
     },
     sendAsync(agentId, frame) {
       // File chunks: the transfer's backpressure needs this pod's flush, so

@@ -24,6 +24,7 @@ import {
 } from './agents.js';
 import { TEST_ADMIN_GROUP, TEST_PUBLIC_URL, type TestAuthDeps, testAuthDeps } from './auth.js';
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './credentials.js';
+import { createMemoryGithubAccessStore } from './github-access.js';
 import { createFakeHarnessProfileRefresh, createMemoryHarnessStore } from './harnesses.js';
 import { createMemoryNetworkPolicyStore } from './network-policy.js';
 import { createFakePolicyPush } from './policy-push.js';
@@ -32,7 +33,6 @@ import { createMemorySessions } from './sessions.js';
 import { createMemorySharedRegistryStore } from './shared-registry.js';
 import { createMemoryTelegramChannelStore } from './telegram-channel.js';
 import { createMemoryUsageStore } from './usage.js';
-import { createMemoryGithubAccessStore } from './github-access.js';
 
 // The gate is global today, so these routes never reach a handler — the
 // stub below is never actually called. It exists so EVERY route module is

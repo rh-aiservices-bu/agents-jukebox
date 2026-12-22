@@ -333,9 +333,6 @@ export {
   type SkillInstallStore,
 } from './channel.js';
 export {
-  bindGithubProviderStore,
-} from './github-provider-store.js';
-export {
   CHANNEL_PROVIDER_NAME_PATTERN,
   type ChannelAgent,
   type ChannelCredentialGateway,
@@ -344,11 +341,11 @@ export {
   channelProviderProfile,
   channelSecretHash,
   type EnsureChannelCredentialDeps,
-  ensureChannelCredential,
   type EnsureGithubProviderDeps,
-  type GithubProviderStore,
+  ensureChannelCredential,
   ensureGithubProvider,
   GITHUB_PROVIDER_NAME_PATTERN,
+  type GithubProviderStore,
   githubProviderName,
   githubSentinel,
 } from './channel-credential.js';
@@ -382,6 +379,7 @@ export {
   type UploadHandle,
   uploadedFileNote,
 } from './files.js';
+export { bindGithubProviderStore } from './github-provider-store.js';
 export {
   createMemoryBroker,
   type MemoryBroker,
