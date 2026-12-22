@@ -29,13 +29,13 @@ import type { ChannelRegistry } from './registry.js';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The frames the relay may carry cross-pod: one-way, no credential, no
- *  reply expectation, and safe for every host generation. Only `revoked` so
- *  far. Everything else stays local — a request/reply op (`file_list`) needs
- *  the waiter and the channel on the same pod, `memory_push` can carry the
- *  relayed credential VALUE (never persisted, invariant 3), and
- *  `memory_remote_set` closes a host built before #381 (channel.ts), so it
- *  is sent only by the pod that saw the host declare `memory`. */
-const RELAYABLE_FRAME_TYPES = new Set(['revoked']);
+ *  reply expectation, and safe for every host generation. `revoked` closes
+ *  sessions; `github_access_reply` (M43 #638) answers a waiting credential
+ *  helper with a terminal outcome word or `pending` — ids only, never a
+ *  token (invariant 3), and exactly once per request. Everything else stays
+ *  local — a request/reply op (`file_list`) needs the waiter and the channel
+ *  on the same pod, `memory_push` can carry the relayed credential VALUE. */
+const RELAYABLE_FRAME_TYPES = new Set(['revoked', 'github_access_reply']);
 
 export type ChannelNotice = { kind: 'drain'; agentId: string } | { kind: 'frame'; agentId: string };
 
@@ -185,9 +185,12 @@ export function createClusterRegistry(
     send(agentId, frame) {
       if (inner.has(agentId)) return inner.send(agentId, frame);
       // Never persist a frame that carries a credential value (invariant 3).
+      // `github_access_reply` is ids + a fixed word: safe for the relay; a
+      // waiting helper never holds a token.
       if (!RELAYABLE_FRAME_TYPES.has(frame.type)) return false;
       relay.enqueue(agentId, frame);
       return true;
+
     },
     sendAsync(agentId, frame) {
       // File chunks: the transfer's backpressure needs this pod's flush, so

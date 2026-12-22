@@ -90,7 +90,7 @@ interface PermissionLog {
   warn(obj: Record<string, unknown>, msg: string): void;
 }
 
-type ChannelSender = Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
+export type ChannelSender = Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
 
 function failure<S extends 400 | 404 | 409>(
   status: S,

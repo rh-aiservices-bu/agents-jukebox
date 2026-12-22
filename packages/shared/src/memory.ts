@@ -165,6 +165,25 @@ export const MEMORY_PUSH_BINARIES = [
   '/usr/libexec/git-core/git-remote-https',
 ] as const;
 
+/** #638 (M43) — the two hosts the GitHub access path composes rules for:
+ *  git over HTTPS to github.com and the App-installation-token leg against
+ *  api.github.com. Both are fixed; the App lives at api.github.com (or the
+ *  deployment's apiBaseUrl, which never widens rule composition). */
+export const GITHUB_ACCESS_HOSTS = ['github.com', 'api.github.com'] as const;
+
+/** #638 — the egress executables a waiting `git push`/`gh`/`git clone` need
+ *  on github.com and api.github.com: the git transport helpers and the GitHub
+ *  CLI (gh opens the connection itself; its path is the image's). */
+export const GITHUB_ACCESS_BINARIES = [
+  '/usr/bin/git',
+  '/usr/libexec/git-core/git-remote-http',
+  '/usr/libexec/git-core/git-remote-https',
+  '/usr/bin/gh',
+  '/usr/local/bin/gh',
+  '/usr/bin/curl',
+  '/usr/local/bin/curl',
+] as const;
+
 /** #514 — the push endpoint a memory remote names: an http(s) URL's host and
  *  port (443/80 default). An `ssh`/scp remote composes no rule: the relayed
  *  value is HTTP basic auth only (the host refuses a credential for a

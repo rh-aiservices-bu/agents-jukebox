@@ -39,6 +39,10 @@ export const SESSION_EVENT_TYPES = [
   'file',
   'usage',
   'lifecycle',
+  // #638 (M43) — the GitHub access request the session host relayed. NOT a
+  // conversation kind: it carries the repository name and a fixed outcome
+  // word; it is the card's live signal. Invariant 9: nothing more.
+  'github',
 ] as const;
 export type SessionEventType = (typeof SESSION_EVENT_TYPES)[number];
 
@@ -226,6 +230,16 @@ export interface SessionUsageEvent extends SessionEventBase {
   payload: { inputTokens?: number; outputTokens?: number; totalTokens?: number; model?: string };
 }
 
+export interface SessionGithubEvent extends SessionEventBase {
+  type: 'github';
+  payload: {
+    requestId: string;
+    /** Lowercase `owner/repo`. */
+    repository: string;
+    state: 'pending' | GithubAccessResolution;
+  };
+}
+
 export interface SessionLifecycleEvent extends SessionEventBase {
   type: 'lifecycle';
   payload: {
@@ -257,7 +271,8 @@ export type SessionEvent =
   | SessionStatusEvent
   | SessionFileEvent
   | SessionUsageEvent
-  | SessionLifecycleEvent;
+  | SessionLifecycleEvent
+  | SessionGithubEvent;
 
 type WithoutSeq<E> = E extends SessionEvent ? Omit<E, 'seq'> : never;
 /** What the writer sends: everything but the console-assigned `seq`. */
@@ -405,6 +420,12 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
         isOptionalNumber(payload.outputTokens) &&
         isOptionalNumber(payload.totalTokens) &&
         isOptionalString(payload.model)
+      );
+    case 'github':
+      return (
+        isNonEmptyString(payload.requestId) &&
+        isGithubRepository(payload.repository) &&
+        (payload.state === 'pending' || isGithubAccessResolution(payload.state))
       );
     case 'lifecycle':
       return (
@@ -745,6 +766,21 @@ export const GITHUB_ACCESS_RESOLUTIONS = [
   'waiting_for_org_owner',
   'not_possible',
 ] as const;
+
+/** #638 — the env var under which the sandbox supervisor injects the
+ *  GitHub provider placeholder; the console NEVER sets it in the composed
+ *  spec (the profile's `env_vars` declares it, like `JUKEBOX_CHANNEL_TOKEN`).
+ *  The image-side helper reads exactly this name; its VALUE in the sandbox
+ *  is the `openshell:resolve:env:<name>` placeholder the egress proxy
+ *  substitutes at github.com/api.github.com (S18 pattern). One name for App
+ *  and PAT modes. Non-secret: a placeholder is not a value (invariant 3). */
+export const GITHUB_TOKEN_ENV = 'GITHUB_TOKEN';
+
+/** #638 — one non-secret env fact composeAgentEnvironment writes when the
+ *  deployment configures a GitHub App: `app` (an installation token will
+ *  be minted by the token service) or `pat` (a relayed PAT, #641). The
+ *  harness hook reads it to decide co-author attribution. */
+export const JUKEBOX_GITHUB_AUTH_ENV = 'JUKEBOX_GITHUB_AUTH';
 export type GithubAccessResolution = (typeof GITHUB_ACCESS_RESOLUTIONS)[number];
 /** Host → console: the sandbox's credential helper asks whether this agent
  *  may use `owner/repo`. Names the repository and nothing else (invariant 9);
@@ -1280,8 +1316,17 @@ export const SESSION_ENV_NAMES = {
   harnessKey: 'JUKEBOX_HARNESS',
 } as const;
 
+/** #638 — the deterministic name of the per-agent GitHub provider slot.
+ *  `aj-github-<agentId>`. The composed sentinel credential is non-functional;
+ *  #637's token service and #641's PAT relay replace only the value. */
+export const githubAccessProviderName = (agentId: string): string => `aj-github-${agentId}`;
+export const GITHUB_ACCESS_PROVIDER_PATTERN = /^aj-github-[0-9a-f-]{36}$/;
+
 /** The provider-injected placeholder key; never set by the composer. */
 export const SESSION_CHANNEL_TOKEN_ENV = 'JUKEBOX_CHANNEL_TOKEN';
+/** The OpenShell profile the GitHub provider slot uses (and the token
+ *  service mints under). Non-secret. */
+export const OPENSHELL_GITHUB_PROFILE_ID = 'github-https';
 export const OPENSHELL_ENV_PLACEHOLDER_PREFIX = 'openshell:resolve:env:';
 
 /** #373 — the durable `agent_runtime.last_error` code of the session-host
