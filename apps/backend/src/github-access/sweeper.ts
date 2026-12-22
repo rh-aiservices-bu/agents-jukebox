@@ -37,22 +37,18 @@ export function createGithubAccessSweeper(deps: {
     if (ticking) return 0;
     ticking = true;
     try {
-      const open = (await store.listAllOpenPendingRequests()).slice(0, GITHUB_SWEEP_BATCH);
+      const expired = await store.listExpiredPendingRequests(GITHUB_SWEEP_BATCH);
       let resolved = 0;
-      for (const request of open) {
-        if (request.expiresAt.getTime() <= Date.now()) {
-          const row = await store.resolvePendingRequest(
-            request.agentId,
-            request.requestId,
-            'not_possible',
-          );
-          if (row !== undefined) {
-            resolved += 1;
-            flushReply(channels, log, request.agentId, request.requestId, 'not_possible');
-          }
+      for (const request of expired) {
+        const row = await store.resolvePendingRequest(
+          request.agentId,
+          request.requestId,
+          'not_possible',
+        );
+        if (row !== undefined) {
+          resolved += 1;
+          flushReply(channels, log, request.agentId, request.requestId, 'not_possible');
         }
-        // A grant write (or install connect) resolves open requests
-        // synchronously; this sweep only expires stale ones.
       }
       return resolved;
     } catch (err) {

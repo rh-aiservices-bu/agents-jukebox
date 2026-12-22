@@ -287,5 +287,23 @@ describe('#638 — pending requests and internal grants projection', () => {
     const resolved = await store.resolveMatchingOpenRequests(agentA.id, 'acme/infra', 'allowed');
     expect(resolved).toHaveLength(1);
     expect(await store.countOpenPendingRequests(agentA.id)).toBe(0);
+
+    // The sweeper's expired list: an open row whose deadline already passed
+    // is not visible in `listAllOpenPendingRequests` (the open list filters
+    // them out), but IS picked up for expiry.
+    const past = new Date(Date.now() - 60_000);
+    await store.getOrCreatePendingRequest({
+      id: '22222222-2222-4222-8222-222222222222',
+      agentId: agentA.id,
+      requestId: 'r2',
+      repositoryFullName: 'acme/infra',
+      expiresAt: past,
+      pendingCap: 5,
+    });
+    expect(await store.listAllOpenPendingRequests()).toHaveLength(0);
+    const expired = await store.listExpiredPendingRequests(64);
+    expect(expired.map((r) => r.requestId)).toEqual(['r2']);
+    const resolvedRow = await store.resolvePendingRequest(agentA.id, 'r2', 'not_possible');
+    expect(resolvedRow?.resolution).toBe('not_possible');
   });
 });

@@ -161,6 +161,12 @@ export function createMemoryGithubAccessStore(): MemoryGithubAccessStore {
       const at = Date.now();
       return pendings.filter((row) => row.resolution === null && row.expiresAt.getTime() > at);
     },
+    async listExpiredPendingRequests(limit) {
+      const at = Date.now();
+      return pendings
+        .filter((row) => row.resolution === null && row.expiresAt.getTime() <= at)
+        .slice(0, limit);
+    },
     async countOpenPendingRequests(agentId) {
       const at = Date.now();
       return pendings.filter(

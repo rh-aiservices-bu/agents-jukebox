@@ -166,6 +166,9 @@ export interface GithubAccessStore {
   ): Promise<GithubPendingRequest[]>;
   listOpenPendingRequests(agentId: string): Promise<GithubPendingRequest[]>;
   listAllOpenPendingRequests(): Promise<GithubPendingRequest[]>;
+  /** #638 — the sweeper's work list: open requests whose `expires_at` already
+   *  passed. Bounded; the resolution stays single-shot. */
+  listExpiredPendingRequests(limit: number): Promise<GithubPendingRequest[]>;
   /** #637 — agents.desired_state for the given agents (absent rows are
    *  reported 'absent' so the projection can distinguish "stopped" from
    *  "gone"). */
@@ -444,6 +447,17 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
           WHERE agent_id = $1 AND resolution IS NULL AND expires_at > now()
           ORDER BY created_at`,
         [agentId],
+      );
+      return result.rows.map(toPending);
+    },
+    async listExpiredPendingRequests(limit) {
+      const bounded = Math.max(1, Math.min(limit, 256));
+      const result = await db.query<PendingRow>(
+        `SELECT * FROM github_pending_requests
+          WHERE resolution IS NULL AND expires_at <= now()
+          ORDER BY expires_at
+          LIMIT $1`,
+        [bounded],
       );
       return result.rows.map(toPending);
     },
