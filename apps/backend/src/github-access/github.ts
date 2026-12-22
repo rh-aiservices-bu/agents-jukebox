@@ -71,6 +71,10 @@ export interface GithubRepoGrant {
   repositoryId: string;
   repositoryFullName: string;
   grantedBy: string;
+  /** #637 — the mode the console composed for the agent at sandbox create:
+   *  `app` (the token service mints per grant) or `pat` (#641; the service
+   *  skips). */
+  authMode: 'app' | 'pat';
   createdAt: Date;
 }
 

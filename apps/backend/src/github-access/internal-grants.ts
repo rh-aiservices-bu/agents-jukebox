@@ -105,6 +105,14 @@ export interface GithubGrantsProjection {
     installationId: string;
     repositoryId: string;
     repositoryFullName: string;
+    /** #637 — the mode the console composed for this agent at sandbox create.
+     *  The service mints only `app` rows; `pat` rows name slots it does not
+     *  own (#641). */
+    authMode: 'app' | 'pat';
+    /** #637 — `running` or `stopped` (`absent` folds to `stopped` here:
+     *  a missing agent row means no live sandbox to mint for). The token
+     *  service skips non-`running` slots. */
+    desiredState: 'running' | 'stopped';
   }>;
   pending: Array<{
     agentId: string;
@@ -122,12 +130,16 @@ export async function projectGithubGrants(
     return { grants: [], pending: [] };
   }
   const grants: GithubGrantsProjection['grants'] = [];
-  for (const row of await store.listAllGrants()) {
+  const allGrants = await store.listAllGrants();
+  const states = await store.desiredStateOf(allGrants.map((g) => g.agentId));
+  for (const row of allGrants) {
     grants.push({
       agentId: row.agentId,
       installationId: row.installationId,
       repositoryId: row.repositoryId,
       repositoryFullName: row.repositoryFullName,
+      authMode: row.authMode,
+      desiredState: states.get(row.agentId) === 'running' ? 'running' : 'stopped',
     });
   }
   const pending: GithubGrantsProjection['pending'] = [];

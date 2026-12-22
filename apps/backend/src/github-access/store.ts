@@ -45,6 +45,7 @@ interface GrantRow {
   repository_id: string;
   repository_full_name: string;
   granted_by_sub: string;
+  auth_mode: string;
   created_at: Date;
 }
 
@@ -84,6 +85,7 @@ const toGrant = (row: GrantRow): GithubRepoGrant => ({
   repositoryId: row.repository_id,
   repositoryFullName: row.repository_full_name,
   grantedBy: row.granted_by_sub,
+  authMode: row.auth_mode === 'pat' ? 'pat' : 'app',
   createdAt: row.created_at,
 });
 
@@ -104,6 +106,10 @@ export interface SnapshotAnswer {
   outcome: 'allowed' | 'needs_grant' | 'not_in_installation' | 'app_not_installed' | 'not_possible';
   installationId?: string;
 }
+
+/** #637 — the agent's lifecycle intent as seen by the grants projection:
+ *  the token service skips slots whose agent is stopped. */
+export type GithubAccessAgentDesiredState = 'running' | 'stopped' | 'absent';
 
 export interface GithubAccessStore {
   upsertInstallation(input: {
@@ -132,6 +138,8 @@ export interface GithubAccessStore {
     repositoryId: string;
     repositoryFullName: string;
     grantedBy: string;
+    /** #637 — defaults to `app`; #641 writes `pat`. */
+    authMode?: 'app' | 'pat';
   }): Promise<GithubRepoGrant>;
   removeGrant(agentId: string, repositoryId: string): Promise<boolean>;
   getOrCreatePendingRequest(input: {
@@ -158,6 +166,10 @@ export interface GithubAccessStore {
   ): Promise<GithubPendingRequest[]>;
   listOpenPendingRequests(agentId: string): Promise<GithubPendingRequest[]>;
   listAllOpenPendingRequests(): Promise<GithubPendingRequest[]>;
+  /** #637 — agents.desired_state for the given agents (absent rows are
+   *  reported 'absent' so the projection can distinguish "stopped" from
+   *  "gone"). */
+  desiredStateOf(agentIds: readonly string[]): Promise<Map<string, GithubAccessAgentDesiredState>>;
   countOpenPendingRequests(agentId: string): Promise<number>;
   /** Read-only snapshot for the live frame answer: resolves against grants /
    *  installations without side effects. `not_possible` for malformed input. */
@@ -333,12 +345,13 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
       }
       const result = await db.query<GrantRow>(
         `INSERT INTO github_repo_grants
-           (agent_id, installation_id, repository_id, repository_full_name, granted_by_sub)
-         VALUES ($1, $2, $3, $4, $5)
+           (agent_id, installation_id, repository_id, repository_full_name, granted_by_sub, auth_mode)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (agent_id, repository_id) DO UPDATE
            SET installation_id = EXCLUDED.installation_id,
                repository_full_name = EXCLUDED.repository_full_name,
-               granted_by_sub = EXCLUDED.granted_by_sub
+               granted_by_sub = EXCLUDED.granted_by_sub,
+               auth_mode = EXCLUDED.auth_mode
          RETURNING *`,
         [
           input.agentId,
@@ -346,6 +359,7 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
           input.repositoryId,
           input.repositoryFullName.toLowerCase(),
           input.grantedBy,
+          input.authMode === 'pat' ? 'pat' : 'app',
         ],
       );
       return toGrant(result.rows[0] as GrantRow);
@@ -479,6 +493,29 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
         }
       }
       return { outcome: 'not_in_installation' };
+    },
+    async desiredStateOf(agentIds) {
+      const map = new Map<string, GithubAccessAgentDesiredState>();
+      if (agentIds.length === 0) {
+        return map;
+      }
+      const unique = [...new Set(agentIds)].filter((id) => AGENT_ID_PATTERN.test(id));
+      if (unique.length === 0) {
+        return map;
+      }
+      const result = await db.query<{ id: string; desired_state: string | null }>(
+        `SELECT id, desired_state FROM agents WHERE id = ANY($1::uuid[])`,
+        [unique],
+      );
+      for (const row of result.rows) {
+        map.set(row.id, row.desired_state === 'running' ? 'running' : 'stopped');
+      }
+      for (const id of unique) {
+        if (!map.has(id)) {
+          map.set(id, 'absent');
+        }
+      }
+      return map;
     },
     async listAllGrants() {
       const result = await db.query<GrantRow>(

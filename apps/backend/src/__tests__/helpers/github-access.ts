@@ -79,6 +79,7 @@ export function createMemoryGithubAccessStore(): MemoryGithubAccessStore {
         repositoryId: input.repositoryId,
         repositoryFullName: input.repositoryFullName.toLowerCase(),
         grantedBy: input.grantedBy,
+        authMode: input.authMode === 'pat' ? 'pat' : 'app',
         createdAt: new Date(),
       };
       if (existing >= 0) {
@@ -189,6 +190,13 @@ export function createMemoryGithubAccessStore(): MemoryGithubAccessStore {
         }
       }
       return { outcome: 'not_in_installation' as const };
+    },
+    async desiredStateOf(agentIds) {
+      const map = new Map<string, 'running' | 'stopped' | 'absent'>();
+      for (const id of agentIds) {
+        map.set(id, 'running');
+      }
+      return map;
     },
     async listAllGrants() {
       return [...grants];

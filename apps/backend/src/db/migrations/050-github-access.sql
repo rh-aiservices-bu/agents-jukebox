@@ -18,6 +18,10 @@
 -- (agent, repository). `repository_id` is GitHub's numeric id (what the
 -- token service mints against); `repository_full_name` is the lowercased
 -- `owner/repo` display form (never audit input; ids only in audit lines).
+-- `auth_mode` mirrors the mode the console composed for the agent at sandbox
+-- create: `app` (the token service mints from the App per grant; #637) or
+-- `pat` (a relayed PAT owns the slot; #641 — the service must skip these).
+-- Default `app` keeps the pre-PAT shape.
 --
 -- `github_pending_requests` is a waiting `git`/`gh` invocation relayed by the
 -- session host. `request_id` is the host-minted UUID from the frame; one row
@@ -77,6 +81,7 @@ CREATE TABLE IF NOT EXISTS github_repo_grants (
   repository_full_name text NOT NULL
     CHECK (repository_full_name ~ '^[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}$'),
   granted_by_sub text NOT NULL,
+  auth_mode text NOT NULL DEFAULT 'app' CHECK (auth_mode IN ('app', 'pat')),
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (agent_id, repository_id),
   CONSTRAINT github_repo_grants_installation_fk

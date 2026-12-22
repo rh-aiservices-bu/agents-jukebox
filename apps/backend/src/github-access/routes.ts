@@ -240,6 +240,7 @@ export function registerGithubAccessRoutes(
         repositoryId,
         repositoryFullName: fullName,
         grantedBy: caller.sub,
+        authMode: 'app',
       });
       // Grant writes never resolve a waiting request by themselves: a helper
       // answered `allowed` would retry the push before the token service's
