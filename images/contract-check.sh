@@ -60,6 +60,14 @@ SESSION_HOST_SUM=/etc/codebox/session-host.sha256
 # process a chat-composed sandbox's create spec runs; equals
 # SESSION_HOST_MAIN_PATH in packages/shared/src/sessions.ts.
 SESSION_HOST_MAIN=/usr/local/bin/jukebox-session-host-main
+# GitHub access (#639, contract entries 17-19): the helper, wrapper and hook
+# plus the system git config that wires them. `gh` is deliberately absent —
+# the wrapper only delegates to a gh an administrator adds later.
+GIT_HELPER=/usr/local/bin/git-credential-jukebox
+GH_WRAPPER=/usr/local/bin/gh
+COAUTHOR_HOOK=/usr/local/bin/jukebox-coauthor-hook
+GH_ACCESS_LIB=/usr/local/lib/jukebox/github-access.sh
+GIT_SYSTEM_CONFIG=/etc/gitconfig
 
 fails=0
 ROW_CLI=''
@@ -1117,6 +1125,9 @@ run_harness_stage() {
     [ "$ROW_CLI" = claude ] || [ "$ROW_CLI" = qwen ] || [ "$ROW_CLI" = omp ]; then
     run_check session_host check_session_host
     run_check session_host_main check_session_host_main
+    run_check github_access_helper check_github_access_helper
+    run_check github_access_gh check_github_access_gh
+    run_check github_access_relay check_github_access_relay
   fi
   run_check browser_absent check_browser_absent
 }

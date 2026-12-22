@@ -1,6 +1,6 @@
 # Harness image contract
 
-Status: current (2026-12-07, #397, #117, #415, #357, #378). This is the contract every
+Status: current (2026-12-22, #397, #117, #415, #357, #378, #639). This is the contract every
 Jukebox harness image must satisfy, and the code that relies on each
 entry. The machine-checkable form is
 [`../../images/contract-check.sh`](../../images/contract-check.sh);
@@ -53,8 +53,10 @@ The published base (`agents-jukebox-images/base`) satisfies entries 1, 2,
 state directories and the manifest (entries 3 and 5); the ompbox image
 also pre-bakes its tree-sitter grammars (entry 10); ocbox, hmbox, cxbox,
 ccbox, qcbox and ompbox carry the session host (entry 15), copied from the
-digest-pinned #352 image, and the same six install the session-host
-main wrapper (entry 16, #505). The cxbox image also carries the pinned Codex ACP
+digest-pinned #352 image, the session-host main wrapper (entry 16, #505),
+and the GitHub access pieces (entries 17–19, #639): the `git` credential
+helper, the `gh` wrapper and the co-author hook, plus the system git
+config that wires them. The cxbox image also carries the pinned Codex ACP
 adapter and its `cxbox-session` launch wrapper (#384); the ccbox image carries
 the pinned Claude Code ACP adapter (#385) with `CLAUDE_CODE_EXECUTABLE` pinned
 to its own CLI — the adapter's Agent SDK bundled `cli.js` stalls under the MaaS
@@ -75,7 +77,7 @@ Stage map (one line per entry, in `images/contract-check.sh`):
 | Stage | Entries |
 |---|---|
 | `base` | 1, 2, 4, 6, 7, 8, 9 |
-| `harness` | base + 3, 5 + 10 (ompbox only) + 15, 16 (ocbox, hmbox, cxbox, ccbox, qcbox, ompbox) + the negative browser check |
+| `harness` | base + 3, 5 + 10 (ompbox only) + 15, 16 (ocbox, hmbox, cxbox, ccbox, qcbox, ompbox) + 17, 18, 19 (ocbox, hmbox, cxbox, ccbox, qcbox, ompbox) + the negative browser check |
 | `browser` | base + 3, 5 + 10 (ompbox only) + 11, 12, 13, 14 |
 
 ## Browser variant (#415)

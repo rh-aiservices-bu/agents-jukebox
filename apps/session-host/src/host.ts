@@ -32,8 +32,8 @@ import type {
 } from './adapters/adapter.js';
 import { selectAdapter } from './adapters/factory.js';
 import { ChannelClient, type ChannelHandlers } from './channel/client.js';
-import { GithubAccessRelay } from './github-access.js';
 import { FileService } from './files.js';
+import { GithubAccessRelay } from './github-access.js';
 import { DEFAULT_JOURNAL_MAX_BYTES, Journal } from './journal.js';
 import { createLogger, type Logger } from './log.js';
 import { MemoryRepo } from './memory.js';

@@ -1,20 +1,18 @@
 // #639 — the sandbox-side GitHub access relay. Real unix sockets in a
 // throwaway home; the frame exchange is asserted against a fake send().
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createConnection } from 'node:net';
-
-import type { CapturedLogs } from './helpers.js';
 import type { SessionFrame } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-
 import {
-  GithubAccessRelay,
   GITHUB_ACCESS_REQUEST_TIMEOUT_MS,
   GITHUB_ACCESS_SOCKET_DIR,
   GITHUB_ACCESS_SOCKET_NAME,
+  GithubAccessRelay,
 } from '../github-access.js';
+import type { CapturedLogs } from './helpers.js';
 import { captureLogs } from './helpers.js';
 
 function createFixture(requestTimeoutMs?: number): {
@@ -60,7 +58,9 @@ function ask(socketPath: string, line: string): Promise<string> {
   return promise;
 }
 
-async function waitForRequest(frames: SessionFrame[]): Promise<Extract<SessionFrame, { type: 'github_access_request' }>> {
+async function waitForRequest(
+  frames: SessionFrame[],
+): Promise<Extract<SessionFrame, { type: 'github_access_request' }>> {
   for (let attempt = 0; attempt < 200; attempt += 1) {
     const request = frames.find((frame) => frame.type === 'github_access_request');
     if (request?.type === 'github_access_request') {
@@ -94,10 +94,28 @@ describe('GithubAccessRelay (#639)', () => {
     const asking = ask(f.socketPath, 'github-access-request v1 owner/repo\n');
     const request = await waitForRequest(f.frames);
     expect(request).toMatchObject({ repository: 'owner/repo' });
-    expect(f.relay.handleFrame({ type: 'github_access_reply', requestId: request.requestId, state: 'pending' })).toBe(true);
+    expect(
+      f.relay.handleFrame({
+        type: 'github_access_reply',
+        requestId: request.requestId,
+        state: 'pending',
+      }),
+    ).toBe(true);
     // A duplicate/stale reply for another id is consumed silently.
-    expect(f.relay.handleFrame({ type: 'github_access_reply', requestId: '00000000-0000-4000-8000-000000000099', state: 'allowed' })).toBe(true);
-    expect(f.relay.handleFrame({ type: 'github_access_reply', requestId: request.requestId, state: 'allowed' })).toBe(true);
+    expect(
+      f.relay.handleFrame({
+        type: 'github_access_reply',
+        requestId: '00000000-0000-4000-8000-000000000099',
+        state: 'allowed',
+      }),
+    ).toBe(true);
+    expect(
+      f.relay.handleFrame({
+        type: 'github_access_reply',
+        requestId: request.requestId,
+        state: 'allowed',
+      }),
+    ).toBe(true);
     await expect(asking).resolves.toBe('github-access-reply v1 allowed\n');
     // Invariant 9: neither the repository nor the id reaches a log line.
     expect(JSON.stringify(f.logs.lines)).not.toContain('owner/repo');
@@ -128,9 +146,21 @@ describe('GithubAccessRelay (#639)', () => {
     await f.relay.listen();
     const asking = ask(f.socketPath, 'github-access-request v1 owner/repo\n');
     const request = await waitForRequest(f.frames);
-    f.relay.handleFrame({ type: 'github_access_reply', requestId: request.requestId, state: 'pending' });
-    f.relay.handleFrame({ type: 'github_access_reply', requestId: request.requestId, state: 'pending' });
-    f.relay.handleFrame({ type: 'github_access_reply', requestId: request.requestId, state: 'allowed' });
+    f.relay.handleFrame({
+      type: 'github_access_reply',
+      requestId: request.requestId,
+      state: 'pending',
+    });
+    f.relay.handleFrame({
+      type: 'github_access_reply',
+      requestId: request.requestId,
+      state: 'pending',
+    });
+    f.relay.handleFrame({
+      type: 'github_access_reply',
+      requestId: request.requestId,
+      state: 'allowed',
+    });
     await expect(asking).resolves.toBe('github-access-reply v1 allowed\n');
   });
 
@@ -142,7 +172,11 @@ describe('GithubAccessRelay (#639)', () => {
     const request = await waitForRequest(f.frames);
     const second = await ask(f.socketPath, 'github-access-request v1 owner/other\n');
     expect(second).toBe('github-access-reply v1 refused not_possible\n');
-    f.relay.handleFrame({ type: 'github_access_reply', requestId: request.requestId, state: 'allowed' });
+    f.relay.handleFrame({
+      type: 'github_access_reply',
+      requestId: request.requestId,
+      state: 'allowed',
+    });
     await expect(first).resolves.toBe('github-access-reply v1 allowed\n');
   });
 
@@ -150,7 +184,9 @@ describe('GithubAccessRelay (#639)', () => {
     const f = createFixture();
     fixtures.push(f);
     await f.relay.listen();
-    expect(await ask(f.socketPath, 'hello\n')).toBe('github-access-reply v1 refused not_possible\n');
+    expect(await ask(f.socketPath, 'hello\n')).toBe(
+      'github-access-reply v1 refused not_possible\n',
+    );
     expect(await ask(f.socketPath, `${'a'.repeat(300)}\n`)).toBe(
       'github-access-reply v1 refused not_possible\n',
     );
@@ -180,6 +216,8 @@ describe('GithubAccessRelay (#639)', () => {
     const f = createFixture();
     fixtures.push(f);
     await f.relay.listen();
-    expect(f.relay.handleFrame({ type: 'ack', sessionId: 's', upTo: 0, hostEventId: 'h' })).toBe(false);
+    expect(f.relay.handleFrame({ type: 'ack', sessionId: 's', upTo: 0, hostEventId: 'h' })).toBe(
+      false,
+    );
   });
 });
