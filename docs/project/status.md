@@ -4,7 +4,7 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-22, 0.10.1 on dev; realm fix merged (PR #674).
+Updated: 2026-12-22, 0.10.1 on dev; M39 docs merged (PR #676, `97d5434d0`), realm fix merged (PR #674).
 
 ## Where we are
 
@@ -20,7 +20,7 @@ Updated: 2026-12-22, 0.10.1 on dev; realm fix merged (PR #674).
 
 ## Next
 
-1. **M39 — Consolidation and stable deployment 0.10.1** (current).
+1. **M39 — Consolidation and stable deployment 0.10.1** (current — docs done, PR #676 `97d5434d0`; 0.10.1 pinned `sha256:2cd842…`, Keycloak runbook, backup runbook and live-rows ledger on the stable cluster; awaiting #611/#612/#613 + #400 live rows on the stable cluster).
    Protections and limits, the 0.10.1 release, then Keycloak, the install,
    backups and the outstanding live rows on the stable cluster.
 2. **M29 — Coding orchestra workshop:** #402, #615, #405, with **M40** as
@@ -41,7 +41,9 @@ candidates). Order and dependencies: [`plans/phase-5.md`](plans/phase-5.md)
   `a3c5157e`). Smoke `smoke-check` (hmbox, `5f2464b7…`) PASSED 11/11 on
   2026-12-22 — egress `CONNECTED + POLICY_LOCAL`, OIDC session, chat reply
   and terminal stream. Evidence: `logs/status/smoke-2026-12-22.md`.
-- **No stable instance yet** (#400) — awaiting 0.10.1 deploy + #611/#612/#613.
+- **No stable instance yet** (#400) — awaiting 0.10.1 deploy + #611/#612/#613
+  (runbooks ready: `docs/operations/stable-keycloak-runbook.md`,
+  `docs/operations/stable-backup-runbook.md`, `docs/operations/stable-live-rows.md`).
 
 ## Not proven live
 
