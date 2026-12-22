@@ -26,6 +26,7 @@ Updated: 2026-12-22, 0.10.1 on dev; realm fix merged (PR #674).
 2. **M29 — Coding orchestra workshop:** #402, #615, #405, with **M40** as
    its first load.
 3. **M41 — console-next replaces the classic console.**
+4. **M43 — GitHub access from the agent:** S26 desk verdict + ADR-021 (this commit); #637–#642 are **Track 2 code/docs only** here — #642 live rows are OWED on the stable cluster, run by Track 1.
 
 Not steps: **M38** (upstream tracker, #393) and **M42** (Phase 6
 candidates). Order and dependencies: [`plans/phase-5.md`](plans/phase-5.md)

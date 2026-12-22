@@ -1,6 +1,6 @@
 # ADR-012 — Credentials are relayed, never stored; OpenShell exposure is a curated subset intersected with the admin policy
 
-Status: decided (2026-10-22, Phase 3 redirection) · amends ADR-006
+Status: decided (2026-10-22, Phase 3 redirection) · **amended 2026-12-22** (§ Amendment: mid-session GitHub access on a running agent, #635/#636, ADR-021) · amends ADR-006
 (channels) · **amended 2026-10-22** (§ Amendment: pending-rule review,
 policy advisor, exposed services) · **amended 2026-10-23** (§ Amendment:
 credential env var names and profile binaries, #70) · **live-verified
@@ -995,3 +995,13 @@ as the viewer. The separate-host design removes that origin sharing and
 must land before the default ever flips. The previous installation
 note (\"must not expect `/etc/openshell/**` …\") still applies for the
 policy-advisor gap and is owned by #335/#112.
+
+## Amendment 2026-12-22 — mid-session GitHub access on a running agent (#635, #636, M43, ADR-021)
+
+Context: the relay was "relayed once and referenced by name afterwards" (delete+create, next create only). M43 needs a grant that lands mid-push with no restart: the same per-agent provider slot receives its minted installation token (or a PAT) in place. The App/secret custody of ADR-020 stays.
+
+Decision: the console relays a value into an **existing** provider instance with `updateProvider` (`credentialExpirationTimes` set to GitHub's `expires_at` for App tokens, unset for a PAT). The provider was attached at creation (sentinel until the first grant) and the supervisor's placeholder-substitution carries the new value on the next handshake. If S26 Q1's live row proves that a running `git` never sees the update, the card shows "restart needed" and the **next** `git` (new process) carries it — the one-retry fallback of S26. A PAT follows the same slot; the token service skips that agent. The write is audited once per grant with ids only (`github.grant`, `github.pat_relay`).
+
+Consequences: the `POST /api/agents/:id/credentials` delete+create path stays for harness/LLM credentials (rotation semantics unchanged); GitHub on-demand is the only path that mutates a live provider. The session channel gains the one new frame type the helper speaks over (ADR-021 §7; protocol version bump). Every agent now composes its GitHub provider's network rules at creation.
+
+Evidence: S26 (desk verdict 2026-12-22, live rows OWED), ADR-021.

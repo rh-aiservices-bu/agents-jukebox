@@ -2759,3 +2759,33 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   `fs/write_text_file` request (the host already answers it), `usage_update`
   carries context-window used/size and `stopReason` is
   `end_turn`/`cancelled`. Record: `logs/m28/387-wire/`.
+
+## Mid-session GitHub access (S26, 2026-12-22 — desk verdict, live rows OWED)
+
+Spike S26 asks seven questions about giving a running sandbox GitHub access mid-push
+(see [S26](../../project/spikes/S26-mid-session-github-access.md)). The task forbade live
+cluster use, so the spike records a **desk verdict** (no cluster touched) with six OWED live
+rows on the stable cluster; Track 1 runs them. Provisional facts from static evidence only:
+
+- The 0.1.11 CLI's `provider update --wait` is worded "for new processes" — the guarantee is
+  not for an existing process's live connection. The SDK's `UpdateProviderRequest` +
+  `credentialExpirationTimes` is the in-place path the token service uses for renewals
+  (`token-service/renewal.ts`); the placeholder `openshell:resolve:env:<NAME>` is what lives
+  in the sandbox env and the supervisor substitutes on the next authorized handshake (S18).
+  A waiting `git` that retries with the placeholder after an `updateProvider` is expected to
+  pick up the new value; a long-lived TLS session may not until it reconnects (Q1 fallback:
+  first push fails, second succeeds).
+- Anonymous clone of a public repo without a grant is expected to work (no helper invoked);
+  a private push without a grant fails with GitHub's ordinary auth error (Q2).
+- One installation token is valid on both `github.com:443` (basic) and `api.github.com:443`
+  (bearer), but the shipped profile `github-https` authorizes only `github.com`; the owner-run
+  `github-api` profile covers the REST leg. A single dual-host profile or two provider instances
+  per agent from the same token are the two viable shapes (Q3 — ADR-021 picks one and documents
+  the fallback).
+- `git`'s `credential.useHttpPath=true` delivers `owner/repo` to the helper, which is invoked
+  only when the remote demands credentials; the helper can block and then answer (Q4).
+
+Deferred to live rows: wall-clock to first substituted request, behaviour of an established TLS
+session across an update, dual-host vs two-instance choice, anonymous-clone path without a grant,
+narrowed-token refusal on a second repo, Setup URL callback on update vs create, PAT parity across
+both legs. Each behind the § Sandbox egress preflight, digests only, one sandbox at a time.
