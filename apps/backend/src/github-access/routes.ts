@@ -78,9 +78,9 @@ export function registerGithubAccessRoutes(
     if (!configured) {
       return undefined;
     }
-    if (lazyClient === undefined) {
+    if (lazyClient === undefined && deps.githubApp !== undefined) {
       try {
-        lazyClient = createGithubOAuthClient(deps.githubApp?.app);
+        lazyClient = createGithubOAuthClient(deps.githubApp.app);
       } catch {
         return undefined;
       }
@@ -149,7 +149,10 @@ export function registerGithubAccessRoutes(
       return reply.code(401).send(UNAUTHENTICATED);
     }
     const installations = await deps.store.listInstallationsForUser(user.sub);
-    const installUrl = configured ? githubInstallUrl(deps.githubApp?.app.appSlug) : undefined;
+    const installUrl =
+      configured && deps.githubApp !== undefined
+        ? githubInstallUrl(deps.githubApp.app.appSlug)
+        : undefined;
     return reply.code(200).send({
       configured: configured,
       installUrl: installUrl ?? null,
