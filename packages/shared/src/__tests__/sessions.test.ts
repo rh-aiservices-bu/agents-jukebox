@@ -23,6 +23,7 @@ import {
   SESSION_FRAME_MAX_BYTES,
   SESSION_HOST_PATH,
   SESSION_MESSAGE_MAX_BYTES,
+  GITHUB_ACCESS_RESOLUTIONS,
   SESSION_PROTOCOL_VERSION,
   type SessionCommand,
   type SessionEvent,
@@ -186,10 +187,48 @@ describe('session frames and commands (#351)', () => {
         command: { kind: 'prompt', sessionId: 's1', text: 'hi' },
       },
       { type: 'command_ack', id: '00000000-0000-4000-8000-000000000001' },
+      {
+        type: 'github_access_request',
+        requestId: '00000000-0000-4000-8000-000000000002',
+        repository: 'owner/repo',
+      },
+      {
+        type: 'github_access_reply',
+        requestId: '00000000-0000-4000-8000-000000000002',
+        state: 'pending',
+      },
+      {
+        type: 'github_access_reply',
+        requestId: '00000000-0000-4000-8000-000000000002',
+        state: 'needs_grant',
+      },
     ];
     for (const frame of frames) {
       expect(isSessionFrame(frame)).toBe(true);
     }
+  });
+
+  it('accepts every github access resolution and rejects a stray one', () => {
+    const id = '00000000-0000-4000-8000-000000000002';
+    for (const state of GITHUB_ACCESS_RESOLUTIONS) {
+      expect(isSessionFrame({ type: 'github_access_reply', requestId: id, state })).toBe(true);
+    }
+    expect(isSessionFrame({ type: 'github_access_reply', requestId: id, state: 'granted' })).toBe(
+      false,
+    );
+    expect(
+      isSessionFrame({ type: 'github_access_request', requestId: id, repository: 'Owner/Repo' }),
+    ).toBe(false);
+    expect(
+      isSessionFrame({
+        type: 'github_access_request',
+        requestId: id,
+        repository: 'owner/repo/extra',
+      }),
+    ).toBe(false);
+    expect(
+      isSessionFrame({ type: 'github_access_request', requestId: id, repository: '../etc' }),
+    ).toBe(false);
   });
 
   it('rejects a malformed frame and an unknown discriminator', () => {
@@ -269,7 +308,7 @@ describe('channel constants and the endpoint predicate (#351)', () => {
     expect(SESSION_EVENT_PAYLOAD_MAX_BYTES).toBe(245_760);
     expect(SESSION_FRAME_MAX_BYTES).toBe(262_144);
     expect(SESSION_MESSAGE_MAX_BYTES).toBe(32_768);
-    expect(SESSION_PROTOCOL_VERSION).toBe(2);
+    expect(SESSION_PROTOCOL_VERSION).toBe(3);
     expect(SESSION_HOST_PATH).toBe('/usr/local/bin/jukebox-session-host');
     expect(SESSION_CHANNEL_BINARIES).toEqual([SESSION_HOST_PATH]);
     expect(SESSION_ENV_NAMES).toEqual({
