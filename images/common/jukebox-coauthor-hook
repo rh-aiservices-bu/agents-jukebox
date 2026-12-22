@@ -2,15 +2,19 @@
 # Agents Jukebox co-author hook (M43 #639).
 #
 # App-bot commits carry the user as Co-authored-by; a PAT already acts as
-# the user, so the hook does nothing in pat mode. Mode comes from the
-# non-secret JUKEBOX_GITHUB_AUTH_MODE the console composes at create
-# (default app). Trailer source: JUKEBOX_GIT_COAUTHOR_NAME/EMAIL (console,
-# resolved server-side), falling back to git config user.name/email; if
-# neither is set, no trailer. Wired via git config hook.jukebox.command
-# (git >= 2.36), so --no-verify does not skip the credit.
+# the user, so the hook does nothing in pat mode. Mode comes from a
+# non-secret env the console composes at create (default app); two names
+# exist in the #639 handoffs, so MODE wins, AUTH is the fallback:
+# JUKEBOX_GITHUB_AUTH_MODE (bus 2026-12-22 21:19Z), else JUKEBOX_GITHUB_AUTH
+# (wiring handoff /workspace/logs/m43-wiring.md + apps/backend github.ts).
+# Trailer source: JUKEBOX_GIT_COAUTHOR_NAME/EMAIL (console, resolved
+# server-side), falling back to git config user.name/email; if neither is
+# set, no trailer. Wired via git config hook.jukebox.command (git >= 2.36),
+# so --no-verify does not skip the credit.
 set -u
 
-[ "${JUKEBOX_GITHUB_AUTH_MODE:-app}" = app ] || exit 0
+mode=${JUKEBOX_GITHUB_AUTH_MODE:-${JUKEBOX_GITHUB_AUTH:-app}}
+[ "$mode" = app ] || exit 0
 
 msg_file=${1:-}
 [ -n "$msg_file" ] && [ -f "$msg_file" ] || exit 0
@@ -20,15 +24,29 @@ grep -qv -e '^#' -e '^[[:space:]]*$' "$msg_file" || exit 0
 name=${JUKEBOX_GIT_COAUTHOR_NAME:-$(git config user.name 2>/dev/null || true)}
 email=${JUKEBOX_GIT_COAUTHOR_EMAIL:-$(git config user.email 2>/dev/null || true)}
 [ -n "$name" ] && [ -n "$email" ] || exit 0
+# Never credit the author as co-author (App: the bot is the author, so a
+# self-trailer means the human is unset or misconfigured; PAT is skipped
+# above). The trailer is for the other person.
+author_email=${GIT_AUTHOR_EMAIL:-$(git config user.email 2>/dev/null || true)}
+if [ -n "$author_email" ] && [ "$email" = "$author_email" ]; then
+  exit 0
+fi
 
 # A merge or a replay of someone else's commit is left alone (git sets
 # GIT_AUTHOR_EMAIL on plain commits only).
 case "${2:-}" in
   merge) exit 0 ;;
 esac
-if [ -n "${GIT_AUTHOR_EMAIL:-}" ] && [ "${GIT_AUTHOR_EMAIL}" != "$(git config user.email 2>/dev/null || true)" ]; then
-  exit 0
-fi
+case "${GIT_AUTHOR_EMAIL:-}" in
+  *+*@users.noreply.github.com|*\[bot\]@users.noreply.github.com)
+    # The author is the App bot (or another bot): never a replay to skip.
+    ;;
+  *)
+    if [ -n "${GIT_AUTHOR_EMAIL:-}" ] && [ "${GIT_AUTHOR_EMAIL}" != "$(git config user.email 2>/dev/null || true)" ]; then
+      exit 0
+    fi
+    ;;
+esac
 
 exec git interpret-trailers --in-place --if-exists addIfDifferent \
   --trailer "Co-authored-by: ${name} <${email}>" "$msg_file"

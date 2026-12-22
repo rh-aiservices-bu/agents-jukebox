@@ -939,6 +939,162 @@ check_session_host_main() {
   return "$rc"
 }
 
+# 17. ocbox, hmbox, cxbox, ccbox, qcbox and ompbox (#639): the git
+#     credential helper and the shared socket library exist, are root-owned
+#     with the right modes, parse as POSIX sh, and the system git config
+#     names them with useHttpPath (S26 Q4) plus the SSH rewrite. No network
+#     is touched: the check feeds the helper a missing socket and requires
+#     a console-naming refusal.
+check_github_access_helper() {
+  local rc=0 mode entry path expected
+  for entry in "$GIT_HELPER:755" "$GH_ACCESS_LIB:644"; do
+    path=${entry%%:*}; expected=${entry##*:}
+    if [ ! -e "$path" ]; then
+      printf '%s missing\n' "$path"
+      rc=1
+      continue
+    fi
+    if [ "$(stat -c '%u' "$path")" != 0 ]; then
+      printf '%s is not root-owned\n' "$path"
+      rc=1
+    fi
+    mode=$(stat -c '%a' "$path")
+    if [ "$mode" != "$expected" ]; then
+      printf '%s mode is %s, expected %s\n' "$path" "$mode" "$expected"
+      rc=1
+    fi
+  done
+  if [ ! -x "$GIT_HELPER" ]; then
+    printf '%s not executable\n' "$GIT_HELPER"
+    rc=1
+  fi
+  for entry in "$GIT_HELPER" "$GH_ACCESS_LIB"; do
+    if ! sh -n "$entry" 2>/dev/null; then
+      printf '%s is not a parseable POSIX shell script\n' "$entry"
+      rc=1
+    fi
+  done
+  if [ ! -r "$GIT_SYSTEM_CONFIG" ]; then
+    printf '%s missing or unreadable\n' "$GIT_SYSTEM_CONFIG"
+    rc=1
+  else
+    local config_dump
+    config_dump=$(git config --file "$GIT_SYSTEM_CONFIG" --list 2>/dev/null || true)
+    for entry in \
+      "credential.https://github.com.helper=$GIT_HELPER" \
+      'credential.https://github.com.usehttppath=true' \
+      'url.https://github.com/.insteadof=git@github.com:' \
+      'url.https://github.com/.insteadof=ssh://git@github.com/'; do
+      if ! printf '%s\n' "$config_dump" | grep -qF -- "$entry"; then
+        printf '%s does not carry %s\n' "$GIT_SYSTEM_CONFIG" "$entry"
+        rc=1
+      fi
+    done
+  fi
+  local out
+  if out=$(printf 'protocol=https\nhost=github.com\npath=owner/repo.git\n\n' | \
+      env GITHUB_TOKEN='openshell:resolve:env:check' JUKEBOX_GH_ACCESS_SOCKET="$TMP_HOME/absent.sock" \
+      "$GIT_HELPER" get 2>&1); then
+    printf 'helper answered without a reachable host:\n%s\n' "$out"
+    rc=1
+  else
+    case "$out" in
+      *agents-jukebox*console*) ;;
+      *) printf 'helper refusal does not name the console:\n%s\n' "$out"; rc=1 ;;
+    esac
+  fi
+  return "$rc"
+}
+
+# 18. ocbox, hmbox, cxbox, ccbox, qcbox and ompbox (#639): the gh wrapper
+#     and the co-author hook exist, are root-owned 0755 and parse as POSIX
+#     sh; no real gh binary ships; the system git config wires the hook
+#     events; the hook stays silent in PAT mode, adds the composed human
+#     trailer in App mode and never credits the author.
+check_github_access_gh() {
+  local rc=0 mode entry
+  for entry in "$GH_WRAPPER" "$COAUTHOR_HOOK"; do
+    if [ ! -e "$entry" ]; then
+      printf '%s missing\n' "$entry"
+      rc=1
+      continue
+    fi
+    if [ "$(stat -c '%u' "$entry")" != 0 ]; then
+      printf '%s is not root-owned\n' "$entry"
+      rc=1
+    fi
+    mode=$(stat -c '%a' "$entry")
+    if [ "$mode" != 755 ]; then
+      printf '%s mode is %s, expected 755\n' "$entry" "$mode"
+      rc=1
+    fi
+    if ! sh -n "$entry" 2>/dev/null; then
+      printf '%s is not a parseable POSIX shell script\n' "$entry"
+      rc=1
+    fi
+  done
+  if [ -e /usr/bin/gh ] || [ -e /usr/local/bin/gh.real ]; then
+    printf 'a gh binary ships in the image; the wrapper must not shadow or delegate to it\n'
+    rc=1
+  fi
+  if [ ! -r "$GIT_SYSTEM_CONFIG" ]; then
+    printf '%s missing or unreadable\n' "$GIT_SYSTEM_CONFIG"
+    rc=1
+  else
+    local config_dump
+    config_dump=$(git config --file "$GIT_SYSTEM_CONFIG" --list 2>/dev/null || true)
+    for entry in 'hook.jukebox.event=prepare-commit-msg' 'hook.jukebox.event=commit-msg' \
+      "hook.jukebox.command=$COAUTHOR_HOOK"; do
+      if ! printf '%s\n' "$config_dump" | grep -qF -- "$entry"; then
+        printf '%s does not carry %s\n' "$GIT_SYSTEM_CONFIG" "$entry"
+        rc=1
+      fi
+    done
+  fi
+  local msg="$TMP_HOME/COMMIT_EDITMSG"
+  printf 'subject\n' > "$msg"
+  env JUKEBOX_GITHUB_AUTH=pat JUKEBOX_GIT_COAUTHOR_NAME=Co JUKEBOX_GIT_COAUTHOR_EMAIL=co@example.invalid \
+    sh "$COAUTHOR_HOOK" "$msg" ""
+  if grep -q 'Co-authored-by' "$msg"; then
+    printf 'PAT-mode (AUTH) hook wrote a trailer\n'
+    rc=1
+  fi
+  printf 'subject\n' > "$msg"
+  env JUKEBOX_GITHUB_AUTH_MODE=pat JUKEBOX_GIT_COAUTHOR_NAME=Co JUKEBOX_GIT_COAUTHOR_EMAIL=co@example.invalid \
+    sh "$COAUTHOR_HOOK" "$msg" ""
+  if grep -q 'Co-authored-by' "$msg"; then
+    printf 'PAT-mode (AUTH_MODE) hook wrote a trailer\n'
+    rc=1
+  fi
+  printf 'subject\n' > "$msg"
+  env JUKEBOX_GITHUB_AUTH=app JUKEBOX_GIT_COAUTHOR_NAME=Co JUKEBOX_GIT_COAUTHOR_EMAIL=co@example.invalid \
+    sh "$COAUTHOR_HOOK" "$msg" ""
+  if ! grep -qF -- 'Co-authored-by: Co <co@example.invalid>' "$msg"; then
+    printf 'App-mode hook did not add the composed co-author trailer\n'
+    rc=1
+  fi
+  printf 'subject\n' > "$msg"
+  env JUKEBOX_GITHUB_AUTH=app JUKEBOX_GIT_COAUTHOR_NAME=bot JUKEBOX_GIT_COAUTHOR_EMAIL=bot@users.noreply.github.com \
+    GIT_AUTHOR_EMAIL=bot@users.noreply.github.com sh "$COAUTHOR_HOOK" "$msg" ""
+  if grep -q 'Co-authored-by' "$msg"; then
+    printf 'App-mode hook credited the author as co-author\n'
+    rc=1
+  fi
+  return "$rc"
+}
+
+# 19. ocbox, hmbox, cxbox, ccbox, qcbox and ompbox (#639): the relay lives
+#     in the session host; this entry pins the shared socket literal so the
+#     helper library and any future host-side change cannot drift apart.
+check_github_access_relay() {
+  local rc=0
+  if ! grep -qF '.jukebox/gh-access/helper.sock' "$GH_ACCESS_LIB"; then
+    printf '%s does not name the helper socket path\n' "$GH_ACCESS_LIB"
+    rc=1
+  fi
+  return "$rc"
+}
+
 run_base_stage() {
   run_check nonroot check_nonroot
   run_check home check_home
