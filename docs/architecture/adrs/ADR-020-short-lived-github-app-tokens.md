@@ -1,6 +1,6 @@
 # ADR-020 — Short-lived GitHub App installation tokens: a singleton token service beside the console
 
-Status: decided (2026-12-08, M29 28.4) · implements #389 · builds on
+Status: decided (2026-12-08, M29 28.4) · **amended 2026-12-22** (§ Amendment: per-agent, repository-scoped mint on GitHub App tokens, #637, ADR-021 — live rows OWED) · implements #389 · builds on
 ADR-012 (relay, never persist), ADR-015 (structured audit lines) and the
 invariants 3 (credentials never persisted by the console) and 6 (secrets are
 files, never env values) · evidence: spike
@@ -126,3 +126,18 @@ Option 3 is rejected: it is the expert step the issue removes.
   across ≥3 renewals, removal-within-one-period, the no-value-surfaces row
   and a mid-window pod restart are recorded in #389; none is claimed before
   quoted evidence, each behind the egress preflight.
+
+## Amendment 2026-12-22 — per-agent, repository-scoped mint (M43 43.3, #637, ADR-021)
+
+Context: ADR-020 fixed one token per installation, installation-wide, chart-listed, no database. M43 needs one token per agent scoped to its granted repositories, changing while the agent runs, with a second leg (PAT) on the same slot. The narrow shape of #389 is still correct for the orchestra.
+
+Decision:
+
+- **Two paths through one service.** Chart-listed connections stay: boot-fixed, installation-wide, no run-time input — the orchestra's two Apps. The per-agent path is additive: the token service learns `(agent, installation, repositorySet)` at run time from a console API it polls, carries `repositories: [{id}]` (and optional reduced permissions) on `POST /app/installations/{id}/access_tokens`, and delivers into **one logical provider per agent** (one instance when `tokenService.profile`'s single profile authorizes both `github.com:443` and `api.github.com:443`; otherwise two instances written together).
+- **Renewal stays ADR-020's, per agent.** Each agent has its own wake-up at most `pollMs` apart and shortened to its renewal point; renewal lead, one in-flight per agent, expiry forwarded as `credentialExpirationTimes`. Removing a grant drops it from the next mint; removing the last grant (or stopping/deleting the agent) stops renewals; an agent that carries a PAT is skipped by the service.
+- **No database on the token service.** The grant store is the console (the `github_installations` / `github_repo_grants` / `github_pending_requests` migration of #638); the token service reads it through a console endpoint scoped to its own call, never directly.
+- **Custody unchanged.** One Secret (`tokenService.githubAppSecretName` mounted at `tokenService.keyDir`, PATH only), scrubber-covered mints, ≤1 h tokens on the gateway.
+
+Consequences: the service's `connections` is still validated 1..16; the per-agent mint body is covered by the fake GitHub API seam (`apps/backend/src/token-service/github-app.ts`); `deployment.md` and the token-service runbook add the dual-host profile alternative (S26 Q3) and the `repositories` payload. The "Not narrowed" row above is struck for the per-agent path.
+
+Evidence: ADR-021, S26 (desk, live rows OWED).
