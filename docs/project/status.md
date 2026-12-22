@@ -26,6 +26,7 @@ Updated: 2026-12-22, 0.10.1 on dev; realm fix merged (PR #674).
 2. **M29 — Coding orchestra workshop:** #402, #615, #405, with **M40** as
    its first load.
 3. **M41 — console-next replaces the classic console.**
+4. **M43 — GitHub access from the agent:** S26 desk verdict + ADR-021 (this commit); #637–#642 are **Track 2 code/docs only** here — #642 live rows are OWED on the stable cluster, run by Track 1.
 
 Not steps: **M38** (upstream tracker, #393) and **M42** (Phase 6
 candidates). Order and dependencies: [`plans/phase-5.md`](plans/phase-5.md)
@@ -41,12 +42,19 @@ candidates). Order and dependencies: [`plans/phase-5.md`](plans/phase-5.md)
   2026-12-22 — egress `CONNECTED + POLICY_LOCAL`, OIDC session, chat reply
   and terminal stream. Evidence: `logs/status/smoke-2026-12-22.md`.
 - **No stable instance yet** (#400) — awaiting 0.10.1 deploy + #611/#612/#613.
+  Runbooks are ready: Keycloak (`docs/operations/stable-keycloak-runbook.md`),
+  backup/restore (`docs/operations/stable-backup-runbook.md`), and the
+  outstanding-rows ledger (`docs/operations/stable-live-rows.md`); the
+  stable install uses `infra/dev-install/params.stable.env.example` +
+  `stable-commands.sh` / `check-stable.sh` on a separate cluster (deployment
+  § Two instances — stable on its own cluster).
 
 ## Not proven live
 
-The single list is **#613**, with what each row needs. Two groups have
-their own issue: the token service (#615) and console-next (#546). A row
-without quoted output is owed, never passed.
+The single list is `docs/operations/stable-live-rows.md` (#613), with one
+line per check or written reason. Two groups have their own issue: the token
+service (#615) and console-next (#546). A row without quoted output is owed,
+never passed.
 
 ## Known limits
 

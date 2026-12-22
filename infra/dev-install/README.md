@@ -59,18 +59,22 @@ cp infra/dev-install/params.env.example logs/dev-install/my-ns.env
 export AJ_NS=my-ns   # so install.sh finds logs/dev-install/my-ns.env by default
 ```
 
-### A second, stable instance (#400, M29 29.2)
+### A second, stable instance (#400/M39, own cluster)
 
-To run a stable instance side by side with the development one (its own
-namespace, gateway, database, Route and Keycloak clients; the same cluster,
-realm and Agent Sandbox controller), start from
-[`params.stable.env.example`](params.stable.env.example) and run
+The stable instance runs on its **own cluster** with its **own Keycloak**
+(2026-12-16 decision — own cluster + 0.10.1; 0.10.0 lacks #581). Deploy
+Keycloak first via `docs/operations/stable-keycloak-runbook.md` (ADR-007:
+no chart manifest, no new `install.sh` step), then start from
+[`params.stable.env.example`](params.stable.env.example) (pinned
+`0.10.1@sha256:…`; `CONSOLE_DIGEST` required) and run
 [`stable-commands.sh`](stable-commands.sh) — it prints the ordered
-`install.sh` commands, omits the shared `controller` step and refuses an
-unpinned image — then [`check-stable.sh`](check-stable.sh). The split of
-what each instance owns and what stays shared is in
+`install.sh` commands **including** the `controller` step (own cluster,
+not shared), then [`check-stable.sh`](check-stable.sh) (suffix optional
+— separate realm). See
 [`docs/architecture/deployment.md`](../../docs/architecture/deployment.md)
-§ Two instances on one cluster.
+§ Two instances — stable on its own cluster, and the
+[stable backup runbook](../../docs/operations/stable-backup-runbook.md)
+/ [live-rows ledger](../../docs/operations/stable-live-rows.md).
 
 ## 2. Preflight
 

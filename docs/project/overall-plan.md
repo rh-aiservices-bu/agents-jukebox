@@ -210,6 +210,8 @@ ccbox #385, qcbox #386, ompbox #387). M36's console-next spike (S25)
 landed beside the console at `/next/`. Migrations end at 049 and ADRs at
 020.
 
+**M43 — GitHub access from the agent (decided 2026-12-22, #635–#642, ADR-021):** the agent asks for a repository mid-push; the user answers on a card (App or PAT); the token service mints per-agent, repository-scoped; no operator after the one App is installed. S26 desk verdict + six live rows OWED (Track 1, stable cluster).
+
 **Delivered in 0.10.1 (M39 hardening, 2026-12-21):** branch protection and
 scanners (#605), `/apps` disabled by default (#606), per-agent session-event
 cap (#607), shared-provider restriction (#608), allowed-groups sign-in (#627),
@@ -230,5 +232,7 @@ yet.
   using the gateway's `roles_claim=groups` mode.
 - Agent metrics and cost: usage metering is Phase 5's M28; budgets stay
   later.
+- M43 landed the user-facing "Connect GitHub" flow (ADR-021); the deferred item is gone.
+
 - Omnigent gap analysis
   ([S10](spikes/S10-omnigent-gap-analysis.md)): pursue, don't adopt.

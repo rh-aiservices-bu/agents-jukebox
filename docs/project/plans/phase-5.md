@@ -748,6 +748,23 @@ still holds).
 - **`status.md` is not updated by this plan.** It is written by the
   milestone wrap-up sync only.
 
+### M43 — GitHub access from the agent (decided 2026-12-22, issues #635–#642)
+
+Gate: an operator creates one **deployment App** (installable on any account, webhook off, Setup URL + callback, minimal Contents/Pull-requests/Issues write + Actions/Checks/Commit-statuses read) and its Secrets from files only; a user who has installed the App gives a running agent access to that repository **from a card in the console**, midway through a `git push`, without leaving the console and without an operator; the agent keeps pushing across three renewals; the same card works with a **personal access token** where the App does not fit; no token, key, App key, JWT or PAT appears in a sandbox env, a log line or the database. Every live row starts with the egress preflight and is Track 1 on the stable cluster.
+
+M43 rests on spike **S26** (43.1, #635) and decision record **ADR-021** (43.2, #636). S26's seven questions have a desk verdict (no cluster touched — code/docs track only, S26 § Status) and six OWED live rows on the stable cluster; the in-place `updateProvider` path is expected to PASS, with one documented fallback (first `git push` fails, second succeeds) if it does not. ADR-021 amends ADR-012 (a relay may land on a running sandbox's provider slot) and ADR-020 (the token service mints per-agent, repository-scoped). The work after ADR-021 is:
+
+| Issue | Item |
+|---|---|
+| #637 (43.3) | Token service: one token per agent, `repositories` on mint, agent-scoped renewal, existing chart connections unchanged for the orchestra, fake GitHub API seam |
+| #638 (43.4) | Console: deployment App config (client id/slug + client-secret file, off by default), installation ownership via App OAuth + `GET /user/installations`, per-agent repo grants + pending requests while polling GitHub, no webhook, per-agent provider at creation |
+| #639 (43.5) | Harness images (six): `git` helper with `credential.useHttpPath=true` + SSH→HTTPS rewrite, `gh` wrapper, co-author hook, new channel frame + protocol version, contract update |
+| #640 (43.6) | Card in console-next: one-click grant when App covers the repo, open GitHub page otherwise, org-owner wait, non-administrable-repo guidance, wait/outcome, settings list |
+| #641 (43.7) | Card's PAT branch: secret field, one-relay never-stored/never-logged/never-in-chat, scopes check before relay, restart fallback, one mode per agent, revocation path, audit, console does not narrow a PAT |
+| #642 (43.8) | Operator guide in `deployment.md` + user guide + six live rows on the stable cluster (public clone, push-after-card, second-repo refused until granted, three renewals, PAT, no value surfaces); `overview.md` / `status.md` / `lessons.md` sync |
+
+Order: S26 → ADR-021 → #637 + #638 → #639 → #640 + #641 → #642. Track 1 runs every live row.
+
 ## Not in this phase
 
 Scheduling and recurring agent work; multi-agent orchestration as a
@@ -756,7 +773,6 @@ through Jukebox); namespace-per-user tenancy and per-user sessions
 inside a shared agent; budgets and spend limits beyond metering, and a
 per-agent list of allowed models; storage snapshots, shared (RWX)
 volumes as a requirement, memory snapshots and density work; a companion
-Git server for team memory (a spike first); a user-facing "Connect
-GitHub" flow; Artie and a Record Store catalog page; a sandbox runtime
+Git server for team memory (a spike first); Artie and a Record Store catalog page; a sandbox runtime
 other than OpenShell; Kata as a default; the policy advisor's
 auto-approval mode.
