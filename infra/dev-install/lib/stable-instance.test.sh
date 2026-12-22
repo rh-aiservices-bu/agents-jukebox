@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lib/stable-instance.test.sh — proves the #400 (M29 29.2) second-instance
+# lib/stable-instance.test.sh - proves the #400 (M29 29.2) second-instance
 # parameterisation stays fixed:
 #
 # - the three OIDC client ids gain exactly CLIENT_ID_SUFFIX, and an empty
@@ -9,8 +9,8 @@
 # - the realm template's managed clients and their gateway-audience mapper
 #   are suffixed, while the shared api client is not;
 # - params.stable.env.example loads, and stable-commands.sh refuses to print
-#   the owner commands without a suffix or without a digest pin, and omits
-#   the shared `controller` step when it does print them;
+#   the owner commands without a digest pin, and prints the controller
+#   step (separate cluster owns its controller);
 # - check-stable.sh refuses a suffix-less params file before touching the
 #   cluster.
 #
@@ -170,8 +170,8 @@ loads_groups_clean_exported() {
 check 'an exported allowed-groups value does not leak into a file that omits it' \
   loads_groups_clean_exported "$PARAMS_DIR/valid.env"
 
-# 7. stable-commands.sh: digest and suffix are enforced, and the shared
-#    controller step is absent.
+# 7. stable-commands.sh: digest and suffix are enforced, and the
+#    controller step is present (separate cluster owns its controller).
 if (bash "$SCRIPT_DIR/../stable-commands.sh" -p "$PARAMS_DIR/valid.env") >/dev/null 2>&1; then
   printf 'FAIL: stable-commands.sh printed commands without a digest pin\n' >&2
   fail=1
@@ -183,11 +183,11 @@ sed 's/^CONSOLE_DIGEST=$/CONSOLE_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 if out=$(bash "$SCRIPT_DIR/../stable-commands.sh" -p "$PARAMS_DIR/pinned.env" 2>&1); then
   case "$out" in
     *"install.sh -p"*"controller"*)
-      printf 'FAIL: stable-commands.sh printed the shared controller step\n' >&2
-      fail=1
+      printf 'ok: stable-commands.sh prints the owner commands with controller\n'
       ;;
     *"install.sh -p"*)
-      printf 'ok: stable-commands.sh prints the owner commands without controller\n'
+      printf 'FAIL: stable-commands.sh printed no controller step\n' >&2
+      fail=1
       ;;
     *)
       printf 'FAIL: stable-commands.sh printed no install commands\n' >&2
