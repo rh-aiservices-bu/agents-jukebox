@@ -448,6 +448,9 @@ spec:
             - name: AUTH_DELEGATED_CLIENTS
               value: {{ .Values.console.auth.delegatedClients | quote }}
             {{- end }}
+            {{- /* #637 — the same non-secret pair is rendered for the token
+                   service (the service presentation rides the OIDC mount it
+                   already has; the console verifies azp/audience there). */}}
             {{- if .Values.console.apps.enabled }}
             - name: APPS_ENABLED
               value: "true"

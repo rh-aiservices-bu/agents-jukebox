@@ -84,6 +84,7 @@
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
       "protocol": "openid-connect",
+      "optionalClientScopes": ["agents-jukebox-api-audience"],
       "protocolMappers": [
         {
           "name": "agents-jukebox-gateway-self-audience",

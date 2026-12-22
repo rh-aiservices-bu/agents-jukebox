@@ -15,10 +15,19 @@
 {{- if not (hasPrefix "https://" (toString .Values.tokenService.apiBaseUrl)) }}
 {{- fail "tokenService.apiBaseUrl must start with https:// (the token service refuses a plaintext API base at boot)" }}
 {{- end }}
-{{- $rawConnections := .Values.tokenService.connections | default list }}
-{{- if eq (len $rawConnections) 0 }}
-{{- fail "tokenService.connections must contain at least one connection when tokenService.enabled=true" }}
+{{- if not .Values.console.auth.delegatedAudience }}
+{{- fail "console.auth.delegatedAudience is required when tokenService.enabled=true: the per-agent path polls the console's internal grants route with this audience (#637, ADR-017) — set console.auth.delegatedAudience and delegatedClients together" }}
 {{- end }}
+{{- if not .Values.console.auth.delegatedClients }}
+{{- fail "console.auth.delegatedClients is required when tokenService.enabled=true: the console must admit this pod's OIDC client azp on the internal grants route (#637) — set console.auth.delegatedAudience and delegatedClients together (the clients list must include this service's client id)" }}
+{{- end }}
+{{- $rawConnections := .Values.tokenService.connections | default list }}
+{{- $consoleUrl := .Values.tokenService.consoleUrl | default (printf "http://%s-console:%v" (include "agents-jukebox.fullname" .) .Values.console.port) }}
+{{- /* #637 — the per-agent path is the DEFAULT production shape (one
+       aj-github-<agentId> provider per agent, scoped to that agent's grant
+       ids). Connections renew only when their `renew` is not false (the
+       pre-#637 orchestra path); a deployment with per-agent-only mints lists
+       its Apps with `renew: false` purely as the installation→key registry. */}}
 {{- /* Normalize each connection once: required fields fail the render, the
        keyFile default (`<name>.pem`) rides the env JSON and the Secret
        items so the pod and the loader can never disagree. */}}
@@ -48,7 +57,14 @@
 {{- $_ := set $names $connection.name true }}
 {{- $_ := set $providers $connection.provider true }}
 {{- $keyFile := default (printf "%s.pem" $connection.name) $connection.keyFile }}
-{{- $normalized := dict "name" $connection.name "appId" (toString $connection.appId) "installationId" (toString $connection.installationId) "provider" $connection.provider "keyFile" $keyFile }}
+{{- $renew := true }}
+{{- if eq (toString $connection.renew) "false" }}{{- $renew = false }}{{- end }}
+{{- /* The provider name becomes the pre-#637 singleton only for connections
+       that renew; a renew:false entry is the per-agent installation→key
+       registry (the service derives names as aj-github-<agentId>). Both
+       still require a unique "provider" value: the registry is keyed as a
+       connection entry, never as a pod-wide name to compose. */}}
+{{- $normalized := dict "name" $connection.name "appId" (toString $connection.appId) "installationId" (toString $connection.installationId) "provider" $connection.provider "keyFile" $keyFile "renew" $renew }}
 {{- if $connection.credentialKeys }}
 {{- $_ := set $normalized "credentialKeys" $connection.credentialKeys }}
 {{- end }}
@@ -168,6 +184,29 @@ spec:
               value: {{ .Values.tokenService.renewBeforeMs | int | quote }}
             - name: TOKEN_SERVICE_MINT_TIMEOUT_MS
               value: {{ .Values.tokenService.mintTimeoutMs | int | quote }}
+            # #637 — the per-agent path: the service polls the console's
+            # internal grants route (the in-cluster Service; the OIDC bearer
+            # this pod already mounts) for the runtime (agent, installation,
+            # repositories) projection. The OIDC client secret is a mounted
+            # file PATH only (inv 6); the value never reaches env or the
+            # chart. Dual-host is the owed live row; the empty default
+            # composes one github-https provider per agent.
+            - name: TOKEN_SERVICE_CONSOLE_URL
+              value: {{ $consoleUrl | quote }}
+            # #637 — the audience this service presents at the console's
+            # internal route: the console's AUTH_DELEGATED_AUDIENCE, rendered
+            # from the SAME values key so they can never drift apart.
+            # The token endpoint is derived from the SAME OIDC_ISSUER this pod
+            # already carries; the per-agent bearer rides the gateway OIDC
+            # client id + secret mount (no second client, no second Secret).
+            - name: TOKEN_SERVICE_CONSOLE_AUDIENCE
+              value: {{ .Values.console.auth.delegatedAudience | default "" | quote }}
+            {{- if .Values.tokenService.consoleTokenScope }}
+            - name: TOKEN_SERVICE_CONSOLE_TOKEN_SCOPE
+              value: {{ .Values.tokenService.consoleTokenScope | quote }}
+            {{- end }}
+            - name: TOKEN_SERVICE_DUAL_HOST_PROFILE
+              value: {{ .Values.tokenService.dualHostProfile | default "" | quote }}
           volumeMounts:
             # mTLS client certs — the chart's own secret, mounted by name
             # only (no credential material in the chart).
@@ -185,6 +224,7 @@ spec:
             - name: github-apps
               mountPath: {{ .Values.tokenService.keyDir | quote }}
               readOnly: true
+
           ports:
             - name: http
               containerPort: {{ .Values.tokenService.port }}
@@ -223,4 +263,5 @@ spec:
               - key: {{ $keyFile | quote }}
                 path: {{ $keyFile | quote }}
               {{- end }}
+
 {{- end }}

@@ -19,6 +19,10 @@ export interface GitHubAppTokenRequest {
   appId: string;
   installationId: string;
   privateKeyPem: string;
+  /** #637 — the granted repository ids this token may reach. Absent = an
+   *  installation-wide token (the pre-#637 connection path; the per-agent
+   *  path always passes it). */
+  repositoryIds?: readonly number[];
 }
 
 export interface GitHubAppClient {
@@ -113,6 +117,12 @@ export function createGitHubAppClient(options: {
         request.installationId,
       )}/access_tokens`;
       let response: Response;
+      const bodyJson =
+        request.repositoryIds === undefined
+          ? undefined
+          : JSON.stringify({
+              repositories: request.repositoryIds.map((id) => ({ id })),
+            });
       try {
         response = await fetchImpl(url, {
           method: 'POST',
@@ -120,7 +130,9 @@ export function createGitHubAppClient(options: {
             authorization: `Bearer ${jwt}`,
             accept: GITHUB_ACCEPT,
             'x-github-api-version': GITHUB_API_VERSION,
+            ...(bodyJson === undefined ? {} : { 'content-type': 'application/json' }),
           },
+          ...(bodyJson === undefined ? {} : { body: bodyJson }),
           signal: AbortSignal.timeout(options.timeoutMs),
         });
       } catch (err) {

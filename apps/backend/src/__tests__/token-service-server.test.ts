@@ -30,7 +30,7 @@ function captureStream(): { stream: Writable; text: () => string } {
   return { stream, text: () => chunks.join('') };
 }
 
-function configFixture(): TokenServiceConfig {
+function configFixture(overrides: Partial<TokenServiceConfig> = {}): TokenServiceConfig {
   return {
     gateway: {
       gateway: 'https://gateway.example.invalid:18080',
@@ -48,6 +48,15 @@ function configFixture(): TokenServiceConfig {
     mintTimeoutMs: 10_000,
     connections: [],
     privateKeys: new Map(),
+    ...overrides,
+  };
+}
+
+function fakePerAgent() {
+  return {
+    tick: vi.fn().mockResolvedValue({ slots: 0, delivered: 0, failed: 0, skipped: 0, deleted: 0 }),
+    start: vi.fn(),
+    stop: vi.fn().mockResolvedValue(undefined),
   };
 }
 
@@ -104,6 +113,35 @@ describe('createTokenServiceApp', () => {
     expect(renewer.start).toHaveBeenCalledTimes(1);
     await app.close();
     expect(renewer.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts the per-agent renewer when one is injected and stops it on close', async () => {
+    const perAgent = fakePerAgent();
+    const app = await createTokenServiceApp({
+      config: configFixture({ consoleUrl: 'http://console.example:3000' }),
+      logger: false,
+      renewer: fakeRenewer(),
+      perAgent,
+    });
+
+    expect(perAgent.start).toHaveBeenCalledTimes(1);
+    await app.close();
+    expect(perAgent.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('close stops the connection renewer and the per-agent renewer together', async () => {
+    const renewer = fakeRenewer();
+    const perAgent = fakePerAgent();
+    const app = await createTokenServiceApp({
+      config: configFixture({ consoleUrl: 'http://console.example:3000' }),
+      logger: false,
+      renewer,
+      perAgent,
+    });
+
+    await app.close();
+    expect(renewer.stop).toHaveBeenCalledTimes(1);
+    expect(perAgent.stop).toHaveBeenCalledTimes(1);
   });
 
   it('registers the loaded App private keys with the log scrubber', async () => {

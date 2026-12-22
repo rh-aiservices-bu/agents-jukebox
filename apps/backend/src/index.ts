@@ -120,6 +120,7 @@ import {
   createPermissionSweeper,
   createRetentionSweeper,
   createSessionBus,
+  githubProviderName,
   SESSION_FILES_MAX_BYTES_DEFAULT,
   SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
   SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
@@ -494,6 +495,10 @@ async function run(): Promise<void> {
           // #353 — deterministic, so no extra read is needed; a missing
           // provider is an `allowMissing` delete at teardown.
           channelProviderName(agentId),
+          // #638 — the App provider slot is deterministic too; the runtime
+          // only composed it when the deployment configured the App, and
+          // teardown's allowMissing delete is harmless otherwise.
+          githubProviderName(agentId),
         ]),
       // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
       // spans wait the same bound the runtime's start/stop/recreate do.

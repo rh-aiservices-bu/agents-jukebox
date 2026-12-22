@@ -41,6 +41,7 @@ function connection(overrides: Partial<GitHubAppConnection> = {}): GitHubAppConn
     provider: 'github-app-pilot',
     keyFile: 'pilot.pem',
     credentialKeys: ['GIT_TOKEN'],
+    renew: true,
     ...overrides,
   };
 }

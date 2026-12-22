@@ -644,8 +644,11 @@ Values (`tokenService.*`):
 | `mintTimeoutMs` | `10000` | `TOKEN_SERVICE_MINT_TIMEOUT_MS` (1000–60000): the GitHub mint request timeout. |
 | `githubAppSecretName` | `""` | REQUIRED when enabled: the existing Secret holding the Apps' private keys, one key per connection `keyFile`. Mounted by name only, read-only, `defaultMode: 0400`; the value never enters the chart or env. |
 | `keyDir` | `/etc/agents-jukebox-github-apps` | `GITHUB_APP_KEY_DIR`: the mount path of that Secret (the env carries this path only). |
-| `connections` | `[]` | `GITHUB_APP_CONNECTIONS`: one entry per GitHub App installation (1–16 when enabled). `name` (`^[a-z][a-z0-9-]{0,30}$`, unique), `appId` and `installationId` (non-secret decimal **strings**), `provider` (unique OpenShell instance name), optional `keyFile` (default `<name>.pem`) and optional `credentialKeys` (1–4 unique env-var names, default `["GIT_TOKEN"]`). |
-| `resources` | `{}` | The container's resources; the service mints on a timer and writes one provider per connection. |
+| `connections` | `[]` | `GITHUB_APP_CONNECTIONS`: one entry per GitHub App installation (0–16 when enabled; 0 refused at boot). `name` (`^[a-z][a-z0-9-]{0,30}$`, unique), `appId` and `installationId` (non-secret decimal **strings**), `provider` (unique OpenShell instance name), optional `keyFile` (default `<name>.pem`), optional `credentialKeys` (1–4 unique env-var names, default `["GIT_TOKEN"]`), and optional `renew` (`true` default — an installation-wide token is minted into `provider`; `false` = registry-only: the per-agent path still needs this entry to hold the App key, but no installation-wide token is minted). |
+| `consoleUrl` | `""` | #637: the base URL the per-agent path polls for the `(agent, installation, repositories)` projection — default derives `http://<release>-console:<console.port>` at render. The in-cluster Service; the bearer is the OIDC client-credentials grant this pod already carries for the gateway (the console verifies the AUTH_DELEGATED_AUDIENCE audience and the AUTH_DELEGATED_CLIENTS azp allow-list; the operator configures the console to admit this pod's client). |
+| `consoleTokenScope` | `""` | #637: the Keycloak scope whose audience mapper emits the delegated API audience (`agents-jukebox-api-audience` in the shipped realm). Set only when the operator renamed it. |
+| `dualHostProfile` | `""` | #637/S26-Q3 (documented alternative, off until the owed live row clears): a profile id carrying both `github.com:443` and `api.github.com:443` on ONE token. Empty = the configured `profile` (one provider per agent, github.com only; REST via the owner-run profile). The shape is switchable, never hard-coded. |
+| `resources` | `{}` | The container's resources; the service mints on a timer and writes one provider per slot (one per connection, one per (agent, installation) for the per-agent path). |
 
 The Deployment's other env is shared with the console — `OPENSHELL_GATEWAY`,
 `OPENSHELL_WORKSPACE`, the `OPENSHELL_CLIENT_CERT`/`KEY`/`CA_CERT` **paths**,
@@ -691,6 +694,57 @@ owns credentials, the console owns bindings):
 3. as the agent owner, attach it:
    `PUT /api/agents/:id/shared-providers`;
 4. start (or recreate) the agent — the attach lands on the next create.
+
+## Per-agent, repository-scoped mint (#637, M43 43.3)
+
+The connection loop above stays the orchestra's path (two Apps, one installation each, boot-fixed
+config). Since M43 43.3 the service ALSO runs a **per-agent path**, the DEFAULT production shape:
+one token per agent, scoped to exactly the repositories that agent was granted, renewed on its own
+schedule, with no operator step after the App is installed.
+
+What it does:
+
+- polls the console's `GET /internal/github-grants` (the in-cluster Service — plain HTTP inside
+  the namespace; the bearer is the OIDC client-credentials grant this pod already carries) for
+  the `(agent, installation, repository ids)` projection; the console answers ids only and never
+  a token;
+- skips slots whose grant is PAT-mode (#641's relay owns that slot) and slots whose agent is
+  `stopped`/`absent` (`agents.desired_state`);
+- mints with `repositories: [{id}]` (S26 Q5's narrowing — GitHub refuses repositories outside the
+  installation, so a grant outside the installation arrives as a mint error with a fixed code,
+  never as a token that overreaches);
+- delivers into ONE provider instance per agent — the `aj-github-<agentId>` slot the console
+  composed at sandbox create (the same slot the empty sentinel rides). Removing the LAST grant
+  for a (agent, installation) deletes the provider instance, which is the supervisor-snapshot-safe
+  immediate cut; GitHub's own expiry is the bound otherwise;
+- renews with ADR-020's discipline: per-slot wake-up shortened to land on the renewal point, at
+  most one in-flight renewal per (agent, installation), `credentialExpirationTimes` = GitHub's
+  `expires_at`, at most ≤1 h tokens; removing any grant narrows the NEXT token's `repositories`;
+- after each delivery posts the delivery-done signal to the console
+  (`POST /internal/github-grants/resolve`) naming the delivered repository names; the console
+  resolves matching open pending requests to `allowed` and pushes the reply to the holding pod
+  (multi-replica safe through the channel relay). A missed delivery-done leaves the waiting helper
+  to expire on its own bounded wait (never a silent eternal block).
+
+The App keys for the per-agent path come from the SAME `tokenService.connections` list — a registry-only
+connection (`renew: false`) registers the App without minting an installation-wide token; the per-agent
+path looks up `installationId → appId + keyFile` there and nothing else. Zero connections refuses the
+boot (no key source); every connection `renew: false` without `consoleUrl` also refuses it.
+
+Prerequisites beyond the connection path:
+
+- the operator configures the console's delegated bearer to admit this pod's OIDC
+  client — `AUTH_DELEGATED_CLIENTS` must include the gateway client id (the shipped realm maps
+  `agents-jukebox-api-audience` onto the gateway client as an OPTIONAL scope; the chart renders
+  `TOKEN_SERVICE_CONSOLE_TOKEN_SCOPE` from `tokenService.consoleTokenScope` when renamed), and
+  `AUTH_DELEGATED_AUDIENCE` must equal the value this service presents;
+- the dual-host alternative (S26-Q3) is documented and switchable via `tokenService.dualHostProfile`;
+  the one-`github-https`-per-agent shape composes github.com only and keeps REST on the owner-run
+  `github-api` profile.
+
+Removing a connection or dropping `enabled` stops the connection loop; the per-agent path's slots
+survive until the last grant is removed (the console's grant store is the truth). Deleting the agent
+STOP-deletes its provider (`aj-github-<agentId>` joins the teardown list) and its grant rows cascade.
 
 The sandbox only ever holds the **placeholder**: the profile substitutes the
 token at the endpoint, and the sandbox env carries

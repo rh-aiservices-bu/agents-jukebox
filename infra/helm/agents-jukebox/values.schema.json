@@ -427,6 +427,21 @@
           "maximum": 65535,
           "description": "PORT: the container port the `/health` probes use (default 8090). The service refuses to boot outside 1-65535."
         },
+        "consoleTokenScope": {
+          "type": "string",
+          "pattern": "^[a-z0-9._-]*$",
+          "description": "#637: the Keycloak scope whose audience mapper emits the delegated API audience (default `agents-jukebox-api-audience`, the shipped realm's scope). Set only when the operator renamed it."
+        },
+        "consoleUrl": {
+          "type": "string",
+          "pattern": "^(|(https?)://[^?#]+)$",
+          "description": "#637: the base URL the per-agent path polls (default: the derived in-cluster Service — `http://<fullname>-console:<console.port>`). Set to an absolute URL to point elsewhere. The OIDC client-credentials bearer rides AUTHORIZATION (the console verifies the audience AUTH_DELEGATED_AUDIENCE and the azp allow-list AUTH_DELEGATED_CLIENTS, which the operator configures to admit this pod's client). The pod already mounts that client's Secret; no new Secret custody."
+        },
+        "dualHostProfile": {
+          "type": "string",
+          "pattern": "^[a-z0-9._-]{0,128}$",
+          "description": "#637/S26-Q3 (documented alternative, off by default): the profile id to use for a DUAL-HOST profile carrying both github.com and api.github.com with the same token. Empty (the default) = ONE github-https provider per agent (github.com only; the REST leg stays on the owner-run github-api profile). The dual-host shape is the owed live row; leave empty until it clears."
+        },
         "profile": {
           "type": "string",
           "pattern": "^[a-z0-9._-]{1,128}$",
@@ -488,7 +503,12 @@
               "provider": {
                 "type": "string",
                 "pattern": "^[a-z0-9._-]{1,128}$",
-                "description": "The OpenShell provider instance name this connection delivers into (unique). Created on the first delivery, updated in place afterwards."
+                "description": "The OpenShell provider instance name this connection delivers into (unique). Created on the first delivery, updated in place afterwards. With `renew: false` this name is not composed at all — the connection is then purely the per-agent installation→key registry."
+              },
+              "renew": {
+                "type": "boolean",
+                "default": true,
+                "description": "#637: false (the orchestra/legacy-pivot case) — no installation-wide token is minted or renewed for this App; the connection is only the registry the per-agent path looks up (installationId → appId + keyFile). Default true: byte-identical behaviour to pre-#637 for existing deployments."
               },
               "keyFile": {
                 "type": "string",

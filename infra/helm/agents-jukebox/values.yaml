@@ -335,6 +335,33 @@ tokenService:
   # OpenShell profile id used for every provider instance this service creates.
   profile: github-https
   apiBaseUrl: https://api.github.com
+  # #637 — the per-agent path (the DEFAULT production shape since M43 43.3):
+  # the service polls the console's internal grants route
+  # (`GET /internal/github-grants`, the in-cluster Service — plain HTTP on the
+  # Service port, the network boundary is the namespace; the bearer is the
+  # OIDC client-credentials grant this pod already carries for the gateway)
+  # for the runtime (agent, installation, repositories) projection and mints
+  # ONE token per agent scoped to that agent's granted repository ids
+  # (`repositories`). The console verifies the AUTH_DELEGATED_AUDIENCE audience
+  # and the AUTH_DELEGATED_CLIENTS azp allow-list — the operator configures
+  # the console to admit this pod's client. One provider instance per agent
+  # (`aj-github-<agentId>` — the same slot the console composed at sandbox
+  # create), renewed independently of the chart-listed connections.
+  # The chart-listed connections renew only when their `renew` field is not
+  # `false` (the orchestra path keeps working unchanged; "two paths", ADR-021).
+  # Empty = the derived `http://<fullname>-console:<console.port>` — no
+  # cluster domain to configure. Set to an absolute URL to point elsewhere.
+  consoleUrl: ""
+  # #637 — the Keycloak scope whose audience mapper emits the delegated API
+  # audience. The shipped realm maps `agents-jukebox-api-audience`; set only
+  # when the operator renamed it.
+  consoleTokenScope: ""
+  # #637/S26-Q3 (documented alternative, off until the owed live row clears):
+  # "" = ONE github-https provider per agent (github.com only; the REST leg
+  # stays on the owner-run github-api profile). A dual-host profile id here
+  # mints one token that rides both legs; the shape is switchable, never
+  # hard-coded.
+  dualHostProfile: ""
   # TOKEN_SERVICE_POLL_MS / TOKEN_SERVICE_RENEW_BEFORE_MS /
   # TOKEN_SERVICE_MINT_TIMEOUT_MS (the service refuses to boot outside the
   # ranges in values.schema.json, and when renewBeforeMs < 2 × pollMs: a
@@ -359,6 +386,9 @@ tokenService:
   #    provider: github-app-pilot
   #    keyFile: pilot.pem
   #    credentialKeys: ["GIT_TOKEN"]
+  #    renew: true          # false = this App only holds the installation→key registry for the
+                   #          per-agent path (no installation-wide token renewed into
+                   #          `provider`); default true keeps the pre-#637 behaviour.
   resources: {}
 # Per-agent volumes (#79, ADR-010 as amended; #401): one PVC `agent-<id>`
 # per agent, created by the backend. `accessMode` is the claim's access
