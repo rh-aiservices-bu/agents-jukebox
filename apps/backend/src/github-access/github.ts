@@ -137,6 +137,37 @@ export function isGithubNumericId(value: string): boolean {
   return NUMERIC_ID.test(value);
 }
 
+/** #640 — shared tail of the full-name-only grant resolution: the caller
+ *  collects the (claimed, covering) installations; this decides. `null`
+ *  repositoryId means an `all` installation covers the name but records no
+ *  repository id to mint against (`unresolved_repository`). */
+export function coveredInstallationsAnswer(
+  covered: Array<{ installationId: string; repositoryId: string | null }>,
+  repositoryFullName: string,
+): {
+  kind: 'match' | 'ambiguous' | 'unresolved' | 'no_match';
+  installationId?: string;
+  repositoryId?: string;
+  repositoryFullName?: string;
+} {
+  if (covered.length > 1) {
+    return { kind: 'ambiguous' };
+  }
+  const only = covered[0];
+  if (only === undefined) {
+    return { kind: 'no_match' };
+  }
+  if (only.repositoryId === null) {
+    return { kind: 'unresolved' };
+  }
+  return {
+    kind: 'match',
+    installationId: only.installationId,
+    repositoryId: only.repositoryId,
+    repositoryFullName,
+  };
+}
+
 /** The install page the deployment's App answers at (`slug`, the public page
  *  name — not the client id). */
 export function githubInstallUrl(appSlug: string): string {

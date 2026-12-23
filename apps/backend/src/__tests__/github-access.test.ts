@@ -307,3 +307,179 @@ describe('#638 — pending requests and internal grants projection', () => {
     expect(resolvedRow?.resolution).toBe('not_possible');
   });
 });
+
+describe('#640 — full-name-only grants (the browser never sees the ids)', () => {
+  async function setupSelected(options?: { install2?: boolean }) {
+    const store = createMemoryGithubAccessStore();
+    await seedGithubInstallation(store, {
+      installationId: '555',
+      accountId: '999',
+      accountType: 'Organization',
+      repositorySelection: 'selected',
+      repositories: [
+        { id: '42', fullName: 'acme/infra' },
+        { id: '43', fullName: 'acme/docs' },
+      ],
+      recordedBy: OWNER.sub,
+    });
+    if (options?.install2 === true) {
+      await seedGithubInstallation(store, {
+        installationId: '556',
+        accountId: '998',
+        accountType: 'Organization',
+        repositorySelection: 'selected',
+        repositories: [{ id: '77', fullName: 'acme/infra' }],
+        recordedBy: OWNER.sub,
+      });
+    }
+    const { app, agentA } = await buildApp({ store });
+    return { app, store, agentA };
+  }
+
+  it('full name alone grants it when exactly one claimed installation covers it', async () => {
+    const { app, agentA } = await setupSelected();
+    const inject = withSession(app, OWNER);
+    const res = await inject({
+      method: 'POST',
+      url: `/api/agents/${agentA.id}/github-grants`,
+      payload: { repositoryFullName: 'acme/infra' },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({
+      grant: { installationId: '555', repositoryId: '42', repositoryFullName: 'acme/infra' },
+    });
+    // The grant is named by the resolved ids, so the token service can mint.
+    const listed = await inject({ method: 'GET', url: `/api/agents/${agentA.id}/github-grants` });
+    expect(listed.json()).toMatchObject({ grants: [{ repositoryId: '42' }] });
+    await app.close();
+  });
+
+  it('no covering installation answers 400 not_in_installation', async () => {
+    const { app, agentA } = await setupSelected();
+    const inject = withSession(app, OWNER);
+    const res = await inject({
+      method: 'POST',
+      url: `/api/agents/${agentA.id}/github-grants`,
+      payload: { repositoryFullName: 'acme/elsewhere' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: { code: 'not_in_installation' } });
+    await app.close();
+  });
+
+  it('two claimed installations covering the repository answers 409 ambiguous_installation', async () => {
+    const { app, agentA } = await setupSelected({ install2: true });
+    const inject = withSession(app, OWNER);
+    const res = await inject({
+      method: 'POST',
+      url: `/api/agents/${agentA.id}/github-grants`,
+      payload: { repositoryFullName: 'acme/infra' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: { code: 'ambiguous_installation' } });
+    await app.close();
+  });
+
+  it('an all-installations claim with no snapshot row answers 409 unresolved_repository', async () => {
+    const store = createMemoryGithubAccessStore();
+    await seedGithubInstallation(store, {
+      installationId: '557',
+      accountId: '997',
+      accountType: 'Organization',
+      repositorySelection: 'all',
+      repositories: [],
+      recordedBy: OWNER.sub,
+    });
+    const { app, agentA } = await buildApp({ store });
+    const inject = withSession(app, OWNER);
+    const res = await inject({
+      method: 'POST',
+      url: `/api/agents/${agentA.id}/github-grants`,
+      payload: { repositoryFullName: 'acme/infra' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: { code: 'unresolved_repository' } });
+    await app.close();
+  });
+
+  it('an owner without a claim for the covering installation is refused, never granted', async () => {
+    const store = createMemoryGithubAccessStore();
+    // The agent is owned by OWNER, but the installation is claimed by someone else.
+    await seedGithubInstallation(store, {
+      installationId: '559',
+      accountId: '996',
+      accountType: 'Organization',
+      repositorySelection: 'selected',
+      repositories: [{ id: '88', fullName: 'acme/infra' }],
+      recordedBy: STRANGER.sub,
+    });
+    const { app, agentA } = await buildApp({ store });
+    const inject = withSession(app, OWNER);
+    const res = await inject({
+      method: 'POST',
+      url: `/api/agents/${agentA.id}/github-grants`,
+      payload: { repositoryFullName: 'acme/infra' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: { code: 'not_in_installation' } });
+    expect(await store.listGrants(agentA.id)).toHaveLength(0);
+    await app.close();
+  });
+
+  it('a malformed repository name is a 400 before any resolution', async () => {
+    const { app, agentA } = await setupSelected();
+    const inject = withSession(app, OWNER);
+    for (const name of ['acme/', '/infra', 'acme/infra/extra', '', 'a b/c']) {
+      const res = await inject({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/github-grants`,
+        payload: { repositoryFullName: name },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ error: { code: 'invalid_body' } });
+    }
+    await app.close();
+  });
+
+  it('a half triple (one id only) is a 400, never a silent full-name fallback', async () => {
+    const { app, agentA } = await setupSelected();
+    const inject = withSession(app, OWNER);
+    const res = await inject({
+      method: 'POST',
+      url: `/api/agents/${agentA.id}/github-grants`,
+      payload: { repositoryFullName: 'acme/infra', installationId: '555' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: { code: 'invalid_body' } });
+    await app.close();
+  });
+
+  it('the explicit triple still wins over any snapshot (unchanged behaviour)', async () => {
+    const { app, agentA } = await setupSelected({ install2: true });
+    const inject = withSession(app, OWNER);
+    // Triple names installation 555 explicitly even though 556 also covers it.
+    const res = await inject({
+      method: 'POST',
+      url: `/api/agents/${agentA.id}/github-grants`,
+      payload: { installationId: '555', repositoryId: '42', repositoryFullName: 'acme/infra' },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({
+      grant: { installationId: '555', repositoryId: '42', repositoryFullName: 'acme/infra' },
+    });
+    await app.close();
+  });
+
+  it('full-name resolution is case-insensitive on input and stores lowercase', async () => {
+    const { app, agentA } = await setupSelected();
+    const inject = withSession(app, OWNER);
+    const res = await inject({
+      method: 'POST',
+      url: `/api/agents/${agentA.id}/github-grants`,
+      payload: { repositoryFullName: 'ACME/INFRA' },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({ grant: { repositoryFullName: 'acme/infra' } });
+    await app.close();
+  });
+});
