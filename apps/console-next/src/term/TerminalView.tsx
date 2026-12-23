@@ -9,6 +9,7 @@ import { mapLifecycleError, startAgent } from '@agents-jukebox/client-logic/agen
 import type { AgentSummary } from '@agents-jukebox/shared';
 import { type ReactElement, useEffect, useRef, useState } from 'react';
 import { useAgentsContext } from '../data/agents';
+import { GithubAccessCard } from '../github/GithubAccessCard';
 import { useUi } from '../settings/UiProvider';
 import { createEngine, type TerminalEngine } from './engine';
 import {
@@ -198,6 +199,8 @@ export function TerminalView({
         <span className="head-gap" />
         {text === null ? null : <span className="stream-state">{text}</span>}
       </div>
+
+      <GithubAccessCard agentId={agent.id} agentName={agent.name} surface="terminal" />
 
       {searchOpen ? (
         <form

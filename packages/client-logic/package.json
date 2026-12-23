@@ -12,6 +12,10 @@
       "types": "./dist/agentApi.d.ts",
       "import": "./dist/agentApi.js"
     },
+    "./githubAccess": {
+      "types": "./dist/githubAccess.d.ts",
+      "import": "./dist/githubAccess.js"
+    },
     "./agentStore": {
       "types": "./dist/agentStore.d.ts",
       "import": "./dist/agentStore.js"

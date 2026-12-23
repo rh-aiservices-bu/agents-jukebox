@@ -1569,3 +1569,73 @@ function normalizeHostToken(host: string): string {
   token = token.toLowerCase();
   return token.endsWith('.') ? token.slice(0, -1) : token;
 }
+
+// ── #640 — the GitHub-access REST surface (grants list/add/remove, the
+// caller's installations, pending requests). Ids + the lowercase `owner/repo`
+// the caller already knows; never a token, never GitHub's body text.
+
+/** `GET /api/github/installations` — the installations the caller proved
+ *  they may act on (the OAuth Setup round-trip). No repository list. */
+export interface GithubInstallationsResponse {
+  configured: boolean;
+  installUrl: string | null;
+  installations: GithubInstallationWire[];
+}
+export interface GithubInstallationWire {
+  installationId: string;
+  accountId: string;
+  accountType: string;
+  /** `selected` = the installation snapshot records repository rows; `all`
+   *  = it does not (see the grants route: an `all` match with no rows is
+   *  `unresolved_repository`). */
+  repositorySelection: 'all' | 'selected';
+  createdAt: string;
+}
+export function githubInstallationsPath(): string {
+  return '/api/github/installations';
+}
+
+/** One granted repository: ids + the lowercase name. */
+export interface GithubGrant {
+  agentId: string;
+  installationId: string;
+  repositoryId: string;
+  repositoryFullName: string;
+  createdAt: string;
+}
+export interface GithubGrantsResponse {
+  grants: GithubGrant[];
+}
+/** Write body. The explicit triple wins; a full-name-only body resolves
+ *  server-side (see the grants route). */
+export interface CreateGithubGrantRequest {
+  installationId?: string;
+  repositoryId?: string;
+  repositoryFullName: string;
+}
+/** 201 answer to a grant write. */
+export interface CreateGithubGrantResponse {
+  grant: GithubGrant;
+}
+export function agentGithubGrantsPath(agentId: string): string {
+  return `/api/agents/${encodeURIComponent(agentId)}/github-grants`;
+}
+export function agentGithubGrantRemovePath(agentId: string, repositoryId: string): string {
+  return `${agentGithubGrantsPath(agentId)}/${encodeURIComponent(repositoryId)}`;
+}
+
+/** One open pending request the owner may act on. */
+export interface GithubPendingRequest {
+  id: string;
+  requestId: string;
+  /** Absent for administrators listing for supervision (invariant 9). */
+  repositoryFullName?: string;
+  createdAt: string;
+  expiresAt: string;
+}
+export interface GithubPendingRequestsResponse {
+  requests: GithubPendingRequest[];
+}
+export function agentGithubAccessRequestsPath(agentId: string): string {
+  return `/api/agents/${encodeURIComponent(agentId)}/github-access/requests`;
+}

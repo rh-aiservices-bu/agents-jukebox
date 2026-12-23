@@ -1310,3 +1310,113 @@ textarea {
 .quota-link {
   color: var(--aj-link);
 }
+
+/* ---------- GitHub access card (#640) ---------- */
+
+.github-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 8px 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--aj-warn-line);
+  border-radius: var(--aj-shape-card);
+  background: var(--aj-warn-bg);
+  max-width: 74ch;
+}
+
+.github-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.github-card-title h4 {
+  margin: 0;
+  font-size: 0.92rem;
+}
+
+.github-card-title .head-gap {
+  flex: 1;
+}
+
+.github-card-row {
+  padding: 10px 12px;
+  border: 1px solid var(--aj-line);
+  border-radius: var(--aj-shape-item);
+  background: var(--aj-surface-alt);
+}
+
+.github-card-row p {
+  margin: 0 0 8px;
+  color: var(--aj-text-muted);
+  font-size: 0.86rem;
+  white-space: pre-wrap;
+}
+
+.github-card-row p:last-child {
+  margin-bottom: 0;
+}
+
+.github-card-row p strong {
+  color: var(--aj-text);
+}
+
+.github-card-repo {
+  font-family: var(--aj-font-mono);
+  font-size: 0.82rem;
+}
+
+.github-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.github-card-pat {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px dashed var(--aj-line);
+  border-radius: var(--aj-shape-item);
+  color: var(--aj-text-muted);
+  font-size: 0.82rem;
+}
+
+.github-card-pat p {
+  margin: 0;
+}
+
+.github-card-outcome {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--aj-line);
+  border-radius: var(--aj-shape-item);
+  background: var(--aj-surface-alt);
+  font-size: 0.84rem;
+}
+
+.github-card-outcome p {
+  flex: 1;
+  margin: 0;
+}
+
+.grant-section {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--aj-line);
+}
+
+.grant-section h5 {
+  margin: 0 0 6px;
+  color: var(--aj-text-muted);
+  font-size: 0.74rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.grant-section code.cred-label {
+  font-family: var(--aj-font-mono);
+  font-size: 0.82rem;
+}
