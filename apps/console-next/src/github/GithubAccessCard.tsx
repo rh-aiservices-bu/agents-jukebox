@@ -101,6 +101,7 @@ export function GithubAccessCard({
     actionErrorCode,
     busyRequestId,
     lastOutcome,
+    dismissRow,
   } = state;
 
   // Nothing to render: no open requests and no remembered outcome.
@@ -149,7 +150,9 @@ export function GithubAccessCard({
 
       {(requests ?? []).map((request) => (
         <RequestRow
-          key={request.id}
+          key={request.requestId}
+          dismissible={request.lastEventState !== 'pending'}
+          onDismiss={() => dismissRow(request.requestId)}
           request={request}
           agentName={agentName}
           installations={installations}
@@ -173,6 +176,8 @@ function RequestRow({
   patChosen,
   onPatChosen,
   onGrant,
+  dismissible,
+  onDismiss,
 }: {
   request: GithubCardRequest;
   agentName: string;
@@ -182,6 +187,8 @@ function RequestRow({
   patChosen: boolean;
   onPatChosen: () => void;
   onGrant: () => void;
+  dismissible: boolean;
+  onDismiss: () => void;
 }): ReactElement {
   const fullName = request.repositoryFullName;
   const eventState = request.lastEventState;
@@ -216,6 +223,14 @@ function RequestRow({
       </p>
       <p className="muted" role="status">
         {requestStateCopy(eventState)}
+        {dismissible ? (
+          <>
+            {' '}
+            <button type="button" className="btn btn-quiet btn-small" onClick={onDismiss}>
+              Dismiss
+            </button>
+          </>
+        ) : null}
       </p>
 
       {notCovered ? (
