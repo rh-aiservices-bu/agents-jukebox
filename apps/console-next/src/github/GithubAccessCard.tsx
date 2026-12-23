@@ -223,14 +223,6 @@ function RequestRow({
       </p>
       <p className="muted" role="status">
         {requestStateCopy(eventState)}
-        {dismissible ? (
-          <>
-            {' '}
-            <button type="button" className="btn btn-quiet btn-small" onClick={onDismiss}>
-              Dismiss
-            </button>
-          </>
-        ) : null}
       </p>
 
       {notCovered ? (
@@ -347,6 +339,14 @@ function RequestRow({
           </div>
         </>
       )}
+
+      {dismissible ? (
+        <div className="github-card-row-footer">
+          <button type="button" className="btn btn-quiet btn-small" onClick={onDismiss}>
+            Dismiss
+          </button>
+        </div>
+      ) : null}
 
       {actionErrorCode === 'ambiguous_installation' ||
       actionErrorCode === 'unresolved_repository' ? (

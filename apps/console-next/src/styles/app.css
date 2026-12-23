@@ -1420,3 +1420,7 @@ textarea {
   font-family: var(--aj-font-mono);
   font-size: 0.82rem;
 }
+
+.github-card-row-footer {
+  margin-top: 8px;
+}
