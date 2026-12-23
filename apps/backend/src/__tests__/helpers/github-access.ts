@@ -7,8 +7,7 @@ import type {
   GithubPendingRequest,
   GithubRepoGrant,
 } from '../../github-access/github.js';
-import { isGithubAccessOutcome } from '../../github-access/github.js';
-import { coveredInstallationsAnswer } from '../../github-access/github.js';
+import { coveredInstallationsAnswer, isGithubAccessOutcome } from '../../github-access/github.js';
 import type { GithubAccessStore } from '../../github-access/store.js';
 export type MemoryGithubAccessStore = GithubAccessStore;
 
@@ -86,7 +85,10 @@ export function createMemoryGithubAccessStore(): MemoryGithubAccessStore {
         const repos = installationRepos.get(installation.installationId) ?? [];
         const row = repos.find((repo) => repo.fullName === fullName);
         if (row !== undefined) {
-          covered.push({ installationId: installation.installationId, repositoryId: row.repositoryId });
+          covered.push({
+            installationId: installation.installationId,
+            repositoryId: row.repositoryId,
+          });
         }
       }
       const answer = coveredInstallationsAnswer(covered, fullName);

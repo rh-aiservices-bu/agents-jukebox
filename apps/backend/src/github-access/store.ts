@@ -17,8 +17,8 @@ import type {
   GithubRepoGrant,
 } from './github.js';
 import {
-  GITHUB_REPOSITORY_PATH_PATTERN,
   coveredInstallationsAnswer,
+  GITHUB_REPOSITORY_PATH_PATTERN,
   isGithubAccessOutcome,
   isGithubNumericId,
 } from './github.js';
