@@ -2817,12 +2817,11 @@ are OWED on the stable cluster (no live cluster was touched for these):
   logged (`multi_installation_split`) and the rest are skipped.
 - **`GITHUB_TOKEN` is the one name; the shipped profile must agree.** The
   per-agent slot injects `GITHUB_TOKEN` and the image helper reads exactly
-  that name; the shipped `github-https` profile declares `GIT_TOKEN`. The
-  card PR carries the one-line `env_vars` fix and the gateway re-import;
-  until it lands, renewing connections using that profile should declare
-  `credentialKeys: ["GIT_TOKEN"]` — a mismatch is silent (GitHub answers 401).
-  A profile `env_vars` rename does not migrate an existing provider's injected
-  name; recovery is delete + re-create.
+  that name; the shipped `github-https` profile declares
+  `env_vars: [GITHUB_TOKEN]` since the #640 card PR merged (it declared
+  `GIT_TOKEN` before). A profile `env_vars` rename does not migrate an
+  existing provider's injected name; recovery is delete + re-create, and the
+  gateway must re-import the profile after the change.
 - **The console learns of changes by polling, not webhooks.** `github_pending_requests`
   rows expire after a bounded wait (`GITHUB_ACCESS_PENDING_WAIT_SECONDS`,
   default 120 s); the sweeper (`githubSweepIntervalMs` = wait/4, clamped 1–30 s)
@@ -2846,15 +2845,16 @@ are OWED on the stable cluster (no live cluster was touched for these):
   `github.resolve` — never the repository name in a log line (the name is the
   card's echo, returned to the owner, never logged).
 - **Open items.** Image rebuild + catalog repins (#639 owed), PAT relay card
-  (#641), live rows + track 1 (#642), and the `github-https` `env_vars` fix
-  require re-importing the gateway profile (`install.sh profiles`).
+  (#641), live rows + track 1 (#642). The `github-https` `env_vars` fix
+  merged with the card PR (#683); the gateway still needs a profile re-import
+  (`install.sh profiles`) on the next deployment.
 
-### M43 docs and deployment facts (2026-12-23)
+### M43 docs and deployment facts (2026-12-23, refreshed 2026-12-23 after #683)
 
 - The interactive path's two Secrets are created from files only: the App PEM for the token service (`tokenService.githubAppSecretName` / `keyDir`), the OAuth client secret for the console (`console.auth.githubApp.clientSecretSecretName` / `clientSecretSecretKey` / `clientSecretMountPath`). Neither value ever reaches a chart value or env; the console never sees the App key, the token service never sees the client secret.
 - With `console.auth.githubApp.clientSecretSecretName` empty, nothing renders and `/api/github/*` answers 404 — a deployment without the App is byte-identical to pre-#638.
 - `tokenService.consoleUrl` is the single switch for the per-agent path; empty renders the pre-#637 object set exactly. When it is set, both `console.auth.delegatedAudience` and `console.auth.delegatedClients` must be set or the render fails — the per-agent path polls the console's internal grants route with the pod's OIDC client-credentials bearer.
-- `github-https` (shipped) authorizes github.com basic-auth for `git`/`curl` only and declares `GIT_TOKEN`; the per-agent slot injects `GITHUB_TOKEN`. A mismatch is silent until substitution fails — read the profile before choosing `credentialKeys`, and re-import the profile (`install.sh profiles`) after any `env_vars` change; a rename never migrates an existing provider.
+- `github-https` (shipped) authorizes github.com basic-auth for `git`/`curl` only and declares `env_vars: [GITHUB_TOKEN]` (since the #640 card PR; before that it declared `GIT_TOKEN`, which silently mismatched the per-agent slot and GitHub answered its ordinary 401). Re-import the profile (`install.sh profiles`) after any `env_vars` change — a rename never migrates an existing provider's injected name.
 - The REST leg for `gh`/curl needs the owner-run `github-api` profile (`auth_style: bearer` on api.github.com), or `tokenService.dualHostProfile` (kept empty until the owed live row clears). One profile per connection; one token service deployment cannot serve both legs without a second profile and a second deployment.
 - GitHub's Setup URL is visited after install AND after an installation update; the "Redirect on update" box makes the update case work. The console's callback owns `/api/github/access/callback`; configure the App's User authorization callback URL to exactly `https://<console-host>/api/github/access/callback`.
 - Grants outlive the App: removing the App leaves recorded installations and grants behind; minting fails closed until the App is reinstalled.
