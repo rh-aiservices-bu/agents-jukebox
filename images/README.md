@@ -25,6 +25,25 @@ images/
                        (#505, contract entry 16), copied into every
                        session-host carrier (ocbox, hmbox, cxbox, ccbox,
                        qcbox, ompbox)
+  common/
+    jukebox-github-access.sh   shared POSIX sh helper library: repo
+                       normalisation, O/repo validation and the
+                       request/wait socket client (python3 stdlib one-shot;
+                       no new dependency) (#639, contract entry 17)
+    git-credential-jukebox
+                       the git credential helper for https://github.com,
+                       installed at /usr/local/bin/git-credential-jukebox
+                       (root-owned 0755) (#639)
+    gh-jukebox         the gh wrapper, installed at /usr/local/bin/gh;
+                       no gh binary ships — the wrapper delegates to one
+                       an administrator adds later, and raises the same
+                       access request on API 401 (owner decision
+                       2026-12-22) (#639)
+    jukebox-coauthor-hook
+                       the App-bot co-author commit hook, installed at
+                       /usr/local/bin/jukebox-coauthor-hook and wired
+                       through system git config hook.jukebox.command;
+                       silent in JUKEBOX_GITHUB_AUTH=pat mode (#639)
   README.md            this file
   <key>/Containerfile  one per harness image: ccbox, ocbox, qcbox, cxbox,
                        ompbox and hmbox today (#398, #357, #378)
@@ -58,6 +77,19 @@ recorded in `images/ocbox/session-host.pin` (the shared pin), with the
 published SHA-256 verified in the build. It is deliberately absent from
 `HARNESS_BINARIES` and the MaaS profile; #353's channel provider profile is
 the only allow-list.
+
+All six also install `images/common/git-credential-jukebox`,
+`images/common/gh-jukebox` and `images/common/jukebox-coauthor-hook` as
+`/usr/local/bin/git-credential-jukebox`, `/usr/local/bin/gh` and
+`/usr/local/bin/jukebox-coauthor-hook` (contract entries 17–19, #639): the
+git credential helper answers with the injected `GITHUB_TOKEN` placeholder
+when the console grants access to the requested `owner/repo`, the `gh`
+wrapper raises the same request on API 401, and the hook credits the
+human as `Co-authored-by` on App-bot commits (never in PAT mode). System
+git config wires `credential.https://github.com.helper` + `useHttpPath`,
+rewrites SSH remotes to HTTPS, and registers the hook events. No new
+packages and no new dependencies: the helper's socket client is python3
+stdlib (already in the base).
 
 All six also install `images/session-host-main` as
 `/usr/local/bin/jukebox-session-host-main` (contract entry 16, #505): the

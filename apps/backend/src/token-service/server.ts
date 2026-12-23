@@ -10,6 +10,8 @@ import { registerSecret } from '../credentials/scrub.js';
 import { createGatewayClient } from '../gateway/client.js';
 import type { TokenServiceConfig } from './config.js';
 import { createGitHubAppClient } from './github-app.js';
+import { createGithubGrantsSource } from './grants-source.js';
+import { createPerAgentRenewer, type PerAgentRenewer } from './per-agent.js';
 import { createTokenRenewer, type TokenRenewer } from './renewal.js';
 
 export const HEALTH_PATH = '/health';
@@ -19,6 +21,10 @@ export interface TokenServiceServerOptions {
   logger: FastifyServerOptions['logger']; // buildLoggerOptions(...) — scrubber on
   /** Test seam; production builds the real client + renewer from config. */
   renewer?: TokenRenewer;
+  /** Test seam; production builds the per-agent renewer from config. */
+  perAgent?: PerAgentRenewer;
+  /** Test seam: the POST to the console's delivery-done endpoint. */
+  deliveryDone?: (agentId: string, repositoryFullNames: readonly string[]) => Promise<void>;
 }
 
 export async function createTokenServiceApp(
@@ -39,13 +45,13 @@ export async function createTokenServiceApp(
 
   app.get(HEALTH_PATH, async () => ({ status: 'ok' }));
 
+  const github = createGitHubAppClient({
+    apiBaseUrl: config.apiBaseUrl,
+    timeoutMs: config.mintTimeoutMs,
+  });
+  const gateway = await createGatewayClient(config.gateway);
   let renewer = options.renewer;
   if (renewer === undefined) {
-    const github = createGitHubAppClient({
-      apiBaseUrl: config.apiBaseUrl,
-      timeoutMs: config.mintTimeoutMs,
-    });
-    const gateway = await createGatewayClient(config.gateway);
     renewer = createTokenRenewer({
       connections: config.connections,
       profile: config.profile,
@@ -57,10 +63,65 @@ export async function createTokenServiceApp(
       pollMs: config.pollMs,
     });
   }
+  let perAgent = options.perAgent;
+  if (perAgent === undefined && config.consoleUrl !== undefined) {
+    // #637 — the per-agent path: the installation→key registry comes from
+    // the chart-listed connections (a renew:false entry is registry-only);
+    // the bearer rides the gateway OIDC client id + secret mount.
+    const registry = new Map<
+      string,
+      { appId: string; keyName: string; credentialKeys: readonly string[] }
+    >();
+    for (const connection of config.connections) {
+      registry.set(connection.installationId, {
+        appId: connection.appId,
+        keyName: connection.name,
+        credentialKeys: connection.credentialKeys,
+      });
+    }
+    const issuer = config.gateway.oidcIssuer;
+    const clientId = config.consoleClientId ?? config.gateway.oidcClientId;
+    const secretPath = config.consoleClientSecretPath ?? config.gateway.oidcClientSecretPath;
+    if (issuer === undefined || clientId === undefined || secretPath === undefined) {
+      app.log.warn(
+        { reason: 'oidc_incomplete' },
+        'token-service: per-agent path disabled — the gateway OIDC pair is incomplete',
+      );
+    } else {
+      const source = createGithubGrantsSource({
+        consoleUrl: config.consoleUrl,
+        issuer,
+        audience: config.consoleAudience ?? '',
+        oauthClientId: clientId,
+        oauthClientSecretPath: secretPath,
+        ...(config.consoleTokenScope === undefined ? {} : { tokenScope: config.consoleTokenScope }),
+      });
+      perAgent = createPerAgentRenewer({
+        registry,
+        privateKeys: config.privateKeys,
+        profile: config.profile,
+        dualHostProfile: config.dualHostProfile ?? '',
+        source,
+        github,
+        gateway,
+        log: app.log,
+        deliveryDone:
+          options.deliveryDone ??
+          ((agentId, repositoryFullNames) => source.deliveryDone(agentId, repositoryFullNames)),
+        renewBeforeMs: config.renewBeforeMs,
+        pollMs: config.pollMs,
+      });
+    }
+  }
   const started = renewer;
+  const startedPerAgent = perAgent;
   started.start();
+  startedPerAgent?.start();
   app.addHook('onClose', async () => {
-    await started.stop();
+    await Promise.allSettled([started.stop(), startedPerAgent?.stop()]);
   });
+  if (startedPerAgent !== undefined) {
+    app.log.info({ perAgent: true }, 'token-service: per-agent path enabled');
+  }
   return app;
 }

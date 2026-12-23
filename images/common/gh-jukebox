@@ -1,0 +1,69 @@
+#!/bin/sh
+# Agents Jukebox gh wrapper (M43 #639).
+#
+# The images ship no gh binary (owner decision 2026-12-22: shipping real gh
+# is a separate call). When an administrator later installs gh elsewhere on
+# PATH (e.g. /usr/bin/gh), this wrapper forwards to it; when the API
+# refuses the call with 401 it raises the same access request as the git
+# credential helper and tells the user to re-run the command. With no gh
+# installed it says exactly that. Never prints or stores a credential.
+set -u
+
+# shellcheck source=images/common/jukebox-github-access.sh
+. /usr/local/lib/jukebox/github-access.sh
+
+# The wrapper never delegates to itself: resolve our own path and skip any
+# candidate that resolves to it (an administrator may install the real gh in
+# any other directory, including one on PATH before us).
+self=$(readlink -f "$0")
+real=''
+old_ifs=$IFS; IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || continue
+  candidate=$dir/gh
+  [ -x "$candidate" ] || continue
+  if [ "$(readlink -f "$candidate")" = "$self" ]; then
+    continue
+  fi
+  real=$candidate
+  break
+done
+IFS=$old_ifs
+
+if [ -z "$real" ]; then
+  printf 'agents-jukebox: gh is not included in this image; Jukebox agents request GitHub access through git (e.g. git push) — approve the request in the console, then re-run your command.\n' >&2
+  exit 127
+fi
+
+stdout_file=$(mktemp); stderr_file=$(mktemp)
+trap 'rm -f "$stdout_file" "$stderr_file"' EXIT HUP INT TERM
+"$real" "$@" >"$stdout_file" 2>"$stderr_file"
+rc=$?
+cat "$stdout_file"
+cat "$stderr_file" >&2
+
+if [ "$rc" -ne 0 ] && grep -q '401' "$stderr_file" "$stdout_file" 2>/dev/null; then
+  repo=''
+  remote=$(git config --get remote.origin.url 2>/dev/null || true)
+  case "$remote" in
+    https://github.com/*|git@github.com:*|ssh://git@github.com/*)
+      remote=${remote#https://github.com/}
+      remote=${remote#git@github.com:}
+      remote=${remote#ssh://git@github.com/}
+      repo=$(jukebox_github_normalize_repo "$remote") ;;
+  esac
+  if jukebox_github_valid_repo "$repo"; then
+    printf 'agents-jukebox: GitHub refused the request (401) for %s — requesting access; approve it in the console, then re-run the command.\n' "$repo" >&2
+    reply=$(jukebox_github_request "$repo")
+    case "$reply" in
+      'github-access-reply v1 allowed')
+        printf 'agents-jukebox: access granted for %s — re-run the command.\n' "$repo" >&2 ;;
+      'github-access-reply v1 refused'*)
+        printf 'agents-jukebox: access to %s was not granted (%s) — open the console, then re-run the command.\n' \
+          "$repo" "${reply##* }" >&2 ;;
+    esac
+  else
+    printf 'agents-jukebox: GitHub refused the request (401) — open the console to grant access, then re-run the command.\n' >&2
+  fi
+fi
+exit "$rc"

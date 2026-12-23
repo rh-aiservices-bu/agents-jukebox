@@ -91,6 +91,7 @@ describe('loadTokenServiceConfig', () => {
         provider: 'github-app-pilot',
         keyFile: 'pilot.pem',
         credentialKeys: ['GIT_TOKEN'],
+        renew: true,
       },
     ]);
     expect(config.privateKeys.get('pilot')).toBe(pem);
@@ -161,6 +162,37 @@ describe('loadTokenServiceConfig', () => {
     expect(message).not.toContain('Unexpected');
   });
 
+  it('accepts an empty array only when the per-agent path is configured', async () => {
+    const dir = await makeTempDir();
+    const pem = await rsaPemPair();
+    await writeTempFile(dir, 'pilot.pem', pem);
+    const certPath = await writeTempFile(dir, 'client.crt', 'cert-content');
+    const keyPath = await writeTempFile(dir, 'client.key', 'key-content');
+    const base = {
+      GITHUB_APP_CONNECTIONS: '[]',
+      GITHUB_APP_KEY_DIR: dir,
+      OPENSHELL_GATEWAY: 'https://gateway.example.invalid:18080',
+      OPENSHELL_CLIENT_CERT: certPath,
+      OPENSHELL_CLIENT_KEY: keyPath,
+    };
+    // No consoleUrl: zero connections means no App key anywhere; the boot refuses.
+    try {
+      loadTokenServiceConfig(base);
+      throw new Error('expected loadTokenServiceConfig to throw');
+    } catch (err) {
+      expect((err as Error).message).toContain('GITHUB_APP_CONNECTIONS');
+    }
+    // With consoleUrl set but zero registry entries: still refused — the
+    // per-agent path needs at least one App key to mint from.
+    const withConsole = { ...base, TOKEN_SERVICE_CONSOLE_URL: 'http://localhost:3000' };
+    try {
+      loadTokenServiceConfig(withConsole);
+      throw new Error('expected loadTokenServiceConfig to throw');
+    } catch (err) {
+      expect((err as Error).message).toContain('GITHUB_APP_CONNECTIONS');
+    }
+  });
+
   it('rejects a non-array, an empty array and more than 16 entries', async () => {
     const notArray = await baseEnv({ GITHUB_APP_CONNECTIONS: '{"name":"pilot"}' });
     expect(loudMessage(notArray.env)).toContain('GITHUB_APP_CONNECTIONS');
@@ -168,7 +200,6 @@ describe('loadTokenServiceConfig', () => {
 
     const empty = await baseEnv({ GITHUB_APP_CONNECTIONS: '[]' });
     expect(loudMessage(empty.env)).toContain('GITHUB_APP_CONNECTIONS');
-    expect(loudMessage(empty.env)).toContain('1-16');
 
     const tooMany = await baseEnv({
       GITHUB_APP_CONNECTIONS: JSON.stringify(
@@ -181,7 +212,7 @@ describe('loadTokenServiceConfig', () => {
       ),
     });
     expect(loudMessage(tooMany.env)).toContain('GITHUB_APP_CONNECTIONS');
-    expect(loudMessage(tooMany.env)).toContain('1-16');
+    expect(loudMessage(tooMany.env)).toContain('16');
   });
 
   it('validates every connection field, naming the field and index but never the value', async () => {

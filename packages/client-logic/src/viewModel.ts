@@ -255,6 +255,10 @@ export function foldSessionEvents(events: readonly SessionEvent[]): ChatView {
       case 'file':
       case 'usage':
         break;
+      // #638 — GitHub-access signals are the connect card's live signal, not
+      // a chat item; the card reads the requests route for the resolved row.
+      case 'github':
+        break;
       default:
         assertNeverEvent(event);
     }

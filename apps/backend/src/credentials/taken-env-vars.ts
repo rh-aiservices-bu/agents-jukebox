@@ -5,6 +5,7 @@
 // supplies the live profile list, the attached shared providers and the
 // credential rows it already holds.
 import {
+  GITHUB_TOKEN_ENV,
   HARNESS_CONSUMED_ENV,
   type Harness,
   SESSION_CHANNEL_TOKEN_ENV,
@@ -19,6 +20,7 @@ export type TakenEnvVarSource =
   | { readonly kind: 'platform-provider'; readonly providerName: string }
   | { readonly kind: 'shared-provider'; readonly providerName: string }
   | { readonly kind: 'channel' }
+  | { readonly kind: 'github' }
   | { readonly kind: 'credential'; readonly credentialName: string };
 
 /** One shared provider attached to the agent (#342): it supplies exactly
@@ -44,6 +46,9 @@ export interface TakenEnvVarsInput {
   existingCredentials: readonly { readonly name: string; readonly envVar: string }[];
   /** The agent's harness catalog row declares `chat` (isChatCatalogDeclared). */
   channelReserved: boolean;
+  /** #638 — the deployment configured a GitHub App: the agent carries the
+   *  `aj-github-<agentId>` provider slot which injects GITHUB_TOKEN. */
+  githubReserved?: boolean;
 }
 
 /**
@@ -61,6 +66,12 @@ export function takenEnvVars(input: TakenEnvVarsInput): ReadonlyMap<string, Take
   // key, only on a harness whose catalog row declares chat.
   if (input.channelReserved) {
     taken.set(SESSION_CHANNEL_TOKEN_ENV, { kind: 'channel' });
+  }
+  // #638 — the agent's GitHub provider slot (only when the deployment
+  // configured an App): the name is taken so a credential create cannot
+  // shadow it.
+  if (input.githubReserved === true) {
+    taken.set(GITHUB_TOKEN_ENV, { kind: 'github' });
   }
   // Next: the platform provider's set, computed by the one authority
   // (`effectivePlatformEnv`; empty when no provider is attached). A

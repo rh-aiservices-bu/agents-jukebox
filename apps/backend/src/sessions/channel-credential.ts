@@ -236,3 +236,128 @@ export async function ensureChannelCredential(
     release();
   }
 }
+
+// #638 (M43) — the per-agent GitHub provider slot. The sentinel is a
+// random opaque string (it MUST round-trip through the provider profile's
+// env var; GitHub answers 401 at the next handshake, which is the documented
+// empty-slot behaviour). The slot is deterministic per agent; a generation
+// bump rotates the sentinel, never the name.
+//
+// Invariant 3: the sentinel is registered with the log scrubber and never
+// logged; the row stores only `sha256(sentinel)` for the orphan/reaper
+// checks. The provider carries no expiry (the sentinel is not a token; the
+// token service replaces it with a ≤1 h token and GitHub enforces expiry).
+export const GITHUB_PROVIDER_NAME_PATTERN = /^aj-github-[0-9a-f-]{36}$/;
+
+export interface GithubProviderAgent {
+  id: string;
+  generation: number;
+}
+
+/** The gateway slice the GitHub slot owns: create-or-update on every create
+ *  (the sentinel rotates on recreate), no read needed at start. */
+export type GithubCredentialGateway = Pick<
+  GatewayClient,
+  'createProvider' | 'updateProvider' | 'getProvider' | 'deleteProvider'
+>;
+
+export interface GithubCredentialLog {
+  warn(obj: { agentId: string; providerName: string; code: string }, msg: string): void;
+}
+
+/** `aj-github-` + the agent uuid; `PROVIDER_PATTERN`-clean and distinct from
+ *  `channelProviderName` and `credentialProviderName` by construction. */
+export function githubProviderName(agentId: string): string {
+  return `aj-github-${agentId}`;
+}
+
+/** A 256-bit url-safe opaque sentinel. Never a value GitHub would mint; the
+ *  supervisor substitutes it and GitHub answers its ordinary 401. */
+export function githubSentinel(): string {
+  return randomBytes(32).toString('base64url');
+}
+
+export interface GithubProviderStore {
+  /** Reuses the slot on the same generation (zero gateway calls, the
+   *  channel-credential reuse semantics). */
+  get(agentId: string): Promise<{ generation: number } | undefined>;
+  /** Records a fresh sentinel hash/generation. Value never stored. */
+  upsert(input: { agentId: string; sentinelSha256: string; generation: number }): Promise<void>;
+}
+
+export interface EnsureGithubProviderDeps {
+  gateway: GithubCredentialGateway;
+  /** The generation-keyed slot store (migration 050's ``github_agent_provider``). */
+  store?: GithubProviderStore;
+  /** The 0600 Secret-style name the supervisor injects (`GITHUB_TOKEN`). */
+  envVar?: string;
+  profile?: string;
+  log?: GithubCredentialLog;
+}
+
+/**
+ * Ensures the agent's GitHub provider exists for `agent.generation`. A start
+ * with the same generation reuses the slot (zero gateway calls; the stored
+ * generation is the authority, like #353's channel credential); a recreate
+ * rotates the sentinel so the old value dies at GitHub's next handshake.
+ * The profile id is `github-https` (the same profile the token service uses):
+ * one instance, hosts github.com and api.github.com, the git/gh executables,
+ * no inference.
+ */
+export async function ensureGithubProvider(
+  deps: EnsureGithubProviderDeps,
+  agent: GithubProviderAgent,
+): Promise<string> {
+  const providerName = githubProviderName(agent.id);
+  const envVar = deps.envVar ?? 'GITHUB_TOKEN';
+  const profile = deps.profile ?? 'github-https';
+  const existing = await deps.store?.get(agent.id);
+  if (existing !== undefined && existing.generation === agent.generation) {
+    return providerName;
+  }
+  const sentinel = githubSentinel();
+  const release = registerSecret(sentinel);
+  try {
+    let found: { name: string; type: string } | undefined;
+    try {
+      found = await deps.gateway.getProvider(providerName);
+    } catch (err) {
+      if (errorCode(err) !== 'not_found') {
+        throw err;
+      }
+    }
+    if (found === undefined) {
+      await deps.gateway.createProvider({
+        name: providerName,
+        type: profile,
+        credentials: { [envVar]: sentinel },
+        profileWorkspace: '',
+      });
+    } else {
+      await deps.gateway.updateProvider({
+        name: providerName,
+        type: found.type,
+        credentials: { [envVar]: sentinel },
+        profileWorkspace: '',
+      });
+    }
+    if (deps.store !== undefined) {
+      // The stored row is the reuse authority; the hash only validates
+      // future generations (never an input to a value).
+      await deps.store.upsert({
+        agentId: agent.id,
+        sentinelSha256: createHash('sha256').update(sentinel).digest('hex'),
+        generation: agent.generation,
+      });
+    }
+    return providerName;
+  } catch (err) {
+    deps.log?.warn(
+      { agentId: agent.id, providerName, code: 'github_provider_ensure_failed' },
+      'github access: provider provisioning failed; the create is aborted',
+    );
+    throw err;
+  } finally {
+    release();
+  }
+}

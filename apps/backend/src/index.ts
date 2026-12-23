@@ -92,6 +92,7 @@ import {
   setMemoryRemote,
 } from './db/stores/memory-remote-store.js';
 import { createGatewayClient } from './gateway/client.js';
+import { bindGithubAccessStore, loadGithubAppConfig } from './github-access/index.js';
 import { relayEndpointPath } from './launch/inference-env.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
 import { createOfferings } from './offerings/index.js';
@@ -107,6 +108,7 @@ import {
   RECONCILE_POLL_MS,
 } from './reconciler/index.js';
 import {
+  bindGithubProviderStore,
   bindSessionApiStores,
   bindSessionDrainGuard,
   bindSessionPermissionStore,
@@ -118,6 +120,7 @@ import {
   createPermissionSweeper,
   createRetentionSweeper,
   createSessionBus,
+  githubProviderName,
   SESSION_FILES_MAX_BYTES_DEFAULT,
   SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
   SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
@@ -135,6 +138,10 @@ async function run(): Promise<void> {
   // #390 — fail-fast, before any network I/O: undefined = the channel is off
   // and no channel route registers.
   const telegramChannel = loadTelegramChannelConfig(process.env);
+  // #638 — GitHub access on demand. Off by default: undefined = the whole
+  // surface (connect flow, grants, internal projection, sweeper) is off.
+  // Loaded before the pool so a bad GITHUB_ACCESS_* fails fast.
+  const githubApp = loadGithubAppConfig(process.env);
   const agentVolumeConfig = loadAgentVolumeConfig(process.env);
   const agentLimits = loadAgentLimits(process.env);
   const agentRuntimeConfig = loadAgentRuntimeConfig(process.env);
@@ -222,6 +229,11 @@ async function run(): Promise<void> {
   // #356 — the permission state rows and the two shared singletons the
   // decision route, the sweeper and the channel all read: the in-process
   // event bus and the live-channel registry (built once, not per surface).
+  // #638 — GitHub access: bound once, shared by the sweeper, the internal
+  // projection and the route handlers. Always bound (the internal GET route
+  // registers whenever the App is configured; absent = no routes at all).
+  const githubAccessStore = bindGithubAccessStore(db);
+  const githubProviderStore = bindGithubProviderStore(db);
   const sessionPermissions = bindSessionPermissionStore(db);
   // #271 — app.ts builds the Postgres bus and the cluster registry from
   // `crossPod` (it owns their LISTEN connections' lifetime) and reports
@@ -329,6 +341,9 @@ async function run(): Promise<void> {
     runtimeStore: agentRuntimeStore,
     // #514 — the push endpoint the create policy must admit.
     memoryRemote: { get: (agentId: string) => memoryRemoteStore.get(agentId) },
+    // #638 — the deployment's GitHub App (undefined = the feature is off and
+    // no provider slot is composed).
+    ...(githubApp === undefined ? {} : { githubApp: githubApp.app, githubProviderStore }),
     // #372 — the loop's wake signal (repointed after the loop is built).
     notify: () => reconcilerSignal(),
     // #148 — dereference the late-bound sink per call, never a captured
@@ -441,6 +456,8 @@ async function run(): Promise<void> {
         platformProviders: config.providers,
         // #302 — ccbox `/maas/v1/**` when the translating proxy is on.
         endpointPathFor: credentialEndpointPathFor,
+        // #638 — reserve GITHUB_TOKEN for the App's provider slot.
+        ...(githubApp === undefined ? {} : { githubReserved: true }),
       },
       // #90 — the create-path enabled guard and the credential relay's
       // profile-template read.
@@ -478,6 +495,10 @@ async function run(): Promise<void> {
           // #353 — deterministic, so no extra read is needed; a missing
           // provider is an `allowMissing` delete at teardown.
           channelProviderName(agentId),
+          // #638 — the App provider slot is deterministic too; the runtime
+          // only composed it when the deployment configured the App, and
+          // teardown's allowMissing delete is harmless otherwise.
+          githubProviderName(agentId),
         ]),
       // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
       // spans wait the same bound the runtime's start/stop/recreate do.
@@ -625,6 +646,19 @@ async function run(): Promise<void> {
         maxPerUser: config.sessionMaxStreamsPerUser ?? SESSION_MAX_STREAMS_PER_USER_DEFAULT,
       },
     },
+    // #638 — GitHub access on demand. Absent from the options object when
+    // no App is configured: nothing registers and the deploy keeps the
+    // pre-#638 posture.
+    ...(githubApp === undefined
+      ? {}
+      : {
+          githubAccess: {
+            store: githubAccessStore,
+            githubApp,
+            publicUrl: authConfig.publicUrl,
+            pending: githubApp.pending,
+          },
+        }),
     // #390 — the Telegram notifications channel. Undefined (the default)
     // registers nothing; the chart's `channels.telegram.enabled=false` keeps
     // TELEGRAM_CHANNEL_MODE unset. The service claim re-decides the code's

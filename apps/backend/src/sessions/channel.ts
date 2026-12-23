@@ -244,6 +244,14 @@ export interface SessionChannelDeps {
   /** #381 — the push-time credential lookup (the in-memory relay); the value
    *  rides one reply frame and is never logged or stored. */
   memoryCredential?: (agentId: string, credentialName: string) => string | undefined;
+  /** #638 (M43) — on `github_access_request`: create (or attach to) a pending
+   *  request and deliver the answer to the waiting helper. Absent = the frame
+   *  is answered with the console-named fixed refusal (a pre-#638 host path).
+   *  The returned frame is sent synchronously on the socket when possible. */
+  githubAccess?: (
+    agentId: string,
+    frame: Extract<SessionFrame, { type: 'github_access_request' }>,
+  ) => Promise<SessionFrame>;
 }
 
 // #361 — one presence chain per agent: the session-tier write and the close
@@ -1329,6 +1337,68 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             requestId: frame.requestId,
             ...(typeof credential === 'string' && credential.length > 0 ? { credential } : {}),
           });
+          return;
+        }
+        case 'github_access_request': {
+          // #638 (M43) — the waiting `git`/`gh` helper asks whether this agent
+          // may use `owner/repo`. The request names the repository and
+          // nothing else; the console creates (or finds) a pending request
+          // and answers on the same socket when delivery is immediate.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame) || frame.type !== 'github_access_request') {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          if (deps.githubAccess === undefined) {
+            // Pre-#638 host path: no relay configured — answer with the
+            // console-named fixed refusal (never a bare close).
+            send(ws, {
+              type: 'github_access_reply',
+              requestId: frame.requestId,
+              state: 'not_possible',
+            });
+            return;
+          }
+          try {
+            const reply = await deps.githubAccess(agentId, frame);
+            send(ws, reply);
+            // The card's signal: a 'github' event on the agent's most recent
+            // open session. When none exists (an unattended first push before
+            // any chat session) the card reads the /requests route instead;
+            // this is best-effort and never fails the frame.
+            try {
+              const sessions = await deps.sessionStore.listForAgent(agentId, 1);
+              // listForAgent is ordered by creation, newest first.
+              const open = sessions.find((row) => row.state === 'active');
+              if (open !== undefined) {
+                await onEvent({
+                  sessionId: open.id,
+                  type: 'github',
+                  at: new Date().toISOString(),
+                  hostEventId: randomUUID(),
+                  payload: {
+                    requestId: frame.requestId,
+                    repository: frame.repository.toLowerCase(),
+                    state: reply.type === 'github_access_reply' ? reply.state : 'not_possible',
+                  },
+                } as SessionEventDraft);
+              }
+            } catch {
+              // Best effort; the request row is the durable truth.
+            }
+          } catch {
+            // The resolver never leaks text: a fixed refusal keeps the
+            // helper moving and the failure visible to the operator via
+            // the request row, not the socket.
+            send(ws, {
+              type: 'github_access_reply',
+              requestId: frame.requestId,
+              state: 'not_possible',
+            });
+          }
           return;
         }
         case 'save_point_list_result':

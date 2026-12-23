@@ -427,6 +427,22 @@
           "maximum": 65535,
           "description": "PORT: the container port the `/health` probes use (default 8090). The service refuses to boot outside 1-65535."
         },
+        "consoleTokenScope": {
+          "type": "string",
+          "pattern": "^[a-z0-9._-]*$",
+          "default": "",
+          "description": "#637: the Keycloak scope whose audience mapper emits the delegated API audience. Empty = `agents-jukebox-api-audience` (the shipped realm's OPTIONAL client scope on the gateway client, the default). Set only when the operator renamed it."
+        },
+        "consoleUrl": {
+          "type": "string",
+          "pattern": "^(|(https?)://[^?#/]+(:[0-9]{1,5})?)$",
+          "description": "#637 (OPT-IN, default empty = per-agent path OFF): the base URL the per-agent path polls. Empty renders exactly the pre-#637 object set — the chart-listed connections renew, the per-agent path never starts. Set `http://<fullname>-console:<console.port>` (the in-cluster Service, e.g. `http://release-name-console:3000`) to enable it. Must not carry a query, fragment or path (the boot refuses one). The OIDC client-credentials bearer rides AUTHORIZATION (the console verifies the audience AUTH_DELEGATED_AUDIENCE and the azp allow-list AUTH_DELEGATED_CLIENTS, which the operator configures to admit this pod's client). The pod already mounts that client's Secret; no new Secret custody."
+        },
+        "dualHostProfile": {
+          "type": "string",
+          "pattern": "^[a-z0-9._-]{0,128}$",
+          "description": "#637/S26-Q3 (documented alternative, off by default): the profile id to use for a DUAL-HOST profile carrying both github.com and api.github.com with the same token. Empty (the default) = ONE github-https provider per agent (github.com only; the REST leg stays on the owner-run github-api profile). The dual-host shape is the owed live row; leave empty until it clears."
+        },
         "profile": {
           "type": "string",
           "pattern": "^[a-z0-9._-]{1,128}$",
@@ -488,7 +504,12 @@
               "provider": {
                 "type": "string",
                 "pattern": "^[a-z0-9._-]{1,128}$",
-                "description": "The OpenShell provider instance name this connection delivers into (unique). Created on the first delivery, updated in place afterwards."
+                "description": "The OpenShell provider instance name this connection delivers into (unique). Created on the first delivery, updated in place afterwards. With `renew: false` this name is not composed at all — the connection is then purely the per-agent installation→key registry."
+              },
+              "renew": {
+                "type": "boolean",
+                "default": true,
+                "description": "#637: false (the orchestra/legacy-pivot case) — no installation-wide token is minted or renewed for this App; the connection is only the registry the per-agent path looks up (installationId → appId + keyFile). Default true: byte-identical behaviour to pre-#637 for existing deployments."
               },
               "keyFile": {
                 "type": "string",
@@ -529,6 +550,62 @@
             "delegatedClients": {
               "type": "string",
               "description": "AUTH_DELEGATED_CLIENTS (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf (e.g. record-store-artie). Empty = off; must be set together with delegatedAudience."
+            },
+            "githubApp": {
+              "type": "object",
+              "description": "#638 (M43): the console's GitHub App for the install round-trip and per-agent grants (never the App key — that lives with the token service). Off by default: an empty appId/clientId leaves the feature off.",
+              "additionalProperties": false,
+              "properties": {
+                "appId": {
+                  "type": "string",
+                  "description": "The App's numeric id (non-secret)."
+                },
+                "appSlug": {
+                  "type": "string",
+                  "description": "The App's public slug (github.com/apps/<slug>), e.g. agents-jukebox-console. Non-secret."
+                },
+                "clientId": {
+                  "type": "string",
+                  "description": "The App's OAuth client id (Iv1…/Iv23…). Non-secret."
+                },
+                "clientSecretSecretName": {
+                  "type": "string",
+                  "description": "Existing Secret in the release namespace holding the OAuth client secret (invariant 6 — name only, never the value). Empty = the feature is off (routes answer 404)."
+                },
+                "clientSecretSecretKey": {
+                  "type": "string",
+                  "description": "The key in that Secret holding the client secret (default `client-secret`)."
+                },
+                "clientSecretMountPath": {
+                  "type": "string",
+                  "description": "The in-pod mount path; the backend reads `<mountPath>/<clientSecretSecretKey>` at boot (default /etc/agents-jukebox-github-apps)."
+                },
+                "pending": {
+                  "type": "object",
+                  "description": "The pending-request deployment settings (ADR-021 §3).",
+                  "additionalProperties": false,
+                  "properties": {
+                    "waitSeconds": {
+                      "type": "integer",
+                      "minimum": 15,
+                      "maximum": 600,
+                      "description": "Seconds a waiting `git`/`gh` helper may block before the console answers not_possible (15–600)."
+                    },
+                    "maxPendingPerAgent": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 32,
+                      "description": "Maximum unresolved pending requests per agent (1–32)."
+                    },
+                    "pollMs": {
+                      "type": "integer",
+                      "minimum": 500,
+                      "maximum": 10000,
+                      "description": "The sweeper's poll cadence (ms) for grant visibility (500–10000)."
+                    }
+                  }
+                }
+              }
             }
           }
         },

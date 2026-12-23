@@ -844,6 +844,9 @@ cannot lose the line; and the shared-providers PUT writes
 | `save_point.tag` | `POST /api/agents/:id/save-points/:commit/tag` | `agentId`, `commit` (12-char), `tag`, `outcome` |
 | `memory.remote.set` | `PUT /api/agents/:id/memory-remote` | `agentId`, `haveUrl`, `haveCredential`, `outcome` (never the URL) |
 | `memory.remote.push` | `POST /api/agents/:id/memory-remote/push` | `agentId`, `haveUrl`, `haveCredential`, `outcome` |
+| `github.grant` | `POST /api/agents/:id/github-grants` | `agentId`, `installationId`, `repositoryId` |
+| `github.grant-remove` | `DELETE /api/agents/:id/github-grants/:repositoryId` | `agentId`, `repositoryId` |
+| `github.resolve` | `POST /internal/github-grants/resolve` | `agentId`, `resolved` (count of open requests the delivery landed; never the repository name) |
 
 Seven unsafe routes are deliberately **not** audited (three route exemptions
 plus the four-row transport class of #113):
@@ -867,7 +870,7 @@ reasons or whole `Agent`/config objects — names, keys, ids, counts, booleans
 and outcomes only (`AuditValue` makes an object literal a compile error).
 `__tests__/audit-coverage.test.ts` asserts that every unsafe route
 registered on the console app instance maps to exactly one event or one
-exemption (38 + 7 = 45 today), so a new write route cannot ship silent.
+exemption (47 + 7 = 54 today), so a new write route cannot ship silent.
 `session.permission` has one documented non-route emitter: the permission
 timeout sweeper writes one line per expiry (`option: 'expired'`, no actor
 binding — the sweep has no actor). The reconciler (`reconciler/`, #372) is
@@ -1179,7 +1182,18 @@ amendment; realm setup in
   `file_frame_stale` (type only) and never closes the channel: one stale
   frame must not take the chat, the terminal session tier and every file
   route down with it. The close line names the last inbound frame type, so a
-  genuine `4410 unexpected_frame` is diagnosable.
+  genuine `4410 unexpected_frame` is diagnosable. #638 (M43) bumps the channel
+  protocol to 3: the host's `hello` may carry `features: ['github-access']` and
+  the host may send `github_access_request` (`repository` names `owner/repo` and
+  nothing else — invariant 9; the agent's identity rides the channel), answered by
+  `github_access_reply` (`pending` while the console polls the installation, then
+  one of `allowed`, `needs_grant`, `not_in_installation`, `app_not_installed`,
+  `waiting_for_org_owner`, `not_possible`). `GITHUB_TOKEN` is the env name the
+  supervisor substitutes into the (never value-carrying) placeholder the
+  image-side helper echoes for git; `JUKEBOX_GITHUB_AUTH` (`app`/`pat`) is the
+  non-secret mode fact the harness hook reads for co-author attribution. A host
+  still at protocol 2 is refused at hello on the existing path (#638 keeps that
+  close working).
 - **Proxied app** — `/apps/:agentId/*` (#113) is outside `/api` and the
   gate's path test, so the encapsulated plugin owns its authorization:
   `authenticate` per request (a document navigation answers 302 to login),

@@ -37,6 +37,8 @@ import {
   consoleChannelPort,
   type EffectiveNetworkHost,
   type EffectivePolicy,
+  GITHUB_ACCESS_BINARIES,
+  GITHUB_ACCESS_HOSTS,
   HARNESS_BINARIES,
   type Harness,
   harnessNetworkBaseline,
@@ -181,6 +183,12 @@ export function composeEffectiveNetworkPolicy(input: {
   // declaration. Omitted = byte-identical to pre-#354 (no platform rule,
   // no console-host drop).
   sessionChannel?: SessionChannelPolicyInput;
+  // #638 (M43) — the GitHub egress hosts this agent gets when the deployment
+  // configures a GitHub App. `true` composes ONE rule per host in
+  // GITHUB_ACCESS_HOSTS (443, the git/gh executables), admission still
+  // subject to the admin ceiling and the console-host drop. Omitted/false =
+  // byte-identical to pre-#638.
+  githubAccess?: boolean;
 }): Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } {
   if (input.globalAllow.length === 0) {
     throw new Error('networkGlobalAllow is empty — an empty ceiling denies every host');
@@ -241,6 +249,36 @@ export function composeEffectiveNetworkPolicy(input: {
   for (const host of input.credentialHosts ?? []) {
     collect(host, 'credential');
   }
+  // #638 (M43) — the GitHub hosts. Provenance is its own source (the
+  // report explains why git/gh is allowed there); the rule binary list is
+  // the git/gh set below, never the harness table.
+  const githubHosts: Array<{ host: string; port: number }> = [];
+  if (input.githubAccess) {
+    for (const raw of GITHUB_ACCESS_HOSTS) {
+      // Endpoint exclusivity wins over the github source: a host that is
+      // the console's own host composes no rule (a mis-configured App base is
+      // dropped, never smuggled past the console-host drop).
+      if (
+        input.sessionChannel !== undefined &&
+        isConsoleChannelHost(raw, input.sessionChannel.publicOrigin)
+      ) {
+        input.onDroppedRule?.({ host: raw, port: 443, reason: 'console-host' });
+        continue;
+      }
+      const normalized = normalizeAgentHost(raw);
+      if (normalized === undefined || normalized.startsWith('*.')) {
+        input.onDroppedRule?.({
+          host: raw,
+          port: 443,
+          reason: normalized === undefined ? 'invalid-host' : 'wildcard',
+        });
+        continue;
+      }
+      collect(normalized, 'github-access');
+      githubHosts.push({ host: normalized, port: 443 });
+    }
+  }
+
   // #514 — the push endpoints. Provenance is its own source so the report
   // explains why git's helper is allowed to this host; the rule binary list
   // comes from the push set below, not the harness table.
@@ -434,6 +472,31 @@ export function composeEffectiveNetworkPolicy(input: {
       rules.push(composed);
     }
   }
+  // 4b bis. #638 (M43) — the GitHub rule(s): one per admitted host, merged
+  // by (host, port) with any rule already present (a baseline host keeps the
+  // harness binaries and gains git's transport helpers). A ceiling-blocked
+  // host stays a `blockedByAdmin` report entry and composes nothing.
+  for (const endpoint of githubHosts) {
+    if (byHost.get(endpoint.host)?.allowed !== true) {
+      continue;
+    }
+    const key = `${endpoint.host}\u0000${endpoint.port}`;
+    const existing = byKey.get(key);
+    if (existing !== undefined) {
+      (existing.binaries as string[]) = Array.from(
+        new Set([...existing.binaries, ...GITHUB_ACCESS_BINARIES]),
+      ).sort();
+      continue;
+    }
+    const composed: NetworkPolicyRule = {
+      host: endpoint.host,
+      port: endpoint.port,
+      binaries: [...GITHUB_ACCESS_BINARIES].sort(),
+    };
+    byKey.set(key, composed);
+    rules.push(composed);
+  }
+
   // 4c. #514 — the save-point push rule(s): one per admitted remote endpoint,
   // merged by (host, port) with any rule already present (a baseline host
   // such as github.com keeps the harness binaries and gains git's HTTPS

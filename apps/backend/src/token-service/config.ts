@@ -26,6 +26,11 @@ export interface GitHubAppConnection {
   provider: string; // PROVIDER_PATTERN; the OpenShell instance name
   keyFile: string; // bare file name inside the key dir, default `<name>.pem`
   credentialKeys: string[]; // 1..4 unique env-var names, default ['GIT_TOKEN']
+  /** #637 — `false` = the connection is registry-only for the per-agent path
+   *  (no installation-wide mint/renew); the pod still loads the key because
+   *  the per-agent path needs it. Default true: one token per installation
+   *  under `provider`, exactly as #389 shipped. */
+  renew: boolean;
 }
 
 export interface TokenServiceConfig {
@@ -39,9 +44,31 @@ export interface TokenServiceConfig {
    *  two polls and renew only at (or after) expiry. */
   renewBeforeMs: number;
   mintTimeoutMs: number; // TOKEN_SERVICE_MINT_TIMEOUT_MS, default 10000, 1000..60000
-  connections: readonly GitHubAppConnection[]; // 1..16, unique name + provider
+  connections: readonly GitHubAppConnection[]; // 0..16, unique name + provider (#637: 0 allowed when consoleUrl is set)
   /** name → PEM content, read once at boot from GITHUB_APP_KEY_DIR. */
   privateKeys: ReadonlyMap<string, string>;
+  /** #637 — the per-agent path's console base URL (the in-cluster Service by
+   *  default; the chart derives it). `undefined` = a pre-#637 / test config
+   *  without the per-agent path; `''` = the token-service boots and skips
+   *  the per-agent loop (the connection path still renews). */
+  consoleUrl?: string;
+  /** #637/S26-Q3 — documented alternative: one dual-host profile that mints
+   *  one token on both legs. Empty/undefined = the configured `profile`. */
+  dualHostProfile?: string;
+  /** #637 — the audience the console verifies for the delegated bearer path
+   *  (AUTH_DELEGATED_AUDIENCE on the console). The chart renders both from
+   *  one values key. */
+  consoleAudience?: string;
+  /** #637 — the delegated bearer's Keycloak client id (the same client the
+   *  gateway connection uses; its Secret is the one this pod already mounts).
+   *  Defaults to the gateway OIDC client id when unset. */
+  consoleClientId?: string;
+  /** #637 — the Keycloak scope whose audience mapper emits the delegated
+   *  API audience (default `agents-jukebox-api-audience`). */
+  consoleTokenScope?: string;
+  /** #637 — the mounted file PATH of the client secret (the same file the
+   *  gateway connection reads). Defaults to the gateway OIDC secret path. */
+  consoleClientSecretPath?: string;
 }
 
 export const TOKEN_SERVICE_CONNECTIONS_MAX = 16;
@@ -87,6 +114,7 @@ const CONNECTION_FIELDS = new Set([
   'provider',
   'keyFile',
   'credentialKeys',
+  'renew',
 ]);
 const REQUIRED_CONNECTION_FIELDS = ['name', 'appId', 'installationId', 'provider'] as const;
 
@@ -152,7 +180,7 @@ function loadConnections(env: Record<string, string | undefined>): GitHubAppConn
   const raw = env[CONNECTIONS_ENV];
   if (raw === undefined || raw.trim().length === 0) {
     throw new Error(
-      `${CONNECTIONS_ENV} is required (a JSON array of 1-${TOKEN_SERVICE_CONNECTIONS_MAX} connections)`,
+      `${CONNECTIONS_ENV} is required (a JSON array of 0-${TOKEN_SERVICE_CONNECTIONS_MAX} connections; an empty array is legal only with TOKEN_SERVICE_CONSOLE_URL set)`,
     );
   }
   let parsed: unknown;
@@ -164,9 +192,9 @@ function loadConnections(env: Record<string, string | undefined>): GitHubAppConn
   if (!Array.isArray(parsed)) {
     throw new Error(`${CONNECTIONS_ENV} must be a JSON array`);
   }
-  if (parsed.length === 0 || parsed.length > TOKEN_SERVICE_CONNECTIONS_MAX) {
+  if (parsed.length > TOKEN_SERVICE_CONNECTIONS_MAX) {
     throw new Error(
-      `${CONNECTIONS_ENV} must contain 1-${TOKEN_SERVICE_CONNECTIONS_MAX} connections (got ${parsed.length})`,
+      `${CONNECTIONS_ENV} must contain at most ${TOKEN_SERVICE_CONNECTIONS_MAX} connections (got ${parsed.length})`,
     );
   }
 
@@ -264,7 +292,14 @@ function loadConnections(env: Record<string, string | undefined>): GitHubAppConn
     names.add(name);
     providers.add(provider);
 
-    connections.push({ name, appId, installationId, provider, keyFile, credentialKeys });
+    let renew = true;
+    if (entry.renew !== undefined) {
+      if (typeof entry.renew !== 'boolean') {
+        throw new Error(`${at}.renew must be a boolean`);
+      }
+      renew = entry.renew;
+    }
+    connections.push({ name, appId, installationId, provider, keyFile, credentialKeys, renew });
   }
   return connections;
 }
@@ -412,6 +447,71 @@ export function loadTokenServiceConfig(
         '(a shorter lead can pass the renewal point between polls and renew only at expiry)',
     );
   }
+  const dualHostProfile = env.TOKEN_SERVICE_DUAL_HOST_PROFILE?.trim();
+  if (
+    dualHostProfile !== undefined &&
+    dualHostProfile !== '' &&
+    !PROVIDER_PATTERN.test(dualHostProfile)
+  ) {
+    throw new Error('TOKEN_SERVICE_DUAL_HOST_PROFILE is not a valid provider profile id');
+  }
+  const consoleUrl = env.TOKEN_SERVICE_CONSOLE_URL?.trim();
+  // #637 — zero connections means no App key anywhere: the connection loop
+  // has nothing to mint/renew and the per-agent path (if configured) has no
+  // registry to read. Refuse the boot, whichever way the operator meant it.
+  if (connections.length === 0) {
+    throw new Error(
+      `${CONNECTIONS_ENV} must register at least one App (use "renew": false for a registry-only connection that feeds the per-agent path)`,
+    );
+  }
+  if (connections.length > 0 && connections.every((c) => c.renew === false)) {
+    // Legal: every connection is registry-only and the per-agent path is the
+    // only thing minting. Require the per-agent path to be configured —
+    // otherwise nothing renews anything, forever.
+    if (consoleUrl === undefined || consoleUrl === '') {
+      throw new Error(
+        `${CONNECTIONS_ENV} lists only registry-only connections ("renew": false) — set TOKEN_SERVICE_CONSOLE_URL to enable the per-agent path, or mark at least one connection "renew": true`,
+      );
+    }
+  }
+  if (consoleUrl !== undefined && consoleUrl !== '') {
+    let parsed: URL;
+    try {
+      parsed = new URL(consoleUrl);
+    } catch {
+      throw new Error('TOKEN_SERVICE_CONSOLE_URL is not a valid URL');
+    }
+    if (parsed.search.length > 0 || parsed.hash.length > 0) {
+      throw new Error('TOKEN_SERVICE_CONSOLE_URL must not carry a query or fragment');
+    }
+    if (parsed.pathname !== '' && parsed.pathname !== '/') {
+      throw new Error('TOKEN_SERVICE_CONSOLE_URL must be the base URL (no path)');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('TOKEN_SERVICE_CONSOLE_URL must use http:// or https://');
+    }
+  }
+  const consoleAudience = env.TOKEN_SERVICE_CONSOLE_AUDIENCE?.trim();
+  // The per-agent path needs the audience the console verifies; a silent
+  // empty audience would 401 every poll forever. Fail fast at boot instead.
+  if (
+    consoleUrl !== undefined &&
+    consoleUrl !== '' &&
+    (consoleAudience === undefined || consoleAudience === '')
+  ) {
+    throw new Error(
+      'TOKEN_SERVICE_CONSOLE_AUDIENCE is required when TOKEN_SERVICE_CONSOLE_URL is set ' +
+        '(the console verifies this audience on the delegated bearer; the chart renders both from console.auth.delegatedAudience)',
+    );
+  }
+  const consoleClientId = env.TOKEN_SERVICE_OAUTH_CLIENT_ID?.trim();
+  const consoleClientSecretPath = env.TOKEN_SERVICE_OAUTH_CLIENT_SECRET_PATH?.trim();
+  const consoleTokenScope = env.TOKEN_SERVICE_CONSOLE_TOKEN_SCOPE?.trim();
+  if ((consoleClientId === undefined) !== (consoleClientSecretPath === undefined)) {
+    throw new Error(
+      'TOKEN_SERVICE_OAUTH_CLIENT_ID and TOKEN_SERVICE_OAUTH_CLIENT_SECRET_PATH must be set together (or both omitted — the gateway OIDC pair is then reused)',
+    );
+  }
   return {
     gateway: loadGatewayConfig(env),
     apiBaseUrl: loadApiBaseUrl(env),
@@ -428,5 +528,11 @@ export function loadTokenServiceConfig(
     ),
     connections,
     privateKeys,
+    ...(consoleUrl === undefined || consoleUrl === '' ? {} : { consoleUrl }),
+    ...(dualHostProfile === undefined ? {} : { dualHostProfile }),
+    ...(consoleAudience === undefined ? {} : { consoleAudience }),
+    ...(consoleClientId === undefined ? {} : { consoleClientId }),
+    ...(consoleClientSecretPath === undefined ? {} : { consoleClientSecretPath }),
+    ...(consoleTokenScope === undefined || consoleTokenScope === '' ? {} : { consoleTokenScope }),
   };
 }

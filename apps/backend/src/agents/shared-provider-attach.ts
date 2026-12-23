@@ -46,7 +46,7 @@ function sharedProviderEnvVarConflict(
   envVar: string,
   source: SharedProviderEnvConflict,
 ): AgentErrorBody {
-  let taken: string;
+  let taken = 'it is reserved or in use';
   switch (source.kind) {
     case 'harness':
       taken = `the ${source.harness} harness consumes for its own auth`;
@@ -65,6 +65,9 @@ function sharedProviderEnvVarConflict(
       break;
     case 'candidate':
       taken = `the shared provider ${source.otherProviderName} in the same set already supplies`;
+      break;
+    case 'github':
+      taken = 'the console reserves for the GitHub access provider';
       break;
   }
   return agentError(
@@ -105,6 +108,9 @@ export interface SharedProviderAttachDeps {
   listCredentialEnvVars?: (agentId: string) => Promise<readonly { name: string; envVar: string }[]>;
   store: Pick<AgentStore, 'getConfig' | 'listApprovedNetworkRules'>;
   sessionChannel?: { publicOrigin: string };
+  /** #638 — the deployment configured a GitHub App: the agent carries the
+   *  `aj-github-<agentId>` provider slot which injects GITHUB_TOKEN. */
+  githubReserved?: boolean;
   /** #608 — who is attaching; when present the ACL is enforced. */
   caller?: AttachCaller;
   /** Best-effort diagnostic sink (the caller's request logger); never a
@@ -176,6 +182,7 @@ export async function checkSharedProviderAttach(
       liveProfiles: [],
       existingCredentials,
       channelReserved: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
+      githubReserved: deps.githubReserved === true,
       sharedProviders: [],
     }),
   );

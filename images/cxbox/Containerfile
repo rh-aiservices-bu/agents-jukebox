@@ -121,6 +121,27 @@ RUN set -e; \
 COPY images/session-host-main /usr/local/bin/jukebox-session-host-main
 RUN chmod 0755 /usr/local/bin/jukebox-session-host-main
 
+# Contract entries 17-19 (#639): git requests GitHub access through the
+# credential helper, gh re-raises on API 401, App-bot commits credit the user
+# as co-author. Everything lives under /usr/local/lib/jukebox (root-owned,
+# world-readable); the helper and hook are 0755, the shared library 0644.
+# `gh` is not shipped: the wrapper only delegates to a gh an administrator
+# adds later, and raises the same access request on 401.
+COPY images/common/jukebox-github-access.sh /usr/local/lib/jukebox/github-access.sh
+COPY images/common/git-credential-jukebox /usr/local/bin/git-credential-jukebox
+COPY images/common/gh-jukebox /usr/local/bin/gh
+COPY images/common/jukebox-coauthor-hook /usr/local/bin/jukebox-coauthor-hook
+RUN set -e; \
+    chmod 0644 /usr/local/lib/jukebox/github-access.sh; \
+    chmod 0755 /usr/local/bin/git-credential-jukebox /usr/local/bin/gh /usr/local/bin/jukebox-coauthor-hook; \
+    git config --system credential.https://github.com.helper /usr/local/bin/git-credential-jukebox; \
+    git config --system credential.https://github.com.useHttpPath true; \
+    git config --system url.https://github.com/.insteadOf git@github.com:; \
+    git config --system --add url.https://github.com/.insteadOf ssh://git@github.com/; \
+    git config --system hook.jukebox.event prepare-commit-msg; \
+    git config --system --add hook.jukebox.event commit-msg; \
+    git config --system hook.jukebox.command /usr/local/bin/jukebox-coauthor-hook
+
 # Contract entry 3: the state dir 0777 and the exact manifest line. The
 # path equals HARNESS_STATE_DIRS.cxbox in packages/shared; the drift test
 # pins the contract table against it.

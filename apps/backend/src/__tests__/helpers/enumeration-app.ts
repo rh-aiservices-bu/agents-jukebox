@@ -24,6 +24,7 @@ import {
 } from './agents.js';
 import { TEST_ADMIN_GROUP, TEST_PUBLIC_URL, type TestAuthDeps, testAuthDeps } from './auth.js';
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './credentials.js';
+import { createMemoryGithubAccessStore } from './github-access.js';
 import { createFakeHarnessProfileRefresh, createMemoryHarnessStore } from './harnesses.js';
 import { createMemoryNetworkPolicyStore } from './network-policy.js';
 import { createFakePolicyPush } from './policy-push.js';
@@ -96,6 +97,19 @@ export async function createEnumerationApp(deps?: {
     usage: {
       store: createMemoryUsageStore(),
       ingestSecret: 'test-usage-ingest-secret',
+    },
+    // #638 — the github access routes register so the audit inventory is
+    // total (`POST /internal/github-grants/resolve` is the named exemption);
+    // no App configured = connect flow 404s, the grants and internal routes
+    // register regardless.
+    githubAccess: {
+      store: createMemoryGithubAccessStore(),
+      publicUrl: TEST_PUBLIC_URL,
+      pending: {
+        waitSeconds: 120,
+        maxPendingPerAgent: 5,
+        pollMs: 2_000,
+      },
     },
     term: { gateway, config },
     agents: {

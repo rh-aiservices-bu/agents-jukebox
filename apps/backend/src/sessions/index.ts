@@ -341,7 +341,13 @@ export {
   channelProviderProfile,
   channelSecretHash,
   type EnsureChannelCredentialDeps,
+  type EnsureGithubProviderDeps,
   ensureChannelCredential,
+  ensureGithubProvider,
+  GITHUB_PROVIDER_NAME_PATTERN,
+  type GithubProviderStore,
+  githubProviderName,
+  githubSentinel,
 } from './channel-credential.js';
 export {
   contentDisposition,
@@ -373,6 +379,7 @@ export {
   type UploadHandle,
   uploadedFileNote,
 } from './files.js';
+export { bindGithubProviderStore } from './github-provider-store.js';
 export {
   createMemoryBroker,
   type MemoryBroker,

@@ -26,6 +26,7 @@ import {
   channelUrlFor,
   isChatCatalogDeclared,
   isReservedAgentEnvName,
+  JUKEBOX_GITHUB_AUTH_ENV,
   memoryRemotePushEndpoint,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
@@ -75,7 +76,13 @@ import {
   type PolicyOverride,
   parsePolicyOverrideYaml,
 } from '../policy/override.js';
-import { type ChannelKeyStore, ensureChannelCredential } from '../sessions/index.js';
+import {
+  type ChannelKeyStore,
+  ensureChannelCredential,
+  ensureGithubProvider,
+  type GithubProviderStore,
+  githubProviderName as githubProviderNameFor,
+} from '../sessions/index.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY, type AgentVolumes } from './volumes.js';
 
@@ -275,9 +282,28 @@ export interface AgentSessionEnvironment {
   permissionTimeoutS: number;
 }
 
+/** #638 (M43) — the non-secret GitHub slot value `composeAgentEnvironment`
+ *  writes when the deployment configures a GitHub App. The provider
+ *  declares `GITHUB_TOKEN` in its profile's `env_vars`, so the supervisor
+ *  injects `openshell:resolve:env:…​_GITHUB_TOKEN` itself (like #353's
+ *  `JUKEBOX_CHANNEL_TOKEN`); the console composes ONLY this mode fact,
+ *  non-secret. */
+export interface AgentGithubEnvironment {
+  authMode: 'app' | 'pat';
+}
+
 /** #354 — the composer's session input: the environment values plus the
  *  per-agent channel provider name appended to `spec.providers`. */
 export interface AgentSessionComposition extends AgentSessionEnvironment {
+  providerName: string;
+}
+
+/** #638 (M43) — the agent's GitHub provider slot. `providerName` is
+ *  `aj-<agentId>`-shaped `aj-github-<agentId>` and the sentinel value is
+ *  composed by `composeAgentEnvironment`; a later grant changes only the
+ *  value via `updateProvider`. Absent = the deployment has no GitHub App
+ *  configured. */
+export interface AgentGithubComposition {
   providerName: string;
 }
 
@@ -306,6 +332,7 @@ export function composeAgentEnvironment(
   agentEnv: Record<string, string> = {},
   log?: (key: string) => void,
   session?: AgentSessionEnvironment,
+  github?: AgentGithubEnvironment,
 ): Record<string, string> {
   const filteredAgentEnv: Record<string, string> = {};
   for (const [key, value] of Object.entries(agentEnv)) {
@@ -329,6 +356,13 @@ export function composeAgentEnvironment(
     merged[SESSION_ENV_NAMES.sessionCommand] = JSON.stringify(session.sessionCommand);
     merged[SESSION_ENV_NAMES.permissionTimeout] = String(session.permissionTimeoutS);
     merged[SESSION_ENV_NAMES.harnessKey] = harness;
+  }
+  // #638 (M43) — the GitHub slot's non-secret env. The placeholder is a
+  // `openshell:resolve:env:` reference the supervisor substitutes at
+  // github.com/api.github.com (invariant 3 — never a value); `JUKEBOX_GITHUB_AUTH`
+  // is the #639 co-author hook's mode fact (non-secret). Absent = absent.
+  if (github !== undefined) {
+    merged[JUKEBOX_GITHUB_AUTH_ENV] = github.authMode;
   }
   if (Object.hasOwn(merged, 'HOME')) {
     log?.('HOME');
@@ -454,6 +488,11 @@ export function composeAgentCreateRequest(input: {
   // composed by `composeAgentEnvironment`; the token is the provider's env
   // var. `sessionCommand` never reaches `command`.
   session?: AgentSessionComposition;
+  // #638 (M43) — the GitHub provider slot. Absent = byte-identical to
+  // pre-#638 (no provider). Present = the slot is attached to
+  // `spec.providers`; the two egress rules are composed by the network
+  // composer (see `githubAccess` in the caller).
+  github?: AgentGithubComposition;
   // #505 — the canonical main process (`spec.command`): `'image'` composes
   // the fixed image wrapper argv, so the session host starts with the
   // sandbox (ADR-016 §7); `'exec'` or absent keeps `command: []`
@@ -461,10 +500,12 @@ export function composeAgentCreateRequest(input: {
   // the only start.
   hostStart?: SessionHostStart;
 }): AgentCreateRequest {
+  const withGithub =
+    input.github === undefined ? input.providers : [...input.providers, input.github.providerName];
   const providers =
     input.session === undefined
-      ? input.providers
-      : [...new Set([...input.providers, input.session.providerName])];
+      ? withGithub
+      : [...new Set([...withGithub, input.session.providerName])];
   return {
     name: input.agent.sandboxName,
     labels: {
@@ -696,6 +737,9 @@ export type AgentRuntimeGateway = Pick<
   | 'createProvider'
   | 'deleteProvider'
   | 'deleteProviderProfile'
+  // #638 (M43) — the GitHub provider slot ensures against the same facade.
+  | 'getProvider'
+  | 'updateProvider'
   // #354 — the fixed-literal session-host start (tmux has-session || new-session).
   | 'execStream'
 >;
@@ -951,6 +995,14 @@ export function createAgentRuntime(deps: {
   // or a pre-#514 call site composes no push rule; a failed read never fails
   // the create (the push is secondary and the next live apply converges).
   memoryRemote?: { get(agentId: string): Promise<{ url: string | null } | undefined> };
+  // #638 (M43) — the deployment's GitHub App. Present = every agent gets
+  // the `aj-github-<agentId>` provider slot (sentinel value) and the two
+  // egress rules, so a later grant changes only the value.
+  githubApp?: { appId: string; appSlug: string; clientId: string };
+  /** #638 — the generation-keyed slot store; absent = zero gateway calls on
+   *  a same-generation start would be lost, so the slot store is expected in
+   *  production (migration 050's ``github_agent_provider``). */
+  githubProviderStore?: GithubProviderStore;
 }): AgentRuntime {
   const {
     gateway,
@@ -974,6 +1026,8 @@ export function createAgentRuntime(deps: {
     appExposure,
     approvedRegistries = DEFAULT_OFFERINGS_CONFIG.approvedRegistries,
     memoryRemote,
+    githubApp,
+    githubProviderStore,
   } = deps;
 
   async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
@@ -1196,6 +1250,12 @@ export function createAgentRuntime(deps: {
             permissionTimeoutS: channel.permissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
           }
         : undefined;
+    // #638 (M43) — the GitHub env fact: `JUKEBOX_GITHUB_AUTH=app`. Non-secret
+    // and always composed when an App is configured (the provider slot is
+    // ensured below, after the env is assembled — its absence from env is
+    // what `composeAgentCreateRequest` expects; the key is written here).
+    const githubEnv: AgentGithubEnvironment | undefined =
+      githubApp === undefined ? undefined : { authMode: 'app' };
     let environment: Record<string, string>;
     try {
       const sharedEnv = await readSharedEnv();
@@ -1210,6 +1270,7 @@ export function createAgentRuntime(deps: {
           warn(`agent create: env key ${key} is reserved and was dropped`);
         },
         sessionEnv,
+        githubEnv,
       );
     } catch (err) {
       throw new AgentRuntimeError('agent_env_invalid', err);
@@ -1296,6 +1357,9 @@ export function createAgentRuntime(deps: {
             channel === undefined
               ? undefined
               : { publicOrigin: channel.publicOrigin, chatDeclared },
+          // #638 (M43) — the deployment's App composes the github.com /
+          // api.github.com rules. Off by default.
+          ...(githubApp === undefined ? {} : { githubAccess: true }),
           // #171: a stored row the composer cannot represent is dropped
           // with a warn (the composeAgentEnvironment callback pattern
           // above) instead of failing the create.
@@ -1411,11 +1475,28 @@ export function createAgentRuntime(deps: {
         throw new AgentRuntimeError('agent_runtime_failed', err);
       }
     }
+    // #638 (M43) — the agent's GitHub provider slot, when the deployment
+    // configured an App. Idempotent per generation; fail-closed on the
+    // first ensure only (a leftover row from a prior generation is rotated,
+    // never reused — the sentinel is replaced on every recreate).
+    let githubProvider: string | undefined;
+    if (githubApp !== undefined) {
+      try {
+        githubProvider = githubProviderNameFor(agent.id);
+        await ensureGithubProvider(
+          { gateway, store: githubProviderStore },
+          { id: agent.id, generation: agent.generation },
+        );
+      } catch (err) {
+        throw new AgentRuntimeError('agent_runtime_failed', err);
+      }
+    }
     const providers = [
       ...new Set([
         ...(staticProvider ? [staticProvider] : []),
         ...credentialProviders,
         ...sharedProviderNames,
+        ...(githubProvider === undefined ? [] : [githubProvider]),
       ]),
     ];
     // #93 — the admin's stored policy override (fs/landlock/process only,
@@ -1472,6 +1553,7 @@ export function createAgentRuntime(deps: {
       requestId,
       ...(serviceExposure !== undefined ? { serviceExposure } : {}),
       ...(session !== undefined ? { session } : {}),
+      ...(githubProvider === undefined ? {} : { github: { providerName: githubProvider } }),
       hostStart,
     });
     // Recreate deletes the old sandbox then calls createSandbox(fresh) — the

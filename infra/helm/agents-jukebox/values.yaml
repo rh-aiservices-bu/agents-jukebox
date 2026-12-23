@@ -8,6 +8,34 @@ replicaCount: 1
 # Renamed from `backend:` in #72 (single image); a values overlay
 # still using `backend:` or `frontend:` fails the render.
 console:
+  # #638 — the console's GitHub App (off by default): the console handles
+  # only the install round-trip, the grants and the pending-request surface.
+  # The App KEY lives with the token service (below), never with the console;
+  # the client secret is mounted from an existing Secret, name-only (invariant
+  # 6 — the value never enters the chart or env).
+  auth:
+    githubApp:
+      # Absent = the feature is off: no github env, no provider slot, no
+      # routes. Set appId/appSlug/clientId to the deployment's own GitHub App
+      # (non-secret public ids).
+      appId: ""
+      appSlug: ""
+      clientId: ""
+      # Existing Secret in the release namespace (name only) carrying one
+      # key — the App's OAuth client secret. The file is mounted at
+      # clientSecretMountPath (never the value, never env).
+      #   oc -n "$NS" create secret generic agents-jukebox-github-app-client \
+      #     --from-literal=client-secret="$(read -s -p 'client secret: ' x; echo $x)"
+      clientSecretSecretName: ""
+      clientSecretSecretKey: client-secret
+      clientSecretMountPath: /etc/agents-jukebox-github-apps
+      pending:
+        # A waiting `git`/`gh` invocation waits at most this long (seconds)
+        # before the console answers not_possible; bounded pending count per
+        # agent; the sweeper's fraction-of-wait poll cadence (ms).
+        waitSeconds: 120
+        maxPendingPerAgent: 5
+        pollMs: 2000
   # #334 — platform provider per harness (LAUNCH_PROVIDER_<HARNESS>); an
   # empty string detaches it so an attached shared provider can own the
   # harness's inference env var. Default: the compiled-in table.
@@ -307,6 +335,31 @@ tokenService:
   # OpenShell profile id used for every provider instance this service creates.
   profile: github-https
   apiBaseUrl: https://api.github.com
+  # #637 — the per-agent path (OPT-IN; default off, so a pre-#637 deployment's
+  # chart renders exactly the object set it rendered before this change). Set
+  # `consoleUrl` to enable it: `http://<fullname>-console:3000` (the in-cluster
+  # Service) is the usual value. The service polls the console's internal
+  # grants route with the OIDC client-credentials bearer this pod already
+  # carries; the console verifies `AUTH_DELEGATED_AUDIENCE` and the
+  # `AUTH_DELEGATED_CLIENTS` azp allow-list — the operator configures the
+  # console to admit this pod's client, and sets the same audience on both.
+  # One provider instance per agent (`aj-github-<agentId>`), renewed independently
+  # of the chart-listed connections.
+  # The chart-listed connections renew only when their `renew` field is not
+  # `false` (the orchestra path keeps working unchanged; "two paths", ADR-021).
+  consoleUrl: ""
+  # #637 — the Keycloak scope whose audience mapper emits the delegated API
+  # audience. The shipped realm carries the `agents-jukebox-api-audience`
+  # scope as an OPTIONAL client scope on the gateway client, and this is the
+  # DEFAULT when unset — set only when the operator renamed it in their own
+  # realm.
+  consoleTokenScope: ""
+  # #637/S26-Q3 (documented alternative, off until the owed live row clears):
+  # "" = ONE github-https provider per agent (github.com only; the REST leg
+  # stays on the owner-run github-api profile). A dual-host profile id here
+  # mints one token that rides both legs; the shape is switchable, never
+  # hard-coded.
+  dualHostProfile: ""
   # TOKEN_SERVICE_POLL_MS / TOKEN_SERVICE_RENEW_BEFORE_MS /
   # TOKEN_SERVICE_MINT_TIMEOUT_MS (the service refuses to boot outside the
   # ranges in values.schema.json, and when renewBeforeMs < 2 × pollMs: a
@@ -331,6 +384,9 @@ tokenService:
   #    provider: github-app-pilot
   #    keyFile: pilot.pem
   #    credentialKeys: ["GIT_TOKEN"]
+  #    renew: true          # false = this App only holds the installation→key registry for the
+                   #          per-agent path (no installation-wide token renewed into
+                   #          `provider`); default true keeps the pre-#637 behaviour.
   resources: {}
 # Per-agent volumes (#79, ADR-010 as amended; #401): one PVC `agent-<id>`
 # per agent, created by the backend. `accessMode` is the claim's access

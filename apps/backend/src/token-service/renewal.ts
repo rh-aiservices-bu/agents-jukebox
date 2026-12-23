@@ -319,6 +319,9 @@ export function createTokenRenewer(deps: TokenRenewerDeps): TokenRenewer {
       generation += 1;
       const thisGeneration = generation;
       for (const connection of deps.connections) {
+        if (connection.renew === false) {
+          continue;
+        }
         startConnection(connection, stateFor(connection), thisGeneration);
       }
     },

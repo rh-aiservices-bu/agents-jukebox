@@ -33,6 +33,7 @@ import type {
 import { selectAdapter } from './adapters/factory.js';
 import { ChannelClient, type ChannelHandlers } from './channel/client.js';
 import { FileService } from './files.js';
+import { GithubAccessRelay } from './github-access.js';
 import { DEFAULT_JOURNAL_MAX_BYTES, Journal } from './journal.js';
 import { createLogger, type Logger } from './log.js';
 import { MemoryRepo } from './memory.js';
@@ -138,6 +139,8 @@ export class SessionHost {
   private readonly files: FileService;
   /** #381 — the versioned memory repository (hmbox only, when configured). */
   private readonly memory: MemoryRepo | undefined;
+  /** #639 — the git-helper/gh local socket relay. */
+  private readonly githubAccess: GithubAccessRelay;
   private readonly backstopMs: number;
   private readonly resendDelayMs: number;
   private readonly sessions = new Map<string, SessionState>();
@@ -218,13 +221,20 @@ export class SessionHost {
             send: (frame) => this.channel.send(frame),
             log: this.log,
           });
+    this.githubAccess = new GithubAccessRelay({
+      home: options.home,
+      send: (frame) => this.channel.send(frame),
+      log: this.log,
+    });
     this.channel = new ChannelClient({
       url: options.channelUrl,
       agentId: options.agentId,
       log: this.log,
+      // #639 — the local socket relay for the git credential helper and the
+      // gh wrapper rides hello beside the file/memory features.
       ...(this.memory === undefined
-        ? { features: ['files'] as const }
-        : { features: ['files', 'memory'] as const }),
+        ? { features: ['files', 'github-access'] as const }
+        : { features: ['files', 'memory', 'github-access'] as const }),
       ...(options.channelToken === undefined ? {} : { token: options.channelToken }),
       handlers: this.channelHandlers(),
     });
@@ -240,6 +250,7 @@ export class SessionHost {
     }
     this.endAbandonedTurns();
     void this.memory?.init();
+    void this.githubAccess.listen();
     this.channel.start();
   }
 
@@ -303,6 +314,7 @@ export class SessionHost {
     this.warm = undefined;
     this.files.close();
     this.memory?.close();
+    this.githubAccess.close();
     this.adapter.reset();
     this.channel.stop();
     if (this.resendTimer !== undefined) {
@@ -392,6 +404,9 @@ export class SessionHost {
       case 'memory_remote_set':
       case 'memory_credential_reply':
         this.memory?.handleFrame(frame);
+        return;
+      case 'github_access_reply':
+        this.githubAccess.handleFrame(frame);
         return;
       default:
         // hello/event/command_ack and the host → console file frames; ignore

@@ -39,6 +39,10 @@ export const SESSION_EVENT_TYPES = [
   'file',
   'usage',
   'lifecycle',
+  // #638 (M43) — the GitHub access request the session host relayed. NOT a
+  // conversation kind: it carries the repository name and a fixed outcome
+  // word; it is the card's live signal. Invariant 9: nothing more.
+  'github',
 ] as const;
 export type SessionEventType = (typeof SESSION_EVENT_TYPES)[number];
 
@@ -49,8 +53,12 @@ export type PermissionOption = (typeof PERMISSION_OPTIONS)[number];
  *  Version 2 (#368): `install_skills` is a shared command kind, so a console
  *  that must deliver offering skills refuses a version-1 host at hello with
  *  `skill_install_unsupported` (an old host would close the socket as an
- *  invalid frame instead). An agent with no recorded skills still accepts 1. */
-export const SESSION_PROTOCOL_VERSION = 2;
+ *  invalid frame instead). Version 3 (M43, #638): `github_access_request` /
+ *  `github_access_reply` join the channel; a version-2 host does not know
+ *  them and would close the socket as an invalid frame, so the console
+ *  refuses it at hello when the agent is chat-declared. An agent with no
+ *  recorded skills still accepts 1. */
+export const SESSION_PROTOCOL_VERSION = 3;
 /** The owner's 256 KiB cap applies to one serialized FRAME (#353 rejects above it). */
 export const SESSION_FRAME_MAX_BYTES = 262_144;
 /** Agent text is split at this payload bound so the frame that carries it fits. */
@@ -82,8 +90,10 @@ export const SESSION_FILE_OUTPUTS_DIR = 'outputs';
 export const SESSION_FILE_DIRS = [SESSION_FILE_UPLOADS_DIR, SESSION_FILE_OUTPUTS_DIR] as const;
 export type SessionFileDir = (typeof SESSION_FILE_DIRS)[number];
 /** #379 — hello capability: the host can carry the file frames below.
- *  #381 — `memory` when a memory repository is configured. */
-export const SESSION_HOST_FEATURES = ['files', 'memory'] as const;
+ *  #381 — `memory` when a memory repository is configured.
+ *  M43 (#638) — `github-access` when the host carries the `github.com`
+ *  credential helper relay (`github_access_request`/`github_access_reply`). */
+export const SESSION_HOST_FEATURES = ['files', 'memory', 'github-access'] as const;
 export type SessionHostFeature = (typeof SESSION_HOST_FEATURES)[number];
 
 const UTF8 = new TextEncoder();
@@ -220,6 +230,16 @@ export interface SessionUsageEvent extends SessionEventBase {
   payload: { inputTokens?: number; outputTokens?: number; totalTokens?: number; model?: string };
 }
 
+export interface SessionGithubEvent extends SessionEventBase {
+  type: 'github';
+  payload: {
+    requestId: string;
+    /** Lowercase `owner/repo`. */
+    repository: string;
+    state: 'pending' | GithubAccessResolution;
+  };
+}
+
 export interface SessionLifecycleEvent extends SessionEventBase {
   type: 'lifecycle';
   payload: {
@@ -251,7 +271,8 @@ export type SessionEvent =
   | SessionStatusEvent
   | SessionFileEvent
   | SessionUsageEvent
-  | SessionLifecycleEvent;
+  | SessionLifecycleEvent
+  | SessionGithubEvent;
 
 type WithoutSeq<E> = E extends SessionEvent ? Omit<E, 'seq'> : never;
 /** What the writer sends: everything but the console-assigned `seq`. */
@@ -399,6 +420,12 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
         isOptionalNumber(payload.outputTokens) &&
         isOptionalNumber(payload.totalTokens) &&
         isOptionalString(payload.model)
+      );
+    case 'github':
+      return (
+        isNonEmptyString(payload.requestId) &&
+        isGithubRepository(payload.repository) &&
+        (payload.state === 'pending' || isGithubAccessResolution(payload.state))
       );
     case 'lifecycle':
       return (
@@ -725,6 +752,52 @@ export interface MemoryCredentialReplyFrame {
   requestId: string;
   credential?: string;
 }
+/** #638 — `owner/repo` as the helper delivers it (`credential.useHttpPath`,
+ *  `.git` suffix stripped by the host before sending). Lowercased, one
+ *  slash, both halves non-empty, no `..`. */
+export const GITHUB_REPOSITORY_PATTERN = /^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/;
+export const GITHUB_REPOSITORY_MAX_CHARS = 201;
+/** The fixed set the console can answer with — never GitHub's body text. */
+export const GITHUB_ACCESS_RESOLUTIONS = [
+  'allowed',
+  'needs_grant',
+  'not_in_installation',
+  'app_not_installed',
+  'waiting_for_org_owner',
+  'not_possible',
+] as const;
+
+/** #638 — the env var under which the sandbox supervisor injects the
+ *  GitHub provider placeholder; the console NEVER sets it in the composed
+ *  spec (the profile's `env_vars` declares it, like `JUKEBOX_CHANNEL_TOKEN`).
+ *  The image-side helper reads exactly this name; its VALUE in the sandbox
+ *  is the `openshell:resolve:env:<name>` placeholder the egress proxy
+ *  substitutes at github.com/api.github.com (S18 pattern). One name for App
+ *  and PAT modes. Non-secret: a placeholder is not a value (invariant 3). */
+export const GITHUB_TOKEN_ENV = 'GITHUB_TOKEN';
+
+/** #638 — one non-secret env fact composeAgentEnvironment writes when the
+ *  deployment configures a GitHub App: `app` (an installation token will
+ *  be minted by the token service) or `pat` (a relayed PAT, #641). The
+ *  harness hook reads it to decide co-author attribution. */
+export const JUKEBOX_GITHUB_AUTH_ENV = 'JUKEBOX_GITHUB_AUTH';
+export type GithubAccessResolution = (typeof GITHUB_ACCESS_RESOLUTIONS)[number];
+/** Host → console: the sandbox's credential helper asks whether this agent
+ *  may use `owner/repo`. Names the repository and nothing else (invariant 9);
+ *  the agent's identity rides the channel, never the frame. */
+export interface GithubAccessRequestFrame {
+  type: 'github_access_request';
+  requestId: string;
+  repository: string;
+}
+/** Console → host: the answer. `pending` tells the helper to keep waiting
+ *  (the console polls the installation while the owner decides); every other
+ *  value is terminal and maps to a fixed helper message. */
+export interface GithubAccessReplyFrame {
+  type: 'github_access_reply';
+  requestId: string;
+  state: 'pending' | GithubAccessResolution;
+}
 
 export type SessionFrame =
   | SessionHelloFrame
@@ -758,7 +831,9 @@ export type SessionFrame =
   | MemoryStatusFrame
   | MemoryRemoteSetFrame
   | MemoryCredentialRequestFrame
-  | MemoryCredentialReplyFrame;
+  | MemoryCredentialReplyFrame
+  | GithubAccessRequestFrame
+  | GithubAccessReplyFrame;
 
 export type SessionCommand =
   | {
@@ -907,6 +982,20 @@ function isSavePointErrorCode(value: unknown): value is SavePointErrorCode {
 function isMemoryPushErrorCode(value: unknown): value is MemoryPushErrorCode {
   return (
     typeof value === 'string' && (MEMORY_PUSH_ERROR_CODES as readonly string[]).includes(value)
+  );
+}
+
+function isGithubRepository(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= GITHUB_REPOSITORY_MAX_CHARS &&
+    GITHUB_REPOSITORY_PATTERN.test(value)
+  );
+}
+
+function isGithubAccessResolution(value: unknown): value is GithubAccessResolution {
+  return (
+    typeof value === 'string' && (GITHUB_ACCESS_RESOLUTIONS as readonly string[]).includes(value)
   );
 }
 
@@ -1116,6 +1205,13 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
       );
     case 'memory_credential_reply':
       return isRequestId(value.requestId) && isOptionalCredential(value.credential);
+    case 'github_access_request':
+      return isRequestId(value.requestId) && isGithubRepository(value.repository);
+    case 'github_access_reply':
+      return (
+        isRequestId(value.requestId) &&
+        (value.state === 'pending' || isGithubAccessResolution(value.state))
+      );
     default:
       return false;
   }
@@ -1219,8 +1315,17 @@ export const SESSION_ENV_NAMES = {
   harnessKey: 'JUKEBOX_HARNESS',
 } as const;
 
+/** #638 — the deterministic name of the per-agent GitHub provider slot.
+ *  `aj-github-<agentId>`. The composed sentinel credential is non-functional;
+ *  #637's token service and #641's PAT relay replace only the value. */
+export const githubAccessProviderName = (agentId: string): string => `aj-github-${agentId}`;
+export const GITHUB_ACCESS_PROVIDER_PATTERN = /^aj-github-[0-9a-f-]{36}$/;
+
 /** The provider-injected placeholder key; never set by the composer. */
 export const SESSION_CHANNEL_TOKEN_ENV = 'JUKEBOX_CHANNEL_TOKEN';
+/** The OpenShell profile the GitHub provider slot uses (and the token
+ *  service mints under). Non-secret. */
+export const OPENSHELL_GITHUB_PROFILE_ID = 'github-https';
 export const OPENSHELL_ENV_PLACEHOLDER_PREFIX = 'openshell:resolve:env:';
 
 /** #373 — the durable `agent_runtime.last_error` code of the session-host
