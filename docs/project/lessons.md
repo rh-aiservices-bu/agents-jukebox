@@ -2763,7 +2763,7 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
 ## Mid-session GitHub access (S26, 2026-12-22 — desk verdict, live rows OWED)
 
 Spike S26 asks seven questions about giving a running sandbox GitHub access mid-push
-(see [S26](../../project/spikes/S26-mid-session-github-access.md)). The task forbade live
+(see [S26](spikes/S26-mid-session-github-access.md)). The task forbade live
 cluster use, so the spike records a **desk verdict** (no cluster touched) with six OWED live
 rows on the stable cluster; Track 1 runs them. Provisional facts from static evidence only:
 
@@ -2789,3 +2789,73 @@ Deferred to live rows: wall-clock to first substituted request, behaviour of an 
 session across an update, dual-host vs two-instance choice, anonymous-clone path without a grant,
 narrowed-token refusal on a second repo, Setup URL callback on update vs create, PAT parity across
 both legs. Each behind the § Sandbox egress preflight, digests only, one sandbox at a time.
+
+## GitHub access on demand (M43 code-verified 2026-12-23)
+
+Desk-verified facts from #637/#638/#639 and the merged code on `dev`; live rows
+are OWED on the stable cluster (no live cluster was touched for these):
+
+- **One App, two paths.** The token service keeps the orchestra's
+  installation-wide connection loop (chart-listed connections, `renew: true`
+  default) and ALSO runs a per-agent path behind `tokenService.consoleUrl`
+  (empty renders the pre-#637 object set). The per-agent path polls the
+  console's `GET /internal/github-grants` with the OIDC client-credentials
+  bearer the pod already carries; the console verifies `AUTH_DELEGATED_AUDIENCE`
+  and the `AUTH_DELEGATED_CLIENTS` azp allow-list. A registry-only entry
+  (`renew: false`) holds the App key and installation→key mapping without
+  minting installation-wide.
+- **The slot is `aj-github-<agentId>`.** Composed at sandbox create with a
+  random non-functional sentinel and the `github-https` profile; the console
+  never sets `GITHUB_TOKEN` itself — the profile's `env_vars` injects
+  `openshell:resolve:env:…_GITHUB_TOKEN`; `JUKEBOX_GITHUB_AUTH=app|pat` is the
+  non-secret mode fact the harness co-author hook reads. After a grant the
+  token service calls `updateProvider` in place (same slot).
+- **Narrowing rides the mint body.** The per-agent mint sends
+  `repositories: [{id}]`; a grant outside the installation is refused by
+  GitHub at mint time with a fixed code — never a token that overreaches. One
+  installation per agent (the first wins); grants spanning two installations are
+  logged (`multi_installation_split`) and the rest are skipped.
+- **`GITHUB_TOKEN` is the one name; the shipped profile must agree.** The
+  per-agent slot injects `GITHUB_TOKEN` and the image helper reads exactly
+  that name; the shipped `github-https` profile declares `GIT_TOKEN`. The
+  card PR carries the one-line `env_vars` fix and the gateway re-import;
+  until it lands, renewing connections using that profile should declare
+  `credentialKeys: ["GIT_TOKEN"]` — a mismatch is silent (GitHub answers 401).
+  A profile `env_vars` rename does not migrate an existing provider's injected
+  name; recovery is delete + re-create.
+- **The console learns of changes by polling, not webhooks.** `github_pending_requests`
+  rows expire after a bounded wait (`GITHUB_ACCESS_PENDING_WAIT_SECONDS`,
+  default 120 s); the sweeper (`githubSweepIntervalMs` = wait/4, clamped 1–30 s)
+  resolves timeouts to `not_possible`. Resolve order for a waiting request:
+  grant write resolves synchronously; expiry → `not_possible`; selected-repo
+  installations that have not recorded the repo answer `waiting_for_org_owner`.
+- **`GET /user/installations` is the ownership proof.** The App OAuth
+  round-trip (Setup URL → `/api/github/access/callback`) happens once; the
+  one-time user token proves `installationId` belongs to the signed-in `sub`
+  and is dropped immediately. `installationId` itself is stored (not a
+  secret); the user token is never stored, logged or returned.
+- **The agent acts as the App bot; the user is co-author.** Commits by the
+  App-bot author carry `Co-authored-by: <JUKEBOX_GIT_COAUTHOR_NAME> <<JUKEBOX_GIT_COAUTHOR_EMAIL>>`
+  via the harness hook; PAT mode skips the hook. The App cannot act as the
+  user, cannot edit workflows, cannot read repository secrets, and its token
+  does not cross repositories.
+- **PAT is one-mode-per-agent and never stored.** Relayed once through the
+  console into the same provider slot; never re-readable afterwards; removing
+  it is one click; GitHub enforces revocation.
+- **Audit carries ids only.** `github.grant`, `github.grant-remove`,
+  `github.resolve` — never the repository name in a log line (the name is the
+  card's echo, returned to the owner, never logged).
+- **Open items.** Image rebuild + catalog repins (#639 owed), PAT relay card
+  (#641), live rows + track 1 (#642), and the `github-https` `env_vars` fix
+  require re-importing the gateway profile (`install.sh profiles`).
+
+### M43 docs and deployment facts (2026-12-23)
+
+- The interactive path's two Secrets are created from files only: the App PEM for the token service (`tokenService.githubAppSecretName` / `keyDir`), the OAuth client secret for the console (`console.auth.githubApp.clientSecretSecretName` / `clientSecretSecretKey` / `clientSecretMountPath`). Neither value ever reaches a chart value or env; the console never sees the App key, the token service never sees the client secret.
+- With `console.auth.githubApp.clientSecretSecretName` empty, nothing renders and `/api/github/*` answers 404 — a deployment without the App is byte-identical to pre-#638.
+- `tokenService.consoleUrl` is the single switch for the per-agent path; empty renders the pre-#637 object set exactly. When it is set, both `console.auth.delegatedAudience` and `console.auth.delegatedClients` must be set or the render fails — the per-agent path polls the console's internal grants route with the pod's OIDC client-credentials bearer.
+- `github-https` (shipped) authorizes github.com basic-auth for `git`/`curl` only and declares `GIT_TOKEN`; the per-agent slot injects `GITHUB_TOKEN`. A mismatch is silent until substitution fails — read the profile before choosing `credentialKeys`, and re-import the profile (`install.sh profiles`) after any `env_vars` change; a rename never migrates an existing provider.
+- The REST leg for `gh`/curl needs the owner-run `github-api` profile (`auth_style: bearer` on api.github.com), or `tokenService.dualHostProfile` (kept empty until the owed live row clears). One profile per connection; one token service deployment cannot serve both legs without a second profile and a second deployment.
+- GitHub's Setup URL is visited after install AND after an installation update; the "Redirect on update" box makes the update case work. The console's callback owns `/api/github/access/callback`; configure the App's User authorization callback URL to exactly `https://<console-host>/api/github/access/callback`.
+- Grants outlive the App: removing the App leaves recorded installations and grants behind; minting fails closed until the App is reinstalled.
+- Not live-verified: every interactive row (Setup URL round-trip, waiting-git with a mid-push grant, second-repo refusal, PAT parity, three renewals, no value surfaces) — owner-run on the stable cluster only.

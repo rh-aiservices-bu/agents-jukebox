@@ -123,7 +123,7 @@ private volume mounted at `/sandbox/home`.
   and a relayed credential links to its connection (M35).
 - **Delegated identity and short-lived tokens**: a client can act for a
   signed-in user; GitHub App installation tokens expire within the hour
-  (#389, ADR-020).
+  (#389, ADR-020; per-agent repository-scoped mint #637, ADR-021).
 - **Declarative lifecycle** (M26): a reconciler on desired state, idle stop
   for chat and terminal agents, wake on message, save points as a
   git-versioned memory directory with archive export.
@@ -577,7 +577,7 @@ runtime Google donated to the CNCF.
 |---|---|---|
 | The agent machine calls the platform at boot and receives its connections, skills and pending work | [DAM architecture](https://github.com/dam-agents/dam/blob/main/docs/architecture.md) | The session channel: the sandbox dials out |
 | The API and the controller never call each other; they meet on a shared store | [DAM architecture](https://github.com/dam-agents/dam/blob/main/docs/architecture.md) | Desired state in PostgreSQL and a reconciler |
-| Only short-lived tokens leave the platform; a GitHub App token can be narrowed to chosen repositories | [DAM security and credentials](https://github.com/dam-agents/dam/blob/main/docs/architecture/security-and-credentials.md) | A later "connect GitHub" flow in place of pasted tokens |
+| Only short-lived tokens leave the platform; a GitHub App token can be narrowed to chosen repositories | [DAM security and credentials](https://github.com/dam-agents/dam/blob/main/docs/architecture/security-and-credentials.md) | The M43 "connect GitHub" flow (ADR-021): the agent asks mid-push, the owner answers on a card |
 | Usage and budgets by user, agent, harness and model | [DAM README](https://github.com/dam-agents/dam) | Usage metering from session events and the MaaS proxy |
 | Requests are parked while capacity or a resume is pending, not refused | [Substrate README](https://github.com/agent-substrate/substrate) | Wake on message: the message is held while the sandbox starts |
 | An actor can be reverted to its last durable snapshot | [Substrate architecture](https://github.com/agent-substrate/substrate/blob/main/docs/concepts/architecture.md) | Not adopted as storage snapshots (none available): save points under git instead |
