@@ -60,7 +60,13 @@ export class GithubAccessRelay {
   private readonly requestTimeoutMs: number;
   private server: Server | undefined;
   private readonly socketPath: string;
-  private pending: { requestId: string; resolve: (reply: GithubAccessSocketReply) => void; timer: NodeJS.Timeout } | undefined;
+  private pending:
+    | {
+        requestId: string;
+        resolve: (reply: GithubAccessSocketReply) => void;
+        timer: NodeJS.Timeout;
+      }
+    | undefined;
 
   constructor(options: GithubAccessRelayOptions) {
     this.options = options;
@@ -96,7 +102,9 @@ export class GithubAccessRelay {
     }
     const { promise, resolve } = Promise.withResolvers<void>();
     const server = createServer((socket) => this.onSocket(socket));
-    server.on('error', () => this.options.log({ level: 'warn', code: 'github_access_socket_error' }));
+    server.on('error', () =>
+      this.options.log({ level: 'warn', code: 'github_access_socket_error' }),
+    );
     server.listen(this.socketPath, () => {
       try {
         chmodSync(this.socketPath, 0o600);
@@ -121,7 +129,12 @@ export class GithubAccessRelay {
     if (frame.state === 'pending') {
       return true; // Still waiting; the console polls the installation.
     }
-    this.settle(pending, frame.state === 'allowed' ? { kind: 'allowed' } : { kind: 'refused', resolution: frame.state });
+    this.settle(
+      pending,
+      frame.state === 'allowed'
+        ? { kind: 'allowed' }
+        : { kind: 'refused', resolution: frame.state },
+    );
     return true;
   }
 
@@ -164,7 +177,10 @@ export class GithubAccessRelay {
   }
 
   private async handleLine(socket: Socket, line: string): Promise<void> {
-    const match = /^github-access-request v1 ([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})$/.exec(line);
+    const match =
+      /^github-access-request v1 ([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})$/.exec(
+        line,
+      );
     const repository = match?.[1];
     if (repository === undefined) {
       this.writeReply(socket, { kind: 'refused', resolution: 'not_possible' });
