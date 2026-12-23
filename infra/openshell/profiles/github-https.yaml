@@ -6,7 +6,7 @@ credentials:
 - name: token
   description: GitHub PAT (classic or fine-grained, repo read scope)
   env_vars:
-  - GIT_TOKEN
+  - GITHUB_TOKEN
   required: true
   auth_style: basic
 discovery:
