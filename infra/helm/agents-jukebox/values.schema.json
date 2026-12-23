@@ -430,12 +430,13 @@
         "consoleTokenScope": {
           "type": "string",
           "pattern": "^[a-z0-9._-]*$",
-          "description": "#637: the Keycloak scope whose audience mapper emits the delegated API audience (default `agents-jukebox-api-audience`, the shipped realm's scope). Set only when the operator renamed it."
+          "default": "",
+          "description": "#637: the Keycloak scope whose audience mapper emits the delegated API audience. Empty = `agents-jukebox-api-audience` (the shipped realm's OPTIONAL client scope on the gateway client, the default). Set only when the operator renamed it."
         },
         "consoleUrl": {
           "type": "string",
-          "pattern": "^(|(https?)://[^?#]+)$",
-          "description": "#637: the base URL the per-agent path polls (default: the derived in-cluster Service — `http://<fullname>-console:<console.port>`). Set to an absolute URL to point elsewhere. The OIDC client-credentials bearer rides AUTHORIZATION (the console verifies the audience AUTH_DELEGATED_AUDIENCE and the azp allow-list AUTH_DELEGATED_CLIENTS, which the operator configures to admit this pod's client). The pod already mounts that client's Secret; no new Secret custody."
+          "pattern": "^(|(https?)://[^?#/]+(:[0-9]{1,5})?)$",
+          "description": "#637 (OPT-IN, default empty = per-agent path OFF): the base URL the per-agent path polls. Empty renders exactly the pre-#637 object set — the chart-listed connections renew, the per-agent path never starts. Set `http://<fullname>-console:<console.port>` (the in-cluster Service, e.g. `http://release-name-console:3000`) to enable it. Must not carry a query, fragment or path (the boot refuses one). The OIDC client-credentials bearer rides AUTHORIZATION (the console verifies the audience AUTH_DELEGATED_AUDIENCE and the azp allow-list AUTH_DELEGATED_CLIENTS, which the operator configures to admit this pod's client). The pod already mounts that client's Secret; no new Secret custody."
         },
         "dualHostProfile": {
           "type": "string",

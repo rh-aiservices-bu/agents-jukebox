@@ -15,19 +15,34 @@
 {{- if not (hasPrefix "https://" (toString .Values.tokenService.apiBaseUrl)) }}
 {{- fail "tokenService.apiBaseUrl must start with https:// (the token service refuses a plaintext API base at boot)" }}
 {{- end }}
+{{- $rawConnections := .Values.tokenService.connections | default list }}
+{{- /* #637 — the per-agent path is OPT-IN behind tokenService.consoleUrl.
+       Empty (the shipped default) renders exactly what a pre-#637 deployment
+       rendered: the orchestra connections renew, the per-agent path never
+       starts. Set it to the in-cluster base to enable the per-agent path;
+       the chart fails then unless the delegated bearer pair is configured. */}}
+{{- $consoleUrl := .Values.tokenService.consoleUrl | default "" }}
+{{- if $consoleUrl }}
 {{- if not .Values.console.auth.delegatedAudience }}
-{{- fail "console.auth.delegatedAudience is required when tokenService.enabled=true: the per-agent path polls the console's internal grants route with this audience (#637, ADR-017) — set console.auth.delegatedAudience and delegatedClients together" }}
+{{- fail "console.auth.delegatedAudience is required when tokenService.consoleUrl is set: the per-agent path polls the console's internal grants route with this audience (#637, ADR-017) — set console.auth.delegatedAudience and delegatedClients together" }}
 {{- end }}
 {{- if not .Values.console.auth.delegatedClients }}
-{{- fail "console.auth.delegatedClients is required when tokenService.enabled=true: the console must admit this pod's OIDC client azp on the internal grants route (#637) — set console.auth.delegatedAudience and delegatedClients together (the clients list must include this service's client id)" }}
+{{- fail "console.auth.delegatedClients is required when tokenService.consoleUrl is set: the console must admit this pod's OIDC client azp on the internal grants route (#637) — set console.auth.delegatedAudience and delegatedClients together (the clients list must include this service's client id)" }}
 {{- end }}
-{{- $rawConnections := .Values.tokenService.connections | default list }}
-{{- $consoleUrl := .Values.tokenService.consoleUrl | default (printf "http://%s-console:%v" (include "agents-jukebox.fullname" .) .Values.console.port) }}
-{{- /* #637 — the per-agent path is the DEFAULT production shape (one
-       aj-github-<agentId> provider per agent, scoped to that agent's grant
-       ids). Connections renew only when their `renew` is not false (the
+{{- end }}
+{{- /* #637 — connections renew only when their `renew` is not false (the
        pre-#637 orchestra path); a deployment with per-agent-only mints lists
        its Apps with `renew: false` purely as the installation→key registry. */}}
+{{- $hasRenewing := false }}
+{{- range $c := $rawConnections }}
+{{- if not (eq (toString $c.renew) "false") }}{{- $hasRenewing = true }}{{- end }}
+{{- end }}
+{{- if and (not $consoleUrl) (not $hasRenewing) }}
+{{- fail "tokenService.connections lists only renew:false entries and tokenService.consoleUrl is empty — nothing would ever mint (enable the per-agent path with tokenService.consoleUrl, or mark at least one connection renew:true)" }}
+{{- end }}
+{{- if and $consoleUrl (eq (len $rawConnections) 0) }}
+{{- fail "tokenService.connections must register at least one App (use renew:false for a registry-only entry that feeds the per-agent path) — the per-agent path reads the installation→key registry from it; an empty registry mints nothing, forever" }}
+{{- end }}
 {{- /* Normalize each connection once: required fields fail the render, the
        keyFile default (`<name>.pem`) rides the env JSON and the Secret
        items so the pod and the loader can never disagree. */}}
@@ -64,7 +79,8 @@
        registry (the service derives names as aj-github-<agentId>). Both
        still require a unique "provider" value: the registry is keyed as a
        connection entry, never as a pod-wide name to compose. */}}
-{{- $normalized := dict "name" $connection.name "appId" (toString $connection.appId) "installationId" (toString $connection.installationId) "provider" $connection.provider "keyFile" $keyFile "renew" $renew }}
+{{- $normalized := dict "name" $connection.name "appId" (toString $connection.appId) "installationId" (toString $connection.installationId) "provider" $connection.provider "keyFile" $keyFile }}
+{{- if not $renew }}{{- $_ := set $normalized "renew" false }}{{- end }}
 {{- if $connection.credentialKeys }}
 {{- $_ := set $normalized "credentialKeys" $connection.credentialKeys }}
 {{- end }}
@@ -184,6 +200,7 @@ spec:
               value: {{ .Values.tokenService.renewBeforeMs | int | quote }}
             - name: TOKEN_SERVICE_MINT_TIMEOUT_MS
               value: {{ .Values.tokenService.mintTimeoutMs | int | quote }}
+            {{- if $consoleUrl }}
             # #637 — the per-agent path: the service polls the console's
             # internal grants route (the in-cluster Service; the OIDC bearer
             # this pod already mounts) for the runtime (agent, installation,
@@ -207,6 +224,7 @@ spec:
             {{- end }}
             - name: TOKEN_SERVICE_DUAL_HOST_PROFILE
               value: {{ .Values.tokenService.dualHostProfile | default "" | quote }}
+            {{- end }}
           volumeMounts:
             # mTLS client certs — the chart's own secret, mounted by name
             # only (no credential material in the chart).
@@ -224,7 +242,6 @@ spec:
             - name: github-apps
               mountPath: {{ .Values.tokenService.keyDir | quote }}
               readOnly: true
-
           ports:
             - name: http
               containerPort: {{ .Values.tokenService.port }}
@@ -263,5 +280,4 @@ spec:
               - key: {{ $keyFile | quote }}
                 path: {{ $keyFile | quote }}
               {{- end }}
-
 {{- end }}

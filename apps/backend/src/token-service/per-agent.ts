@@ -20,6 +20,8 @@
 // When the deployment's App key is registered on a chart connection with
 // `renew: false` the connection stays an installation→key registry only and
 // renews nothing installation-wide (the "two paths" split, ADR-021).
+
+import { githubAccessProviderName } from '@agents-jukebox/shared';
 import { registerSecret } from '../credentials/scrub.js';
 import {
   errorCode,
@@ -28,15 +30,13 @@ import {
   type ProviderUpdateResult,
 } from '../gateway/client.js';
 import { type GitHubAppClient, GitHubAppError, type GitHubAppToken } from './github-app.js';
+
 import type { GithubGrantsProjection, GithubGrantsSource } from './grants-source.js';
 
-export const PER_AGENT_PROVIDER_PREFIX = 'aj-github-';
-
 /** The rendezvous between the console and the service: an agent slot is
- *  addressable only under `aj-github-<agentId>`. */
-export function perAgentProviderName(agentId: string): string {
-  return `${PER_AGENT_PROVIDER_PREFIX}${agentId}`;
-}
+ *  addressable only under the console's composed name (`aj-github-<agentId>`;
+ *  single source of truth in `@agents-jukebox/shared`). */
+export const perAgentProviderName = githubAccessProviderName;
 
 export interface PerAgentRegistryEntry {
   appId: string;
@@ -146,10 +146,18 @@ export function createPerAgentRenewer(deps: PerAgentRenewerDeps): PerAgentRenewe
     keyName: string;
     provider: string;
   }> => {
+    // #637 — one installation per agent (the spec composes ONE provider slot
+    // per agent at sandbox create; the console composes exactly one GitHub
+    // provider when the deployment configured the App). An agent with grants
+    // on two installations keeps the FIRST installation's slot; grants on the
+    // other are counted and logged (fixed code) — never both minted, which
+    // would thrash one provider. Multi-installation is the documented
+    // degradation until a later item composes one slot per (agent, install).
     const bySlot = new Map<
       string,
       { installationId: string; repositoryIds: Set<number>; names: Set<string> }
     >();
+    const installationByAgent = new Map<string, string>();
     for (const row of projection.grants) {
       if (row.authMode === 'pat') continue; // #641 owns the relay slot
       if (row.desiredState !== 'running') continue; // stopped: no mint until it starts
@@ -160,11 +168,21 @@ export function createPerAgentRenewer(deps: PerAgentRenewerDeps): PerAgentRenewe
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.agentId)) {
         continue;
       }
-      const key = keyOf(row.agentId, row.installationId);
+      const claimed = installationByAgent.get(row.agentId);
+      if (claimed === undefined) {
+        installationByAgent.set(row.agentId, row.installationId);
+      } else if (claimed !== row.installationId) {
+        deps.log.warn(
+          { agentId: row.agentId, code: 'multi_installation_split' },
+          'token-service: per-agent grants span two installations; first kept, rest skipped',
+        );
+        continue;
+      }
+      const key = keyOf(row.agentId, installationByAgent.get(row.agentId) as string);
       let slot = bySlot.get(key);
       if (slot === undefined) {
         slot = {
-          installationId: row.installationId,
+          installationId: installationByAgent.get(row.agentId) as string,
           repositoryIds: new Set<number>(),
           names: new Set<string>(),
         };
@@ -338,57 +356,100 @@ export function createPerAgentRenewer(deps: PerAgentRenewerDeps): PerAgentRenewe
     return promise;
   };
 
-  const desiredFromProjection = (projection: GithubGrantsProjection): Set<string> => {
-    const desired = new Set<string>();
+  // Track per-agent consecutive empty polls (successful fetches only). A
+  // single empty projection is never enough to delete a provider: the
+  // console may be mid-migration, or an agent's grant could be the sole row
+  // in flight. TWO consecutive empty projections, each observed through a
+  // real `source.fetch()`, are required before the slot goes away.
+  const emptyPollsByAgent = new Map<string, number>();
+
+  // An agent's slot is "still desired" when at least one grant of its
+  // chosen (first) installation survives in this projection, whatever the
+  // agent's desired_state — the same shape `desiredFromProjection` used to
+  // compute, but limited to the SLOT-driving rows, so a stopped agent with
+  // grants is never counted as "grants gone" just because it is paused.
+  const desiredAgentIds = (projection: GithubGrantsProjection): Set<string> => {
+    const firstByAgent = new Map<string, string>();
+    const present = new Set<string>();
     for (const row of projection.grants) {
       if (row.authMode === 'pat') continue;
       if (!REPO_ID_PATTERN.test(row.installationId)) continue;
       if (!REPO_ID_PATTERN.test(row.repositoryId)) continue;
-      const entry = deps.registry.get(row.installationId);
-      if (entry === undefined) continue;
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.agentId)) {
         continue;
       }
-      desired.add(keyOf(row.agentId, row.installationId));
+      const claimed = firstByAgent.get(row.agentId);
+      if (claimed === undefined) {
+        firstByAgent.set(row.agentId, row.installationId);
+      }
+      if (firstByAgent.get(row.agentId) === row.installationId) {
+        present.add(row.agentId);
+      }
     }
-    return desired;
+    return present;
+  };
+
+  const markEmpty = (projection: GithubGrantsProjection): void => {
+    const present = desiredAgentIds(projection);
+    for (const key of states.keys()) {
+      const agentId = key.split('/')[0] as string;
+      if (!present.has(agentId)) {
+        emptyPollsByAgent.set(agentId, (emptyPollsByAgent.get(agentId) ?? 0) + 1);
+      }
+    }
+    for (const key of states.keys()) {
+      const agentId = key.split('/')[0] as string;
+      if (present.has(agentId)) {
+        emptyPollsByAgent.set(agentId, 0);
+      }
+    }
   };
 
   const reconcileDeletions = async (projection: GithubGrantsProjection): Promise<number> => {
-    const desired = desiredFromProjection(projection);
+    markEmpty(projection);
     let deleted = 0;
+    const byAgent = new Map<string, string[]>();
     for (const key of states.keys()) {
-      if (desired.has(key)) continue;
-      const [agentId, installationId] = key.split('/') as [string, string];
-      const state = states.get(key) as SlotState;
-      if (state.timer !== undefined) {
-        clearTimeout(state.timer);
-        state.timer = undefined;
-      }
-      if (state.renewal !== undefined) {
-        void state.renewal.then(
-          () => void 0,
-          () => void 0,
-        );
-      }
-      states.delete(key);
+      const agentId = key.split('/')[0] as string;
+      const list = byAgent.get(agentId) ?? [];
+      list.push(key);
+      byAgent.set(agentId, list);
+    }
+    for (const [agentId, keys] of byAgent) {
+      const empties = emptyPollsByAgent.get(agentId) ?? 0;
+      if (empties < 2) continue;
+      // The agent lost every App-mode grant across (at least) two polls.
+      // One provider exists per agent: delete it, drop every slot state.
       try {
         await deps.gateway.deleteProvider(perAgentProviderName(agentId));
         deleted += 1;
-        deps.log.info(
-          { agentId, installationId },
-          'token-service: per-agent slot deleted (grants removed)',
-        );
+        deps.log.info({ agentId }, 'token-service: per-agent slot deleted (grants removed)');
       } catch (err) {
         const code = errorCode(err) ?? 'internal';
-        deps.log.warn(
-          { agentId, installationId, code },
-          'token-service: per-agent slot deletion failed',
-        );
+        deps.log.warn({ agentId, code }, 'token-service: per-agent slot deletion failed');
+        continue;
       }
+      for (const key of keys) {
+        const state = states.get(key) as SlotState;
+        if (state.timer !== undefined) {
+          clearTimeout(state.timer);
+        }
+        if (state.renewal !== undefined) {
+          void state.renewal.then(
+            () => void 0,
+            () => void 0,
+          );
+        }
+        states.delete(key);
+      }
+      emptyPollsByAgent.delete(agentId);
     }
     return deleted;
   };
+
+  // #637 — the last successfully fetched projection, shared between tick()
+  // and start(). Never projected to callers; never outside this closure.
+  let lastProjection: GithubGrantsProjection | undefined;
 
   const tick = async (): Promise<PerAgentReport> => {
     const report: PerAgentReport = {
@@ -412,6 +473,7 @@ export function createPerAgentRenewer(deps: PerAgentRenewerDeps): PerAgentRenewe
       deps.log.warn({ code }, 'token-service: per-agent grants poll failed');
       return report;
     }
+    lastProjection = projection;
     report.deleted = await reconcileDeletions(projection);
     const slots = projectionSlots(projection);
     report.slots = slots.length;
@@ -423,6 +485,11 @@ export function createPerAgentRenewer(deps: PerAgentRenewerDeps): PerAgentRenewe
         report.skipped += 1;
       } else {
         renewals.push(renewal);
+      }
+      // #637 — arm the slot's own wake-up when it has none (a slot appears
+      // only at the poll that sees its grants; nothing else schedules it).
+      if (started && state.timer === undefined) {
+        schedule(slot.agentId, slot.installationId, slot, state, generation);
       }
     }
     for (const outcome of await Promise.all(renewals)) {
@@ -487,30 +554,9 @@ export function createPerAgentRenewer(deps: PerAgentRenewerDeps): PerAgentRenewe
     state.timer = timer;
   };
 
-  const startSlot = (
-    slot: {
-      agentId: string;
-      installationId: string;
-      repositoryIds: readonly number[];
-      repositoryFullNames: readonly string[];
-      credentialKeys: readonly string[];
-      appId: string;
-      keyName: string;
-      provider: string;
-    },
-    state: SlotState,
-    thisGeneration: number,
-  ): void => {
-    const renewal = begin(slot, state);
-    const settled = (): void => {
-      schedule(slot.agentId, slot.installationId, slot, state, thisGeneration);
-    };
-    if (renewal === undefined) {
-      settled();
-    } else {
-      void renewal.then(settled, settled);
-    }
-  };
+  // #637 — the per-slot wake-up is armed in tick() (via schedule()) for
+  // every slot with no timer yet; start() passes the first-poll projection
+  // through the same path, so there is ONE place that owns arming.
 
   return {
     tick,
@@ -521,24 +567,28 @@ export function createPerAgentRenewer(deps: PerAgentRenewerDeps): PerAgentRenewe
       started = true;
       generation += 1;
       const thisGeneration = generation;
-      // The first poll boots the per-slot wake-ups. A bad first read is NOT a
-      // boot failure: the connection path keeps the process alive, and the
-      // first real poll happens one `pollMs` later.
+      // #637 — the first poll boots the per-slot wake-ups. ONE fetch through
+      // tick(); scheduling reuses that result (no second poll at boot).
       void tick().then(() => {
         if (!started || generation !== thisGeneration) {
           return;
         }
-        void deps.source
-          .fetch()
-          .catch(() => undefined)
-          .then((projection) => {
-            if (!started || generation !== thisGeneration || projection === undefined) {
-              return;
-            }
-            for (const slot of projectionSlots(projection)) {
-              startSlot(slot, stateFor(slot.agentId, slot.installationId), thisGeneration);
-            }
-          });
+        const projection = lastProjection;
+        if (projection === undefined) {
+          // tick() failed to fetch; the connection path is the keep-alive;
+          // per-slot wake-ups engage on the first successful tick via the
+          // timer chain the next re-arm installs. Nothing more to do here.
+          return;
+        }
+        // Slots with no timer get theirs here (one-shot); the tick loop
+        // already armed any slot it touched. This covers a projection whose
+        // slots were ALL skipped, so nothing had a reason to arm.
+        for (const slot of projectionSlots(projection)) {
+          const state = stateFor(slot.agentId, slot.installationId);
+          if (state.timer === undefined) {
+            schedule(slot.agentId, slot.installationId, slot, state, thisGeneration);
+          }
+        }
       });
     },
     async stop() {

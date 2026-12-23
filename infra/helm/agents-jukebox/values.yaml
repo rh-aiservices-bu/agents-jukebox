@@ -335,26 +335,24 @@ tokenService:
   # OpenShell profile id used for every provider instance this service creates.
   profile: github-https
   apiBaseUrl: https://api.github.com
-  # #637 — the per-agent path (the DEFAULT production shape since M43 43.3):
-  # the service polls the console's internal grants route
-  # (`GET /internal/github-grants`, the in-cluster Service — plain HTTP on the
-  # Service port, the network boundary is the namespace; the bearer is the
-  # OIDC client-credentials grant this pod already carries for the gateway)
-  # for the runtime (agent, installation, repositories) projection and mints
-  # ONE token per agent scoped to that agent's granted repository ids
-  # (`repositories`). The console verifies the AUTH_DELEGATED_AUDIENCE audience
-  # and the AUTH_DELEGATED_CLIENTS azp allow-list — the operator configures
-  # the console to admit this pod's client. One provider instance per agent
-  # (`aj-github-<agentId>` — the same slot the console composed at sandbox
-  # create), renewed independently of the chart-listed connections.
+  # #637 — the per-agent path (OPT-IN; default off, so a pre-#637 deployment's
+  # chart renders exactly the object set it rendered before this change). Set
+  # `consoleUrl` to enable it: `http://<fullname>-console:3000` (the in-cluster
+  # Service) is the usual value. The service polls the console's internal
+  # grants route with the OIDC client-credentials bearer this pod already
+  # carries; the console verifies `AUTH_DELEGATED_AUDIENCE` and the
+  # `AUTH_DELEGATED_CLIENTS` azp allow-list — the operator configures the
+  # console to admit this pod's client, and sets the same audience on both.
+  # One provider instance per agent (`aj-github-<agentId>`), renewed independently
+  # of the chart-listed connections.
   # The chart-listed connections renew only when their `renew` field is not
   # `false` (the orchestra path keeps working unchanged; "two paths", ADR-021).
-  # Empty = the derived `http://<fullname>-console:<console.port>` — no
-  # cluster domain to configure. Set to an absolute URL to point elsewhere.
   consoleUrl: ""
   # #637 — the Keycloak scope whose audience mapper emits the delegated API
-  # audience. The shipped realm maps `agents-jukebox-api-audience`; set only
-  # when the operator renamed it.
+  # audience. The shipped realm carries the `agents-jukebox-api-audience`
+  # scope as an OPTIONAL client scope on the gateway client, and this is the
+  # DEFAULT when unset — set only when the operator renamed it in their own
+  # realm.
   consoleTokenScope: ""
   # #637/S26-Q3 (documented alternative, off until the owed live row clears):
   # "" = ONE github-https provider per agent (github.com only; the REST leg

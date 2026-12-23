@@ -256,6 +256,106 @@ describe('createPerAgentRenewer', () => {
     expect(github.calls).toHaveLength(0);
   });
 
+  it('a stopped agent keeps its slot but is not deleted by empty polls', async () => {
+    const { deps, gateway, source } = setup({});
+    source.set({
+      grants: grants({
+        agentId: AGENT_A,
+        repositoryId: '42',
+        repositoryFullName: 'acme/infra',
+        desiredState: 'stopped',
+      }),
+      pending: [],
+    });
+    const renewer = createPerAgentRenewer(deps);
+    await renewer.tick(); // stopped: no mint, slot tracked
+    expect(gateway.createCalls).toHaveLength(0);
+
+    source.set({ grants: [], pending: [] });
+    const first = await renewer.tick();
+    const second = await renewer.tick();
+    expect(first.deleted).toBe(0);
+    expect(second.deleted).toBe(0);
+    expect(gateway.deleteCalls).toEqual([]);
+  });
+
+  it('a stopped-then-removed agent is deleted after two empty polls', async () => {
+    const { deps, gateway, source } = setup({});
+    source.set({
+      grants: grants({ agentId: AGENT_A, repositoryId: '42', repositoryFullName: 'acme/infra' }),
+      pending: [],
+    });
+    const renewer = createPerAgentRenewer(deps);
+    await renewer.tick();
+    expect(gateway.createCalls).toHaveLength(1);
+
+    source.set({ grants: [], pending: [] });
+    expect((await renewer.tick()).deleted).toBe(0);
+    expect((await renewer.tick()).deleted).toBe(1);
+  });
+
+  it('one provider per agent: grants on a second installation are kept on the first, rest skipped', async () => {
+    const registry2 = new Map([
+      ['456', { appId: '123', keyName: 'pilot', credentialKeys: ['GIT_TOKEN'] }],
+      ['789', { appId: '999', keyName: 'second', credentialKeys: ['GIT_TOKEN'] }],
+    ]);
+    const { deps, github, log } = (() => {
+      const source = fakeSource();
+      const github = fakeGithub((_req, index) => ({ token: `tok-${index}`, expiresAt: T + HOUR }));
+      const gateway = fakeGateway();
+      const seen: Array<{ obj: Record<string, unknown>; msg: string }> = [];
+      const log = {
+        info: (obj: Record<string, unknown>, msg: string) => seen.push({ obj, msg }),
+        warn: (obj: Record<string, unknown>, msg: string) => seen.push({ obj, msg }),
+      };
+      const deps: PerAgentRenewerDeps = {
+        registry: registry2,
+        privateKeys: new Map([
+          ['pilot', PEM],
+          ['second', PEM],
+        ]),
+        profile: 'github-https',
+        dualHostProfile: '',
+        source,
+        github: github.client,
+        gateway: gateway.gateway,
+        log,
+        renewBeforeMs: 1_200_000,
+        pollMs: 60_000,
+        now: () => T,
+      };
+      return { deps, github, log: seen };
+    })();
+    (deps.source as FakeSource).set({
+      grants: grants(
+        {
+          agentId: AGENT_A,
+          installationId: '456',
+          repositoryId: '42',
+          repositoryFullName: 'acme/infra',
+        },
+        {
+          agentId: AGENT_A,
+          installationId: '789',
+          repositoryId: '77',
+          repositoryFullName: 'acme/other',
+        },
+      ),
+      pending: [],
+    });
+    const renewer = createPerAgentRenewer(deps);
+
+    const report = await renewer.tick();
+
+    expect(report.slots).toBe(1);
+    expect(github.calls).toHaveLength(1);
+    expect(github.calls[0]?.installationId).toBe('456');
+    expect(github.calls[0]?.repositoryIds).toEqual([42]);
+    expect(
+      log.some((entry) => (entry.obj as { code?: string }).code === 'multi_installation_split'),
+    ).toBe(true);
+  });
+
   it('skips an installation with no registered App key', async () => {
     const { deps, github } = setup({});
     (deps.source as FakeSource).set({
@@ -294,7 +394,7 @@ describe('createPerAgentRenewer', () => {
     expect(gateway.createCalls).toHaveLength(0);
   });
 
-  it('removing the last grant for a (agent, installation) deletes the slot and stops renewals', async () => {
+  it('removing the last grant deletes the slot only after two empty polls', async () => {
     const { deps, gateway, source } = setup({});
     source.set({
       grants: grants({ agentId: AGENT_A, repositoryId: '42', repositoryFullName: 'acme/infra' }),
@@ -305,12 +405,39 @@ describe('createPerAgentRenewer', () => {
     await renewer.tick();
     expect(gateway.createCalls).toHaveLength(1);
 
-    // The owner removes the only grant: the projection carries none for the pair.
+    // The owner removes the only grant: the FIRST empty projection must NOT
+    // delete — a transient console state could look identical.
+    source.set({ grants: [], pending: [] });
+    const first = await renewer.tick();
+    expect(first.deleted).toBe(0);
+    expect(gateway.deleteCalls).toEqual([]);
+
+    // The SECOND consecutive empty poll is the one that deletes.
+    const second = await renewer.tick();
+    expect(second.deleted).toBe(1);
+    expect(gateway.deleteCalls).toEqual([perAgentProviderName(AGENT_A)]);
+  });
+
+  it('a grant that re-appears between the two empty polls prevents deletion', async () => {
+    const { deps, gateway, source } = setup({});
+    const g = (repoId: string) =>
+      grants({ agentId: AGENT_A, repositoryId: repoId, repositoryFullName: 'acme/infra' });
+    source.set({ grants: g('42'), pending: [] });
+    const renewer = createPerAgentRenewer(deps);
+    await renewer.tick();
+
+    source.set({ grants: [], pending: [] });
+    await renewer.tick();
+
+    // The owner re-adds a grant: the empty-streak counter resets.
+    source.set({ grants: g('43'), pending: [] });
+    await renewer.tick();
+
+    // A second empty poll after the re-add is again "the first": no delete.
     source.set({ grants: [], pending: [] });
     const report = await renewer.tick();
-
-    expect(report.deleted).toBe(1);
-    expect(gateway.deleteCalls).toEqual([perAgentProviderName(AGENT_A)]);
+    expect(report.deleted).toBe(0);
+    expect(gateway.deleteCalls).toEqual([]);
   });
 
   it('delivery-done posts the delivered repository full names to the console resolve endpoint', async () => {
