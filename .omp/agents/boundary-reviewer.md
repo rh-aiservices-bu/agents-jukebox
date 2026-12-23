@@ -209,7 +209,7 @@ followed by `Verdict: PASS (not applicable)`; still write it to the file.
 
 Write the full report to the path the brief names (default
 `review-<id>-boundary-r<R>.md` in your report scratchpad, `<id>` being the
-issue number or the task id the brief names; never `logs/` or the
+issue number or the task id the brief names; never the logs scratch directory or the
 worktree) with the `write` tool; the file is input to the fixer and
 acceptance agents. Your final message is one line, the verdict and the
 report path; before it, as your last action, send this summary through

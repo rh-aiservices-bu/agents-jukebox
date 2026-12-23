@@ -842,7 +842,7 @@ grant, console image `dev-7ae47da@sha256:8fd668de…7485`, node kernel
   (`api.anthropic.com:443`) drafted a new pending chunk.
 - The console route itself was not exercised pre-change. Report
   `.omp/reports/live-probe-249-l4-unspecified.md`; raw outputs
-  `logs/verify-249/`.
+  (uncommitted; the raw outputs were kept in a gitignored work area at the time — see S17 and lessons.md for the probe verdicts).
 
 Decision:
 
@@ -934,7 +934,7 @@ Context: the advisor's two halves were undifferentiated through 0.1.10
 separated the halves for the first time.
 
 Evidence (`aj-dev`, gateway 0.1.11 chart rev 6, CLI 0.1.11, node kernel
-5.14.0-570, 2026-12-02; `logs/spike-283/0111/` and
+5.14.0-570, 2026-12-02; S17 policy-advisor re-probe evidence and
 `docs/project/spikes/S17-policy-advisor-0.1.10.md`):
 
 - `GET http://policy.local/v1/policy/current` answers 200 in a sandbox

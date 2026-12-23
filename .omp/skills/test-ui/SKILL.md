@@ -78,7 +78,7 @@ For each matched scenario:
 4. Execute each step sequentially using the procedures below
 5. After each step: observe the page and verify the **Expected** conditions
 6. If a step has a **Log Check**: run the bash command and verify output
-7. If a step fails: take a screenshot (save under `/workspace/logs/e2e-<scenario-id>-step<N>.png`), log the failure, and continue to the next step (don't abort the scenario)
+7. If a step fails: take a screenshot (save under `<report scratchpad>/e2e-<scenario-id>-step<N>.png`), log the failure, and continue to the next step (don't abort the scenario)
 8. After all steps: set the row's status to `passed` or `failed (steps N, M)`
 9. Close the browser page (`tab.close()`) before starting the next scenario
 
@@ -155,7 +155,7 @@ Reusable sub-flow for scenarios that create an agent:
 ### LOG_CHECK(service, description)
 
 ```text
-1. Run: tail -30 /workspace/logs/<service>.log
+1. Run: tail -30 <service log>  # dev-server logs; gitignored local dev output only
 2. Check output for expected patterns relevant to the operation and
    unexpected ERROR lines in the test timeframe
 3. PASS if expected patterns found and no related errors; WARN if expected
@@ -178,7 +178,7 @@ brief names:
 
 ### Failures (if any)
 - **<scenario> Step N:** <what failed>
-  Screenshot: /workspace/logs/e2e-<id>-step<N>.png
+  Screenshot: <report scratchpad>/e2e-<id>-step<N>.png
 
 ### Log Anomalies (if any)
 - <service>.log: <error description>

@@ -13,6 +13,10 @@
 # Runtime logs
 logs/
 
+# Generated dev-install state and coordination state (never committed)
+.dev-install/
+.session-bus/
+
 # Node
 node_modules/
 dist/

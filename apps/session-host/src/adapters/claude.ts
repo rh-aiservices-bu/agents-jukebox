@@ -9,7 +9,7 @@
 // CLAUDE_CODE_EXECUTABLE to the shipped CLI (the Agent SDK's bundled cli.js
 // stalls under the MaaS proxy); the sandbox environment carries
 // ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL, so nothing here overrides the
-// inherited dialect. Wire record: logs/m28/385-wire2.
+// inherited dialect. Wire record: the M28 wire capture (scratch, not committed).
 import { OpenCodeAdapter } from './opencode.js';
 
 export class ClaudeCodeAdapter extends OpenCodeAdapter {

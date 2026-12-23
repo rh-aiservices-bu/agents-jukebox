@@ -1,5 +1,5 @@
 // Codex adapter (#384, M28 28.1a). The live ACP wire record
-// (logs/m28/384-wire2) proved codex-acp requires `authenticate
+// (the M28 wire capture (scratch, not committed)) proved codex-acp requires `authenticate
 // {methodId:'codex-api-key'}` after initialize, so the adapter declares it
 // when the sandbox has a CODEX_API_KEY; everything else is inherited.
 import { describe, expect, it } from 'vitest';

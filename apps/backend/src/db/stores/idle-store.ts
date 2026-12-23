@@ -5,7 +5,7 @@
 // `setDesiredState` in `agent-runtime-store.ts`, not a lease here (a
 // read-only sweep is safe on two replicas). Shape follows
 // `agent-status-store.ts`: `$n` parameters only, no ORM, no pool singleton;
-// logs/fields carry ids and codes only (invariant 3).
+// log fields carry ids and codes only (invariant 3).
 //
 // #374 fix r2 — three evidence pieces beyond 029's status tiers:
 // - `running_since` (migration 031): the last observed -> running transition,

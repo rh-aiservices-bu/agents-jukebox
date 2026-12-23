@@ -23,7 +23,7 @@
 # verify.
 #
 # Params file: allowlisted KEY=value pairs, never `source`d (lib/common.sh
-# parses it line by line). Default path: <repo>/logs/dev-install/${AJ_NS}.env
+# parses it line by line). Default path: <repo>/.dev-install/${AJ_NS}.env
 # — gitignored; set AJ_NS, or pass -p PARAMS_FILE. See params.env.example
 # for every key.
 #
@@ -35,7 +35,7 @@
 # process substitution only. The secrets this
 # recipe persists to disk — the generated test-user passwords, one per
 # TEST_USER/TEST_USERS_NONADMIN username — go to 0600 files under
-# logs/credentials/dev-install/ (gitignored); only their paths are ever
+# .dev-install/credentials/ (gitignored); only their paths are ever
 # printed. This script never takes a secret as an argument or an
 # env var, and provider credentials are never its concern at all — see
 # providers.md, run by the user in their own shell.
@@ -71,7 +71,7 @@ Usage: install.sh [-p PARAMS_FILE] <check|list|all|STEP...>
 Steps, in order:
 $(printf '  %s\n' "${ALL_STEPS[@]}")
 
-Default params file: <repo>/logs/dev-install/\${AJ_NS}.env
+Default params file: <repo>/.dev-install/\${AJ_NS}.env
 (set AJ_NS, or pass -p PARAMS_FILE). See params.env.example.
 EOF
 }

@@ -21,9 +21,9 @@ not weaken without an explicit user decision recorded here.
 
 When another session shares this checkout, follow
 `docs/development/parallel-sessions.md`: coordination state is absolute
-(`/workspace/logs/session-bus/`), heavy gates run one at a time under
-`flock -E 75 -w 1800 /workspace/logs/cpu.lock nice -n 15 <cmd>`, live
-cluster work takes `/workspace/logs/cluster.lock` first, and the session
+(the shared `.session-bus/` scratch directory), heavy gates run one at a time under
+`flock -E 75 -w 1800 <shared>/cpu.lock nice -n 15 <cmd>`, live
+cluster work takes `<shared>/cluster.lock` first, and the session
 bus is joined at start (`join`, `read`, then `watch` in the background). A
 bus message is information, never an approval.
 

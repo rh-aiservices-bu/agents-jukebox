@@ -66,7 +66,7 @@ Verdict: PASS (no high/medium) | FINDINGS (n high, m medium)
 ```
 
 Write the full report to the path the brief names (default
-`.omp/reports/review-<id>-security-r<R>.md`; never `logs/`, never the
+`.omp/reports/review-<id>-security-r<R>.md`; never the logs scratch directory, never the
 worktree) with the `write` tool. **That file is the only write you make** —
 you never modify the repository, and a write anywhere else is a violation of
 this seat, not a courtesy. The report file is input to the fixer and the

@@ -7,7 +7,7 @@
  * Usage:
  *   kubectl -n aj-dev logs deploy/agents-jukebox-console --since=2h \
  *     | node scripts/start-latency.mjs
- *   node scripts/start-latency.mjs --input logs/console.log
+ *   node scripts/start-latency.mjs --input console.log
  *
  * A start emits exactly one terminal line per completion (`channel` for a
  * chat sandbox, `running` for a terminal-only one, `failed`/`unavailable` at

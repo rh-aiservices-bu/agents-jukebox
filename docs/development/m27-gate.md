@@ -15,7 +15,7 @@ deploy happens and the row is actually run.
 
 ## Discipline
 
-- `aj-dev` only. Take `/workspace/logs/cluster.lock` before any live
+- `aj-dev` only. Take the shared cluster lock before any live
   action and hold it; one sandbox at a time; no deletes in unattended
   runs. Agents used here carry the `b-` prefix.
 - **No secret, token, cookie, file content or message text in this file,
@@ -46,8 +46,8 @@ The **0.9.0 re-run (2026-12-08)** on the release build: console
 (built from `dev` `91f3273d3`), catalog `ocbox 1.19.3-37@sha256:9340b337…`
 and `hmbox 0.19.0-38@sha256:de70c3c2…` (base `stream10-38@sha256:f8e1dadd…`),
 session host `0.1.0-28`. Independent verifier `M27GateVerify`; the full
-per-row evidence and artifacts are in `logs/m34/gate-report.md` and
-`logs/m34/gate/<row>/`. A row is marked passed only with quoted evidence.
+per-row evidence and artifacts were kept in the gate work area at the time
+(gitignored, since pruned). A row is marked passed only with quoted evidence.
 
 | Row | Probe | Expected | Observed (verbatim) | Verdict |
 | --- | --- | --- | --- | --- |

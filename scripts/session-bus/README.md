@@ -4,9 +4,9 @@ Coordination between parallel agent sessions on this checkout: a message bus, a 
 and a join banner. Plain files plus `flock`, no server.
 
 - Rules and rationale: [`docs/development/parallel-sessions.md`](../../docs/development/parallel-sessions.md).
-- State directory: `/workspace/logs/session-bus/` (gitignored), overridable with `BUS_DIR`.
-  **Always the main checkout's `logs/`** — a worktree has its own untracked `logs/`, and a lock or
-  bus log there is invisible to the other sessions.
+- Default state directory: `<main checkout>/.session-bus/` (gitignored), overridable with
+  `BUS_DIR`. **Always the main checkout's** — a worktree has its own untracked `.session-bus/`, and
+  a lock or bus log there is invisible to the other sessions.
 - `bash bus.sh` with no arguments prints the command list.
 - Self-check: `bash bus.test.sh` (throwaway `BUS_DIR`, no state left behind).
 

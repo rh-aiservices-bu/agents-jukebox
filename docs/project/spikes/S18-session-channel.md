@@ -232,9 +232,9 @@ objects remain for the owner:
   `openshell provider delete m22-s18-channel m22-s18-idle`.
 - Global provider profiles `m22-s18-channel`, `m22-s18-idle`:
   `openshell profile delete m22-s18-channel m22-s18-idle`.
-- Host-side scratch: `/workspace/logs/m22/` (scripts, cookies, the write-only
-  scratch secret `.s18-secret`, the OIDC client secret file) is gitignored and
-  ephemeral; remove it with the container.
+- Host-side scratch was a gitignored work area (scripts, cookies, the write-only
+  scratch secret `.s18-secret`, the OIDC client secret file); it is ephemeral —
+  remove it with the container.
 
 No sandbox carrying `agents-jukebox.io/kind=agent` other than the spike's own
 was created, started, stopped or modified; the gateway config was not edited.

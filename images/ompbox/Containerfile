@@ -26,7 +26,7 @@
 # HARNESS_VERSION fails the build.
 #
 # The ACP session layer (#387, M28 28.1d): `omp acp` is omp's own ACP
-# server (wire record logs/m28/387-wire), but a bare `omp acp` selects no
+# server (see docs/project/spikes/S19-acp-session-host.md), but a bare `omp acp` selects no
 # model and answers `end_turn` with no frames. The catalog command is
 # therefore the `ompbox-session` wrapper, which expands JUKEBOX_LLM_MODEL
 # into the `aiand/<model>` form the terminal shim passes. The catalog chat

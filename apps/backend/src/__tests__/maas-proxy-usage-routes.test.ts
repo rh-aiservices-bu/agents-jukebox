@@ -182,7 +182,7 @@ function ingestBody(call: CapturedUsage | undefined): {
 }
 
 describe('proxy usage metering (#388)', () => {
-  it('messages non-streaming: extracts the JSON usage, relays the exact bytes, logs/forwards no content', async () => {
+  it('messages non-streaming: extracts the JSON usage, relays the exact bytes, or forwards no content', async () => {
     const upstreamBody = JSON.stringify({
       model: 'gemma',
       content: [{ type: 'text', text: 'MARKER-CONTENT' }],

@@ -87,7 +87,7 @@ task needs, don't guess.
   old kernel limit.)
 - Never pipe a test, build or dev command into `head` (or anything
   else that exits before the command does): send the output to a file
-  under `logs/` and `grep`/`tail` that. The closed pipe leaves the run
+  under an untracked scratch path and `grep`/`tail` that. The closed pipe leaves the run
   alive in the background: `pnpm -C apps/frontend test 2>&1 | head -40`
   passed 8 GB within 10 s of `head` exiting and got two agent
   containers killed (2026-11-26).
@@ -119,8 +119,8 @@ task needs, don't guess.
   it, then its `docs/`), not memory. The block `turbo` appends to this file
   is switched off (`"agentGuidance": false`).
 - **Parallel sessions:** sessions sharing this checkout coordinate through
-  `/workspace/logs/session-bus/` — **absolute paths only**, since a
-  worktree's own `logs/` is a different directory. Read
+  the shared `.session-bus/` scratch directory at the main checkout's root — **absolute paths only**, since a
+  worktree's untracked `.session-bus/` is a different directory. Read
   [`docs/development/parallel-sessions.md`](docs/development/parallel-sessions.md)
   before running a heavy gate while another session is active: CPU lock,
   shared test database, live-cluster lock, message bus, merge claim. The

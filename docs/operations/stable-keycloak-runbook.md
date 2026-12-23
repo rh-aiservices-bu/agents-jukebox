@@ -185,7 +185,7 @@ owner creates the real people.
 ## 6. First login
 
 ```sh
-./infra/dev-install/install.sh -p logs/dev-install/agents-jukebox-stable.env realm
+./infra/dev-install/install.sh -p <params> realm
 ```
 
 Then open the stable console Route, sign in with a real user and

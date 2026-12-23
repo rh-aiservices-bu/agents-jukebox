@@ -15,7 +15,7 @@ Rows that need the cluster are `DEFERRED (M33 gate)` until run.
 
 ## Discipline
 
-- `aj-dev` only. Take `/workspace/logs/cluster.lock` before any live
+- `aj-dev` only. Take the shared cluster lock before any live
   action and hold it for the run; one sandbox at a time.
 - **No secret, token, cookie or client secret in this file, the gate
   report or any committed file.** Read secrets in-cell (`--rawfile`,
@@ -133,6 +133,6 @@ frames).
 
 - Every row records the command, the verbatim observed result, and the
   verdict; a row that was not run says `DEFERRED (M33 gate)` and why.
-- Both themes the UI row touched, screenshots under `logs/`.
+- Both themes the UI row touched; screenshots are captured in the gate's scratch dir (gitignored) and quoted in the gate report.
 - The gate report goes on issue #371; a failing row returns to its owning
   issue (#368/#369/#370) and the row is rerun, never patched here.

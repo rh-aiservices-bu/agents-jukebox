@@ -1,5 +1,5 @@
 // Oh My Pi adapter (#387, M28 28.1d). The live ACP wire record on ompbox
-// agent 11966f6a (omp 18.12.2, logs/m28/387-wire): `initialize` reports one
+// agent 11966f6a (omp 18.12.2, the M28 wire capture (scratch, not committed)): `initialize` reports one
 // authMethod, `agent` ("Use existing local credentials") — no `authenticate`
 // call; `session/new` answers `{sessionId, configOptions:[mode]}` with
 // `currentValue:'default'`; and `session/load` describes `default` as

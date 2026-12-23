@@ -67,7 +67,7 @@ export interface HarnessAdapter {
   /** #384 — ACP `authenticate` methodId the host must send once after
    *  `initialize` and before any `session/new`; undefined/empty = no call
    *  (every pre-#384 adapter). Codex needs `codex-api-key` even with its
-   *  env var set (live wire record, logs/m28/384-wire2). */
+   *  env var set (live wire record, the M28 wire capture (scratch, not committed)). */
   authenticateMethodId?(): string | undefined;
   toEvents(message: AdapterMessage): SessionEventDraft[];
   /** At most `allow_once`, `allow_session`, `deny`; `allow_always` is dropped. */

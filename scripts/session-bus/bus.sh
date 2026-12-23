@@ -2,12 +2,21 @@
 # Session bus, dev-merge claim and join banner for parallel agent sessions on this checkout.
 # Documented in docs/development/parallel-sessions.md.
 #
-# State lives in $BUS_DIR (default /workspace/logs/session-bus): a gitignored directory that
-# MUST be the main checkout's logs/, never a worktree's — a worktree has its own untracked
-# logs/, so a lock or a bus log there is invisible to the other sessions.
+# State lives in $BUS_DIR (default <repo>/.session-bus): a gitignored directory that
+# MUST be the main checkout's, never a worktree's — a worktree has its own
+# untracked .session-bus/, so a lock or a bus log there is invisible to the other
+# sessions.
 set -euo pipefail
 
-dir="${BUS_DIR:-/workspace/logs/session-bus}"
+# The state directory is the main checkout's, never a worktree's: resolve the
+# main working tree from git's common dir (a linked worktree's common dir is
+# <main>/.git), then fall back to the script's own directory if git is absent.
+if main_common="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  BUS_DIR_DEFAULT="$(dirname "$main_common")/.session-bus"
+else
+  BUS_DIR_DEFAULT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/.session-bus"
+fi
+dir="${BUS_DIR:-$BUS_DIR_DEFAULT}"
 log="${dir}/bus.log"
 lock="${dir}/.bus.lock"
 claim="${dir}/dev-merge-claim"
@@ -32,7 +41,7 @@ usage:
   bus.sh who                         sessions and when each last read the bus
 
 <me> is a stable session name, [A-Za-z0-9._-] only (e.g. m19b, m19c, m19c-266).
-State directory: $BUS_DIR (default /workspace/logs/session-bus). Never point it at a worktree.
+State directory: $BUS_DIR (default <main checkout>/.session-bus). Never point it at a worktree.
 EOF
   exit 2
 }
@@ -95,7 +104,7 @@ case "${cmd}" in
     text="$(printf '%s' "$3" | tr '\n\r' '  ')"
     n="$(printf '%s' "${text}" | LC_ALL=C.UTF-8 wc -m)"
     if [ "${n}" -gt 500 ]; then
-      echo "bus post refused: ${n} chars > 500. Put the detail in a file under /workspace/logs/ and post its path." >&2
+      echo "bus post refused: ${n} chars > 500. Put the detail in a (gitignored) file under the repo and post its path." >&2
       exit 1
     fi
     ( flock 9; printf '%s from=%s to=%s | %s\n' "$(now)" "$1" "$2" "${text}" >> "${log}" ) 9>"${lock}"

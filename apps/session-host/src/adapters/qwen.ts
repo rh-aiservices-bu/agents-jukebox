@@ -1,5 +1,5 @@
 // Qwen Code adapter (#386, M28 28.1c). The live ACP wire record on qcbox
-// agent 4aca88f2 (qwen-code 0.29.6, logs/m28/386-wire) shows qwen speaking
+// agent 4aca88f2 (qwen-code 0.29.6, the M28 wire capture (scratch, not committed)) shows qwen speaking
 // ACP natively (`qwen --acp`), so the CLI is the ACP server and there is no
 // separate adapter package to pin. `initialize` reports one authMethod,
 // `openai` — an env-var method, and OPENAI_API_KEY / OPENAI_BASE_URL are

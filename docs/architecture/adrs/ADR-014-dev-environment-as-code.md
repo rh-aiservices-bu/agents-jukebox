@@ -61,7 +61,8 @@ Option 3.
   (`-H @<(printf …)`). The persisted secrets — the generated test-user
   password (one per `TEST_USER`/`TEST_USERS_NONADMIN` username, amended
   by #147) — go to `0600` files under the gitignored
-  `logs/credentials/`; only their paths are printed.
+  the recipe's generated-credentials landing area; only their paths are
+  printed.
 - **The ops CLI prints ids and counts only.** Never a profile body, a
   config value or an env value. Errors print the message and exit 2,
   with no stack and no config dump. A config error names the key, never

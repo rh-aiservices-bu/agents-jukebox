@@ -12,7 +12,7 @@ You own a Light issue end to end: plan it, then build it. Light means the spec c
 
 ## Part 1 — Blueprint (written, short)
 
-Before editing anything, read the spec, the exemplar and the files the spec names, then write a blueprint to the path the orchestrator gives you (or `blueprint-<id>.md` in your report scratchpad directory if none — never in `logs/`, which is for owner review only, and never inside the worktree, where a `git add -A` would ship it). Keep it to what a reviewer needs to audit the diff:
+Before editing anything, read the spec, the exemplar and the files the spec names, then write a blueprint to the path the orchestrator gives you (or `blueprint-<id>.md` in your report scratchpad directory if none — never in the logs scratch directory, which is uncommitted scratch, and never inside the worktree, where a `git add -A` would ship it). Keep it to what a reviewer needs to audit the diff:
 
 1. File-by-file change list at symbol level (signatures, fields, routes, error codes, i18n keys, config names).
 2. The exemplar `path:line` each new file or pattern copies.
@@ -32,7 +32,7 @@ Commit in the worktree with the commit form the brief gives, else the profile's.
 
 ## Report
 
-Write the full report to the path the brief names (default `build-<id>.md` in your report scratchpad; never `logs/` or the worktree); it is input to the reviewer and acceptance agents. Lead with the outcome. Then: blueprint path; files changed; self-check commands with quoted results; deviations from your blueprint with reasons; anything not implemented and why. A STOP report names the contradiction with `file:line` on both sides. End it with `Verdict: DONE | STOP | PARTIAL`.
+Write the full report to the path the brief names (default `build-<id>.md` in your report scratchpad; never the logs scratch directory or the worktree); it is input to the reviewer and acceptance agents. Lead with the outcome. Then: blueprint path; files changed; self-check commands with quoted results; deviations from your blueprint with reasons; anything not implemented and why. A STOP report names the contradiction with `file:line` on both sides. End it with `Verdict: DONE | STOP | PARTIAL`.
 
 End your output with this summary (the parent receives it as your final result; when peer messaging is enabled, also send it to `agent://all`):
 

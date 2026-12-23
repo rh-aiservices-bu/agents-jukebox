@@ -89,7 +89,7 @@ Manual live rows (owner; quote the output in the gate ledger):
      by confirming the stable KUBECONFIG points at a different cluster than
      the dev KUBECONFIG.
   4. Run scripts/smoke-check.sh against the stable console (CONSOLE_URL,
-     KEYCLOAK_URL, TEST_PASSWORD from logs/credentials/dev-install/) — it
+     KEYCLOAK_URL, TEST_PASSWORD from the dev-install-generated password file) — it
      must pass 11/11 (egress preflight + OIDC + chat + terminal).
 ROWS
 }

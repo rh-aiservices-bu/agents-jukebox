@@ -996,7 +996,7 @@ existed — the cluster had been restarted; use revision 8 as the base).
   (`crates/openshell-supervisor/src/config_runtime.rs:1606`); the Pod
   is `readOnlyRootFilesystem=true` and distroless — upstream
   ai-openshell/openshell#3698 is closed `not_planned`. Evidence:
-  `logs/spike-283/0111/` (`03-files`,
+  the S17 re-probe evidence (`03-files`,
   `18-files-after-second-toggle`, `19-supervisor-toggle`,
   `SUMMARY.md`) and `docs/project/spikes/S17-policy-advisor-0.1.10.md`.
 - **Scope consequence.** #112 ships the enablement and the manual-only
@@ -2067,7 +2067,7 @@ model serves which role is the launch profile's business
   `pending (supervisor_disconnected)`), and `DeleteProvider` succeeds
   immediately afterwards — no `REVOKED` wait and no stop-first requirement
   (W0 probe, gateway 0.1.5, 2026-11-24,
-  `logs/verify-m15/live-20261124.md`). The detached credential stops
+  the M15 live probe report (`verify-m15`, 2026-11-24)). The detached credential stops
   applying at the sandbox's next create/recreate: its network grant is
   composed into the sandbox policy, so a running sandbox keeps the grant
   until then — never claim a live in-place revocation.
@@ -2156,7 +2156,7 @@ owner-run):
 ## Codex 0.172 Responses wire shape (#125, read from public source)
 
 Facts the translating proxy's Responses translator rests on. Read from the
-public `rust-v0.172.0` source (copies under `logs/codex-172/`), **not
+public `rust-v0.172.0` source, **not
 live-verified against MaaS** — the #125 live row is deferred on the sandbox
 egress preflight (#295).
 
@@ -2253,7 +2253,7 @@ Verified live against the dev Keycloak, scratch realm `agents-jukebox-s20`
 Live probe of `opencode acp` 1.19.3 in the pinned ocbox image
 (`agent-e12a5a4152ee4`, MaaS provider), driven by a throwaway Node
 client. Record: [`spikes/S19-acp-session-host.md`](spikes/S19-acp-session-host.md).
-Raw frames: `/workspace/logs/m22/s19-frames/` (gitignored).
+Raw frames were kept in a gitignored work area at the time (see S19 for the recorded frame shape).
 
 - **ACP is in the image.** `opencode acp` starts a JSON-RPC 2.0 server
   on stdio, one message per line; `opencode --version` is `1.19.3`.
@@ -2708,7 +2708,7 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   'allow_once'}` (deny is the client's `cancelled` outcome), `session/load`
   answers `{modes,configOptions}` without a `sessionId`, and `usage_update`
   carries context-window used/size, not tokens. Record:
-  `logs/m28/384-wire2/`.
+  (the 384-wire2 run capture was scratch evidence; the durable wire-shape facts are in this bullet and S19.)
 - **A platform provider's binaries live on the gateway profile, not only in
   the console.** (2026-12-09, #384) After a `HARNESS_BINARIES` change the
   console's composed rules are current, but a host bound to a platform
@@ -2732,7 +2732,7 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   declared until that mismatch is resolved; the egress list for it needs
   node (`/usr/bin/node-24`, `/usr/local/bin/node`) plus
   `/usr/local/lib/node_modules/@zed-industries/**`. Evidence:
-  `logs/m28/385-wire/`.
+  (the 385-wire run capture was scratch evidence; the durable wire-shape facts are in this bullet and S19.)
 - **qwen is its own ACP server, and its file writes go through the client.**
   (2026-12-09, #386) `qwen --acp` (qwen-code 0.29.6) speaks ACP directly:
   `initialize` reports one authMethod `openai` (an env-var method — no
@@ -2744,7 +2744,7 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   `stopReason` `end_turn`/`cancelled`; `session/load` answers modes. Its
   egress set is already node (`/usr/bin/node-24`, `/usr/local/bin/node`)
   plus `/usr/local/lib/node_modules/@qwen-code/**`, so the allowlist needs
-  no change. Record: `logs/m28/386-wire/`.
+  no change. (The 386-wire run capture was scratch evidence; the durable facts are in this bullet and S19.)
 - **omp's ACP server needs the model flag, and its file writes go through
   the client.** (2026-12-09, #387) `omp acp` alone answers `end_turn` with no
   frames — omp selects no model unless `--model` is given, so the catalog
@@ -2758,7 +2758,7 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   so no `session/set_mode`), file writes arrive as a CLIENT
   `fs/write_text_file` request (the host already answers it), `usage_update`
   carries context-window used/size and `stopReason` is
-  `end_turn`/`cancelled`. Record: `logs/m28/387-wire/`.
+  `end_turn`/`cancelled`. (The 387-wire run capture was scratch evidence; the durable facts are in this bullet.)
 
 ## Mid-session GitHub access (S26, 2026-12-22 — desk verdict, live rows OWED)
 

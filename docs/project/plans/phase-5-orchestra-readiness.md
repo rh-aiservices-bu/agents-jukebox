@@ -197,7 +197,7 @@ spec comments and are wrong inside the orchestra once 29.5 lands:
 | "Pushing a branch and opening a PR each need the owner's explicit permission" | 69 |
 | "Do not run `pnpm install` in the container unless the owner grants it" | 52 |
 | "Helm deploys are run by the owner" | 47 |
-| "Take the cluster lock described in `parallel-sessions.md`" (a file lock under `/workspace/logs`) | 47 |
+| "Take the cluster lock described in `parallel-sessions.md`" (a file lock in the checkout's shared scratch directory) | 47 |
 | "No deletes in an unattended run" | 47 |
 
 The first line already defers to item 29.5; the others do not. Editing
@@ -220,7 +220,7 @@ orchestra wins".
   § Models only.
 - `AGENTS.md` — the index line for `.omp/RULES.md` ("ALWAYS ask before
   pushing or creating PRs") and the *Parallel sessions* instruction
-  (absolute `/workspace/logs/session-bus/` paths). Every agent loads
+  (absolute paths to the session-bus state directory, default in `scripts/session-bus/bus.sh`). Every agent loads
   this file first. A sandbox clone lives under `/sandbox`
   (`apps/backend/src/policy/filesystem.ts`), not `/workspace`.
 

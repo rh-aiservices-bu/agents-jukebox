@@ -3,7 +3,7 @@
 # controller, gateway, oidc-enable, console-secrets, console,
 # verify. Every mutating step has an explicit "unchanged" path (contracts
 # §3 idempotency) and never writes a secret value anywhere but a pipe,
-# `/dev/stdin` or the two gitignored logs/ paths `lib/common.sh` defines.
+# `/dev/stdin` or the gitignored generated paths `lib/common.sh` defines.
 
 # --- check -------------------------------------------------------------------
 

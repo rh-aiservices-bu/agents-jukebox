@@ -171,7 +171,7 @@ unmodified harnesses) and the ccbox interop rationale:
    the shared PVC in ccbox layout (`.state/`) — that is the
    workstation-continuity differentiator (§4 row 7). The console
    persists **lifecycle** records (launches: who/when/template/repo/
-   status/logs) — folded into M2's lifecycle panel — but never message
+   status, logs) — folded into M2's lifecycle panel — but never message
    content.
 3. **Credentials in the backend** (invariant 3): never a feature, never
    a setting. The provider-store + substitution path is the only

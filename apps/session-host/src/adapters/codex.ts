@@ -1,5 +1,5 @@
 // Codex adapter (#384, M28 28.1a). The live ACP wire record
-// (logs/m28/384-wire2) proved codex-acp requires `authenticate
+// (the M28 wire capture (scratch, not committed)) proved codex-acp requires `authenticate
 // {methodId:'codex-api-key'}` after initialize and before session/new even
 // when CODEX_API_KEY is set. Event and permission mapping stay the OpenCode
 // dialect until that record captures the permission option ids and the

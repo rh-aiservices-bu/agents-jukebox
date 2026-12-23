@@ -4,7 +4,7 @@
 #   CONSOLE_URL=https://agents-jukebox-aj-dev.APPS_DOMAIN \
 #   KEYCLOAK_URL=https://sso.APPS_DOMAIN TEST_PASSWORD=... ./scripts/smoke-check.sh
 # AJ_NS defaults to aj-dev; use KUBECONFIG and OPENSHELL_GATEWAY for other
-# instances. URLs and REALM also come from logs/dev-install/$AJ_NS.env.
+# instances. URLs and REALM also come from .dev-install/$AJ_NS.env (override with SMOKE_PARAMS=<file>).
 # TEST_USER defaults to console-user. The reserved agent (SMOKE_AGENT_NAME,
 # default smoke-check) uses SMOKE_HARNESS (default ocbox). Both the agent and
 # the dedicated egress probe are stopped, not deleted, for reuse on the next run.
@@ -253,7 +253,7 @@ def main():
 
     try:
         local = {}
-        params = Path(f"logs/dev-install/{namespace}.env")
+        params = Path(os.environ.get("SMOKE_PARAMS", f".dev-install/{namespace}.env"))
         if params.is_file():
             with params.open() as lines:
                 for line in lines:

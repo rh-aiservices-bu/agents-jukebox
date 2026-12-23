@@ -90,7 +90,7 @@ SHA-256 verified immediately before the rename.
   old Delete button; biome format. Gate r13: typecheck, host 176, backend 3142,
   frontend 998 all green; PR #481 CLEAN after CI.
 - Console image for the live gate: `milestone-m27-everyone-6343aa4@sha256:7603de9c…`
-  (run 47877108092). Values handover: `logs/m27/console-deploy.md` — includes
+  (run 47877108092). Values handover lived in the run scratchpad (uncommitted) — includes
   persisting `offerings.sources`/`sourceToken`, which the M33 kubectl patch had
   applied and the chart values lacked (that is what produced the Helm field
   conflict).

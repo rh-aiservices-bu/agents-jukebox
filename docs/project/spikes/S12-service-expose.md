@@ -139,13 +139,13 @@ phase.
   The live SANs must be re-read after the upgrade; forcing a reissue
   means deleting that Secret (user decision, not this run).
 - Prepared for the user (owner-run, single line):
-  `logs/spike-s12/values-s12.yaml` = today's live values plus
+  the spike scratch values file = today's live values plus
   `pkiInitJob.serverDnsNames: ["*.openshell.localhost",
   "*.apps.cluster-mbml9.dyn.redhatworkshops.io"]`, and
-  `logs/spike-s12/user-helm-command.txt` =
+  the spike scratch helm-command file =
   `helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart
   --version 0.1.5 -n aj-fresh -f
-  /workspace/logs/spike-s12/values-s12.yaml --reset-values`.
+  values-s12.yaml --reset-values` (the spike scratch file).
 - **Failure mode without the SAN** (measured today): from the
   container, `curl https://default--s12-http--web.apps.<domain>:8080/`
   → connection refused (curl exit 7); through the router,
@@ -305,7 +305,7 @@ All cells measured with `curl -sk` from ns `aj-fresh`, 2026-11-04;
 - Left behind in `aj-fresh`: pods `s12-curl` (Completed) and
   `s12-curl2` (Running, `sleep 3600`) created for the caller matrix —
   this run forbids `kubectl delete`, so the user removes them.
-- Scratch under `logs/spike-s12/` (gitignored): probe scripts, chart
+- Scratch under the spike work area (gitignored): probe scripts, chart
   values and extracted chart, the values file and
   `user-helm-command.txt`; client cert/key copies at mode 600 kept for
   the resumed run and to be removed at spike end.
@@ -339,7 +339,7 @@ Run from `/workspace/apps/backend` (so the SDK resolves), with
   name, targetPort, domain: true, authorizationMode: <1|2>,
   requestId: crypto.randomUUID()})`. Cert material from
   `openshell-client-tls` and `agents-jukebox-oidc` was extracted to
-  `logs/spike-s12/certs/` (mode 600, gitignored, never printed).
+  the spike scratch certs/ (mode 600, gitignored, never printed).
 - Service request (cluster pod): `curl -sk --max-time 6 -H
   'Host: <svc-host>' https://<gateway-svc-ip>:8080/ -w
   '%{http_code}'`; bearer variants add `-H 'Authorization: Bearer
@@ -433,5 +433,5 @@ the console's own Route/origin).
 - The three old M9-era per-agent PVCs (`agent-25c29230…`, `agent-e0bba9d1…`,
   `agent-fe415477…`) are NOT probe artifacts — they belong to the deleted
   M9 agents; deletion left to the user (they predate this run).
-- Scratch `logs/spike-s12/` (gitignored) retained: `proto-a.mjs` is the
+- Scratch (gitignored) retained: `proto-a.mjs` is the
   10.7 reference implementation sketch; certs at mode 600.

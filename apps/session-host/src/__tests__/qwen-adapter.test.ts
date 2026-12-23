@@ -1,5 +1,5 @@
 // Qwen Code adapter (#386, M28 28.1c). The live wire record on qcbox agent
-// 4aca88f2 (qwen-code 0.29.6, logs/m28/386-wire): qwen speaks ACP natively
+// 4aca88f2 (qwen-code 0.29.6, the M28 wire capture (scratch, not committed)): qwen speaks ACP natively
 // (`qwen --acp`), `initialize` reports only the env-var `openai` authMethod
 // (no `authenticate` call), its tool kinds are the standard ACP kinds, and
 // file writes go through the CLIENT `fs/write_text_file` capability (the

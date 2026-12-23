@@ -40,7 +40,7 @@ candidates). Order and dependencies: [`plans/phase-5.md`](plans/phase-5.md)
   `directAccessGrantsEnabled=true` on `agents-jukebox-console` (PR #674,
   `a3c5157e`). Smoke `smoke-check` (hmbox, `5f2464b7…`) PASSED 11/11 on
   2026-12-22 — egress `CONNECTED + POLICY_LOCAL`, OIDC session, chat reply
-  and terminal stream. Evidence: `logs/status/smoke-2026-12-22.md`.
+  and terminal stream (recorded in the project status notes, 2026-12-22; smoke rows 11/11).
 - **No stable instance yet** (#400) — awaiting 0.10.1 deploy + #611/#612/#613
   (runbooks ready: `docs/operations/stable-keycloak-runbook.md`,
   `docs/operations/stable-backup-runbook.md`, `docs/operations/stable-live-rows.md`;

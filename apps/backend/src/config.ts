@@ -245,7 +245,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     // (@zed-industries/claude-code-acp 0.16.2). The image pins the adapter's
     // Agent SDK child to the image CLI (CLAUDE_CODE_EXECUTABLE); the SDK's
     // bundled cli.js stalls under the MaaS proxy while the CLI answers. Wire
-    // record: logs/m28/385-wire2.
+    // recorded at M28 (scratch capture, not committed).
     image:
       'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-49@sha256:ad3edea6c3c61d617eb895aab583fd46ca3f0f6f6ebb2d0ce6fc224eec04046a',
     cpu: '2',
@@ -270,7 +270,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   qcbox: {
     // #386 — chat: Qwen Code 0.29.6 is its own ACP server (`--acp`); the
     // image also carries session host 0.1.0-31. Wire record:
-    // logs/m28/386-wire/README.md.
+    // the M28 386 wire capture (scratch, not committed).
     image:
       'quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.29.6-47@sha256:5c81b1434e24fc57b3b3b97279a1c6b5888a1ddf3019507ccc4c0a1ed9bb45aa',
     cpu: '2',
@@ -284,7 +284,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     // #384 — chat through the pinned ACP adapter (codex-acp 0.16.0) the image
     // carries; the `cxbox-session` wrapper writes the references-only Codex
     // provider config and execs the adapter (the wire record is
-    // logs/m28/384-wire2/). The image also carries session host 0.1.0-31.
+    // the M28 384 wire capture (scratch, not committed)). The image also carries session host 0.1.0-31.
     image:
       'quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-44@sha256:a6ee6fd0a7929b25005168b5448f975eba23983b2b257c1bad0d9505aa5fb63e',
     cpu: '2',
@@ -300,7 +300,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     // `aiand/<model>` flag a bare `omp acp` lacks. The MaaS proxy's
     // `/v1/models` lists publisher-style ids (`publishers/prelude-maas/...`),
     // so omp's discovered `aiand` catalog resolves them and turns complete
-    // (wire record logs/m28/387-wire/; live rows on 18.12.2-48).
+    // (M28 387 wire capture, scratch, not committed; live rows on 18.12.2-48).
     image:
       'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-52@sha256:16764d7f36c708745486a0e608646dd74cb0a130c731f80d8720186d90a3b072',
     cpu: '2',

@@ -14,7 +14,7 @@ delivery and the first task are M33 (25.8, #371) and are not rowed here.
 
 ## Discipline
 
-- `aj-dev` only. Take `/workspace/logs/cluster.lock` before any live
+- `aj-dev` only. Take the shared cluster lock before any live
   action and hold it for the run; one sandbox at a time.
 - **No secret, token, cookie or client secret in this file, the gate
   report or any committed file.** Read secrets in-cell (`--rawfile`,
