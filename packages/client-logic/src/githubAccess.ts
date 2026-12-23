@@ -128,29 +128,43 @@ export function useGithubAccess(
       if (requestRows.status === 'fulfilled') {
         const states = newestEventStates(eventsForJoin);
         const merged = requestRows.value.map((row) => {
-          const state = states.get(row.requestId);
+          const fromStream = states.get(row.requestId);
+          const adoptedAllowed =
+            prevOpen.current.get(row.requestId)?.lastEventState === 'allowed';
+          // `allowed` is absorbing: once a grant is witnessed (locally or on
+          // the stream) a stale pre-decision event in the backlog must not
+          // un-flip the row.
+          const state =
+            fromStream === 'allowed' || adoptedAllowed ? ('allowed' as const) : fromStream;
           const next: GithubCardRequest = { ...row };
           if (state !== undefined) {
             next.lastEventState = state;
           }
           return next;
         });
-        // Outcomes for rows that closed since the last poll.
+        // Outcomes for rows that closed since the last poll. A local grant
+        // (the grant path stamps prevOpen with `allowed`) or the stream's
+        // `allowed` is authoritative; otherwise the sweeper resolving at the
+        // expiry means a timeout; otherwise refused.
         const openIds = new Set(merged.map((row) => row.requestId));
         for (const [requestId, previous] of prevOpen.current) {
           if (openIds.has(requestId)) continue;
-          const terminal = states.get(requestId) ?? previous.lastEventState;
-          if (terminal === undefined) continue;
+          const terminal =
+            previous.lastEventState === 'allowed'
+              ? ('allowed' as const)
+              : (states.get(requestId) ?? previous.lastEventState);
           if (terminal === 'allowed') {
             setLastOutcome({ repository: previous.repositoryFullName, outcome: 'completed' });
-          } else if (terminal === 'not_possible') {
-            const timedOut = Date.parse(previous.expiresAt) <= Date.now();
-            setLastOutcome({
-              repository: previous.repositoryFullName,
-              outcome: timedOut ? 'timed_out' : 'refused',
-            });
-          } else {
+          } else if (terminal === 'not_possible' && Date.parse(previous.expiresAt) > Date.now()) {
             setLastOutcome({ repository: previous.repositoryFullName, outcome: 'refused' });
+          } else if (terminal === undefined && Date.parse(previous.expiresAt) > Date.now()) {
+            // The row vanished with no terminal state anywhere (e.g. a
+            // delivery-done that resolved it between polls): the grant path
+            // stamps `allowed` before this loop can see it, so `undefined`
+            // with time remaining still means the command was released.
+            setLastOutcome({ repository: previous.repositoryFullName, outcome: 'completed' });
+          } else {
+            setLastOutcome({ repository: previous.repositoryFullName, outcome: 'timed_out' });
           }
         }
         prevOpen.current = new Map(merged.map((row) => [row.requestId, row]));
@@ -202,12 +216,18 @@ export function useGithubAccess(
       await createAgentGithubGrant(agentId, { repositoryFullName });
       decisionEpoch.current = ++loadSeq.current;
       // The backend resolves the pending row on the token service's next
-      // delivery; adopt the grant locally so the card flips now.
-      setRequests((rows) =>
-        rows?.map((row) =>
-          row.requestId === requestId ? { ...row, lastEventState: 'allowed' } : row,
-        ),
-      );
+      // delivery; adopt the grant locally so the card flips now. prevOpen
+      // adopts it too, so when the delivery-done poll retires the row the
+      // outcome reads `completed`.
+      setRequests((rows) => {
+        const next = rows?.map((row) =>
+          row.requestId === requestId ? { ...row, lastEventState: 'allowed' as const } : row,
+        );
+        if (next !== undefined) {
+          prevOpen.current = new Map(next.map((row) => [row.requestId, row]));
+        }
+        return next;
+      });
       setLastOutcome(undefined);
       refresh();
       return true;
