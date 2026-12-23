@@ -759,7 +759,7 @@ M43 rests on spike **S26** (43.1, #635) and decision record **ADR-021** (43.2, #
 | #637 (43.3) | Token service: one token per agent, `repositories` on mint, agent-scoped renewal, existing chart connections unchanged for the orchestra, fake GitHub API seam |
 | #638 (43.4) | Console: deployment App config (client id/slug + client-secret file, off by default), installation ownership via App OAuth + `GET /user/installations`, per-agent repo grants + pending requests while polling GitHub, no webhook, per-agent provider at creation |
 | #639 (43.5) | Harness images (six): `git` helper with `credential.useHttpPath=true` + SSH→HTTPS rewrite, `gh` wrapper, co-author hook, new channel frame + protocol version, contract update |
-| #640 (43.6) | Card in console-next: one-click grant when App covers the repo, open GitHub page otherwise, org-owner wait, non-administrable-repo guidance, wait/outcome, settings list |
+| #640 (43.6) | Card in console-next: one-click grant when App covers the repo, open GitHub page otherwise, org-owner wait, non-administrable-repo guidance, wait/outcome, settings list. Merged 2026-12-23 (PR #683, `f4c5d71`); live rows OWED (stable cluster, egress preflight) |
 | #641 (43.7) | Card's PAT branch: secret field, one-relay never-stored/never-logged/never-in-chat, scopes check before relay, restart fallback, one mode per agent, revocation path, audit, console does not narrow a PAT |
 | #642 (43.8) | Operator guide in `deployment.md` + user guide + six live rows on the stable cluster (public clone, push-after-card, second-repo refused until granted, three renewals, PAT, no value surfaces); `overview.md` / `status.md` / `lessons.md` sync. Docs half landed on dev 2026-12-23; live rows OWED (stable cluster, egress preflight) |
 

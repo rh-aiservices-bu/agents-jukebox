@@ -4,7 +4,7 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-23, 0.10.1 on dev; M43 Track 2 merged (#637/#638/#639 via #679; #654/#659 via #681).
+Updated: 2026-12-23, 0.10.1 on dev; M43 code merged (#637/#638/#639 via #679; #654/#659 via #681; #640 card via #683); docs half of #642 landed (#682, refreshed in #684).
 
 ## Where we are
 
@@ -26,7 +26,7 @@ Updated: 2026-12-23, 0.10.1 on dev; M43 Track 2 merged (#637/#638/#639 via #679;
 2. **M29 — Coding orchestra workshop:** #402, #615, #405, with **M40** as
    its first load.
 3. **M41 — console-next replaces the classic console.**
-4. **M43 — GitHub access from the agent:** #637/#638/#639 merged (PR #679); console-next prerequisites merged (#654/#659, PR #681); #640 card and #641 PAT branch pending; #642's operator guide + user guide + docs sync landed — live rows OWED on the stable cluster (Track 1).
+4. **M43 — GitHub access from the agent:** #637/#638/#639 merged (PR #679); console-next prerequisites merged (#654/#659, PR #681); #640 card merged (PR #683, `f4c5d71`); #641 PAT branch and image rebuild/repin (#639 owed) pending; #642's operator guide + user guide + docs sync landed — live rows OWED on the stable cluster (Track 1).
 
 Not steps: **M38** (upstream tracker, #393) and **M42** (Phase 6
 candidates). Order and dependencies: [`plans/phase-5.md`](plans/phase-5.md)
