@@ -11,10 +11,8 @@
 import {
   getAgentSharedProviders,
   putAgentSharedProviders,
-  SHARED_PROVIDER_GONE_MESSAGE,
-  SHARED_PROVIDER_MISMATCH_MESSAGE,
-  UNEXPECTED_ERROR_MESSAGE,
 } from '@agents-jukebox/client-logic/agentApi';
+import { mapSharedProviderError } from '@agents-jukebox/client-logic/sharedProviderErrors';
 import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { SharedProviderSummary } from '@agents-jukebox/shared';
 import {
@@ -44,19 +42,6 @@ export interface AgentSharedProvidersSectionProps {
   /** Fired after a successful attach/detach: the PUT bumps `configVersion`
    *  server-side, so the tab's restart banner can go stale. */
   onChanged?: () => void;
-}
-
-function mapSharedProviderError(err: unknown): string {
-  if (err instanceof ApiError) {
-    if (err.code === 'shared_provider_harness_mismatch') {
-      return SHARED_PROVIDER_MISMATCH_MESSAGE;
-    }
-    if (err.code === 'shared_provider_not_registered') {
-      return SHARED_PROVIDER_GONE_MESSAGE;
-    }
-    return err.message;
-  }
-  return UNEXPECTED_ERROR_MESSAGE;
 }
 
 export function AgentSharedProvidersSection({

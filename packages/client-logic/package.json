@@ -24,6 +24,18 @@
       "types": "./dist/sessionApi.d.ts",
       "import": "./dist/sessionApi.js"
     },
+    "./approvals": {
+      "types": "./dist/approvals.d.ts",
+      "import": "./dist/approvals.js"
+    },
+    "./networkRequestView": {
+      "types": "./dist/networkRequestView.d.ts",
+      "import": "./dist/networkRequestView.js"
+    },
+    "./sharedProviderErrors": {
+      "types": "./dist/sharedProviderErrors.d.ts",
+      "import": "./dist/sharedProviderErrors.js"
+    },
     "./useNetworkRequests": {
       "types": "./dist/useNetworkRequests.d.ts",
       "import": "./dist/useNetworkRequests.js"

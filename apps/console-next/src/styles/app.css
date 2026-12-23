@@ -1159,3 +1159,154 @@ textarea {
     display: none;
   }
 }
+
+/* ---------- Credentials & shared providers (#654) ---------- */
+
+.cred-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cred-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cred-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--aj-surface-alt);
+  border: 1px solid var(--aj-line);
+  border-radius: var(--aj-shape-item);
+}
+
+.cred-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cred-label {
+  font-weight: 600;
+}
+
+.cred-env {
+  font-family: var(--aj-font-mono);
+  font-size: 0.78rem;
+  color: var(--aj-text-muted);
+}
+
+.cred-hosts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cred-created {
+  font-size: 0.74rem;
+}
+
+.cred-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.cred-hosts > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cred-host-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cred-hosts legend {
+  padding: 0;
+  color: var(--aj-text-muted);
+  font-size: 0.82rem;
+}
+
+.cred-hosts input[type='text'] {
+  width: 100%;
+  padding: 7px 9px;
+  background: var(--aj-bg);
+  border: 1px solid var(--aj-control-line);
+  border-radius: var(--aj-shape-item);
+}
+
+.tag-warn {
+  border: 1px solid var(--aj-warn-line);
+  background: var(--aj-warn-bg);
+  color: var(--aj-warn-line);
+}
+
+.picker {
+  position: relative;
+  display: inline-block;
+}
+
+.picker-menu {
+  position: absolute;
+  z-index: 5;
+  min-width: 240px;
+  margin: 4px 0 0;
+  padding: 6px;
+  list-style: none;
+  background: var(--aj-raised);
+  border: 1px solid var(--aj-line);
+  border-radius: var(--aj-shape-card);
+  box-shadow: var(--aj-shape-card-shadow);
+}
+
+.picker-item {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: var(--aj-shape-item);
+  color: var(--aj-text);
+  cursor: pointer;
+}
+
+.picker-item:hover {
+  background: var(--aj-surface-alt);
+}
+
+/* ---------- Pending approvals page (#659) ---------- */
+
+.approvals-page h2 {
+  margin-top: 0;
+}
+
+.approval-group {
+  margin: 16px 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--aj-line);
+}
+
+.approval-group-title {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+  font-family: var(--aj-font-display);
+}
+
+.quota-link {
+  color: var(--aj-link);
+}

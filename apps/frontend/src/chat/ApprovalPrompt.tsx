@@ -16,8 +16,9 @@
  * failures keep the copy and the lock).
  *
  * Network approvals reuse the Configuration tab's path — one poller per
- * mounted conversation through `useNetworkRequests`, the shared endpoint
- * text and Approve gating from `components/networkRequestView.tsx`. A
+ * mounted conversation through `useNetworkRequests`; the endpoint text and
+ * refusal copy come from `@agents-jukebox/client-logic/networkRequestView`,
+ * the PatternFly Approve action from `components/networkRequestView.tsx`. A
  * pending proposal that came through the in-sandbox policy-advisor API is
  * advisory (upstream ai-openshell/openshell#6212): it is shown with the
  * Administration screen's wording, and after a decision the shared
@@ -38,11 +39,10 @@ import { Alert, Button, Content, ContentVariants, Flex, Label } from '@patternfl
 import { type ReactElement, useContext, useEffect, useRef, useState } from 'react';
 import {
   ADVISOR_ADVISORY,
-  ApproveAction,
   endpointText,
-  NetworkDecisionNote,
   unsupportedText,
-} from '../components/networkRequestView';
+} from '@agents-jukebox/client-logic/networkRequestView';
+import { ApproveAction, NetworkDecisionNote } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
 
 const PERMISSION_OPTION_TEXT: Record<PermissionOption, string> = {

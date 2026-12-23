@@ -17,7 +17,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeNetworkRequest } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { NetworkRequestsList } from './NetworkRequestsList';
-import { ADVISOR_APPROVED_NOTE } from './networkRequestView';
+import { ADVISOR_APPROVED_NOTE } from '@agents-jukebox/client-logic/networkRequestView';
 
 const AGENT_ID = '11111111-1111-4111-8111-111111111111';
 const LIST_PATH = `/api/agents/${AGENT_ID}/network-requests`;
