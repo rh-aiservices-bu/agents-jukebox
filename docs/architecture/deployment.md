@@ -838,6 +838,340 @@ removal-within-one-period, the no-value-surfaces check and a mid-window pod
 restart) is owner-gated and OWED; each starts with the § Sandbox egress
 preflight below, and a failed preflight invalidates the row.
 
+## The deployment's GitHub App for interactive access (#642, M43 43.8)
+
+A deployment that wants users to give a running agent GitHub access — a `git
+push` that asks mid-flight, the owner approving from the console — needs
+one GitHub App, created once by the operator. This is different from the
+installation-wide orchestra Apps described in
+[§ GitHub App token service](#github-app-token-service-389-m29-284): the
+deployment App is the one the console registers on behalf of a signed-in
+user, and the token service mints one token per agent narrowed to that
+agent's granted repositories. Interactive access is **not live-verified —
+code + unit evidence only**: every live row is owner-gated and OWED on the
+stable cluster (see [§ GitHub App token service](#github-app-token-service-389-m29-284)
+§ Live status and [`../project/spikes/S26-mid-session-github-access.md`](../project/spikes/S26-mid-session-github-access.md);
+the verdicts quoted there are desk verdicts, not live results).
+End-user guidance lives in [GitHub access for your agent](../user-github-access.md).
+
+### 1. Create the App on GitHub
+
+Register the App under the account that owns the repositories the team will
+use (a personal account or an organization). Choices that are fixed by what
+the console implements:
+
+- **Installed on any account** — under "Where can this GitHub App be
+  installed?", choose **Any account**. The deployment App is not tied to one
+  owner; each user installs it on the accounts/repositories they grant an
+  agent.
+- **Webhook off** — deselect **Active** under the App's webhook settings.
+  The console never receives a GitHub webhook; it polls the installation
+  while a request is pending (invariant 4). No webhook URL, no webhook
+  secret, subscribed to no events.
+- **Two URLs, two different things** (GitHub's form has both fields; they
+  are not interchangeable):
+  - **Callback URL** (user authorization callback) —
+    `https://<console-host>/api/github/access/callback`. This is the App's
+    OAuth round-trip target. The console route (`apps/backend/src/github-access/routes.ts`)
+    consumes the OAuth state, exchanges the code, proves the installation
+    belongs to the signed-in user and redirects the browser to
+    `/agents?github=connected` (or `…?github=error`). It must match exactly:
+    no trailing slash, no fragment, same scheme and host as the console
+    Route. Enable **Request user authorization (OAuth) during installation**,
+    or at minimum keep the web application flow available — the console's
+    connect flow starts at `GET /api/github/access/connect`, which
+    redirects to the App's `authorize` URL with an empty scope; the
+    one-time user token from that exchange proves installation ownership
+    (`GET /user/installations`) and is dropped immediately — never stored,
+    never logged.
+  - **Setup URL** (post-install redirect) — `https://<console-host>/agents`,
+    with **Redirect on update** checked if the form allows it. GitHub visits
+    the Setup URL after an install **and after an installation update**
+    (adding/removing repositories on the installation). The console sends
+    the user back to its own `/agents` page; the page shows the outcome of
+    the connect flow. The console never uses the Setup URL to authorize
+    anything — the ownership proof happens only in the callback.
+- **Permissions** — the smallest set that works (the App acts on the
+  repositories an installation covers):
+
+  | Permission | Access | Why |
+  |---|---|---|
+  | Contents | Read & write | `git clone`/`git push` over HTTPS |
+  | Pull requests | Read & write | open/update PRs and read PR refs |
+  | Issues | Read & write | read/act on issues agents are asked to touch |
+  | Actions | Read-only | read workflow state/logs when asked |
+  | Checks | Read-only | read check runs for PR follow-up |
+  | Commit statuses | Read-only | read commit status for PR follow-up |
+  | Workflows | **No access** | never edit workflow files |
+  | Administration | **No access** | never administer the repository |
+  | Secrets | **No access** | never read/write repository secrets |
+
+  No other permissions are needed and none should be granted. There is no
+  "subscribe to events" choice because the webhook is off.
+- **Private key** — generate it in the App settings and download the PEM.
+  This is the token service's credential, not the console's (§ 2).
+- **Client id / client secret** — the App settings show an OAuth client id
+  (`Iv1…`/`Iv23…`) and a client secret. The client id is non-secret and goes
+  in chart values (§ 3); the client secret goes in a Secret (§ 2).
+
+The installation URL pattern the console uses for its "install" link is
+`https://github.com/apps/<appSlug>/installations/new`; the chart value
+`console.auth.githubApp.appSlug` is the App's public slug.
+
+### 2. Create the Secrets — from files only
+
+Two Secrets, both in the **release namespace**. Neither value may ever
+appear in a chart value, an env var, a command line or a log; create both
+from files (never `--from-literal`):
+
+```bash
+# The App's private key — for the token service only.
+oc -n "$NS" create secret generic agents-jukebox-github-apps \
+  --from-file=deployment.pem=/secure/deployment-app-key.pem
+
+# The App's OAuth client secret — for the console only.
+oc -n "$NS" create secret generic agents-jukebox-github-app-client \
+  --from-file=client-secret=/secure/client-secret.txt
+```
+
+`/secure/…` is wherever the PEM and the secret were downloaded (a path only
+you can read); `$NS` is the release namespace. The token service Secret
+carries one key per connection listed in `tokenService.connections[]`
+(`keyFile`, default `<name>.pem`); the console Secret carries exactly one
+key, `client-secret` (or the name set in
+`console.auth.githubApp.clientSecretSecretKey`). The console's Secret is
+mounted at `console.auth.githubApp.clientSecretMountPath` (default
+`/etc/agents-jukebox-github-apps`) as `<mountPath>/<clientSecretSecretKey>`;
+the token service's Secret is mounted at `tokenService.keyDir` (default
+`/etc/agents-jukebox-github-apps`) and read once at boot. Use different
+Secret names (as above) when the App's PEM and its client secret share the
+mount path — they are mounted by different pods.
+
+The App key never enters the console's env; the client secret never enters
+the token service. Both pods read the value at boot from the mounted file
+only (invariant 6). Neither Secret is checked into the repository; the PEM
+file at `/secure/deployment-app-key.pem` is the only copy you keep.
+
+### 3. Chart values
+
+All values below are in `infra/helm/agents-jukebox/values.yaml` /
+`values.schema.json`; the exact names are as written — anything the chart
+refuses at render when inconsistent is listed in § 4.
+
+**The console** (off by default — with `appId` empty nothing new renders and
+`/api/github/*` answers 404):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `console.auth.githubApp.appId` | `""` | The App's numeric id (non-secret decimal string). |
+| `console.auth.githubApp.appSlug` | `""` | The App's public slug (`github.com/apps/<slug>`); used for the install URL. |
+| `console.auth.githubApp.clientId` | `""` | The App's OAuth client id (`Iv1…`/`Iv23…`). |
+| `console.auth.githubApp.clientSecretSecretName` | `""` | Existing Secret (name only) with the OAuth client secret. Empty = feature off. |
+| `console.auth.githubApp.clientSecretSecretKey` | `client-secret` | The key in that Secret holding the client secret. |
+| `console.auth.githubApp.clientSecretMountPath` | `/etc/agents-jukebox-github-apps` | Mount path; the backend reads `<mountPath>/<clientSecretSecretKey>` at boot. |
+| `console.auth.githubApp.pending.waitSeconds` | `120` | Seconds a waiting `git`/`gh` may block before the console answers `not_possible` (15–600). |
+| `console.auth.githubApp.pending.maxPendingPerAgent` | `5` | Maximum unresolved pending requests per agent (1–32). |
+| `console.auth.githubApp.pending.pollMs` | `2000` | The sweeper's poll cadence while a request is open (500–10000). |
+
+Example:
+
+```yaml
+console:
+  auth:
+    githubApp:
+      appId: "1234567"
+      appSlug: agents-jukebox-console
+      clientId: Iv23abcdefghijklmn
+      clientSecretSecretName: agents-jukebox-github-app-client
+      clientSecretSecretKey: client-secret
+      clientSecretMountPath: /etc/agents-jukebox-github-apps
+      pending:
+        waitSeconds: 120
+        maxPendingPerAgent: 5
+        pollMs: 2000
+```
+
+**Delegated bearer (required for the per-agent token path)** — the token
+service polls the console's internal grants route with the OIDC
+client-credentials bearer this pod already carries; the console verifies
+`AUTH_DELEGATED_AUDIENCE` and the `AUTH_DELEGATED_CLIENTS` azp allow-list:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `console.auth.delegatedAudience` | `""` | The ONE audience the delegated bearer must carry (e.g. `agents-jukebox-api`). Must be set together with `delegatedClients`; the render fails on a lone setting. |
+| `console.auth.delegatedClients` | `""` | Comma-separated `azp` allow-list; must include the token service pod's client id (the shipped realm maps `agents-jukebox-api-audience` onto the gateway client as an OPTIONAL scope). |
+
+Example: `delegatedAudience: agents-jukebox-api`,
+`delegatedClients: agents-jukebox-gateway` (or the client id this pod's
+OIDC connection uses).
+
+**The token service** (off by default — `enabled=false` renders nothing):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `tokenService.enabled` | `false` | Render the token-service Deployment (singleton, no DB, no Service, no Route). |
+| `tokenService.port` | `8090` | `/health` probe port. |
+| `tokenService.profile` | `github-https` | TOKEN_SERVICE_PROVIDER_PROFILE: the OpenShell profile id for every provider instance it creates. |
+| `tokenService.apiBaseUrl` | `https://api.github.com` | GitHub (or GHES) API base; https only, no query/fragment. |
+| `tokenService.pollMs` | `60000` | Max wait between renewal passes (1000–600000). |
+| `tokenService.renewBeforeMs` | `1200000` | Re-mint when this much remains (60000–3540000). |
+| `tokenService.mintTimeoutMs` | `10000` | GitHub mint request timeout (1000–60000). |
+| `tokenService.githubAppSecretName` | `""` | REQUIRED when `enabled=true`: the existing Secret with the App PEM(s), mounted name-only at `keyDir` (`defaultMode: 0400`). |
+| `tokenService.keyDir` | `/etc/agents-jukebox-github-apps` | `GITHUB_APP_KEY_DIR`: the Secret mount path. |
+| `tokenService.connections` | `[]` | One entry per App installation (1–16; zero refuses the render/boot). Per entry: `name` (`^[a-z][a-z0-9-]{0,30}$`), `appId` and `installationId` (non-secret decimal strings), `provider` (unique instance name), optional `keyFile` (default `<name>.pem`; no path separator), optional `credentialKeys` (1–4 unique env-var names; default `["GIT_TOKEN"]`), optional `renew` (default `true`). `renew: false` = the per-agent path only: the connection registers the installation→key mapping and mints nothing installation-wide. Use `renew: false` for a registry-only deployment App. |
+| `tokenService.consoleUrl` | `""` | **The per-agent path switch** (empty = off, and the rendered object set is byte-identical to pre-#637). Set `http://<release>-console:<console.port>` (the in-cluster Service, e.g. `http://release-name-console:3000`) to let the token service poll the console's `GET /internal/github-grants` with the OIDC client-credentials bearer. Any path/query/fragment refuses the boot. |
+| `tokenService.consoleTokenScope` | `""` | The Keycloak scope emitting the delegated API audience; set only when renamed (the shipped default is `agents-jukebox-api-audience`). |
+| `tokenService.dualHostProfile` | `""` | Optional: a profile id carrying both `github.com:443` and `api.github.com:443` on one token. Leave empty until the owed live row clears. |
+
+Example — registry-only deployment App (per #642's deployment App; the
+orchestra's renewing connections keep their own `renew: true` entries):
+
+```yaml
+tokenService:
+  enabled: true
+  githubAppSecretName: agents-jukebox-github-apps
+  keyDir: /etc/agents-jukebox-github-apps
+  consoleUrl: http://release-name-console:3000
+  connections:
+    - name: deployment
+      appId: "1234567"
+      installationId: "89101112"
+      provider: github-app-deployment   # required by the chart; not composed when renew:false
+      keyFile: deployment.pem
+      credentialKeys: ["GIT_TOKEN"]      # must match the profile's env_vars — see § 5
+      renew: false
+```
+
+With `console.auth.delegatedAudience`/`delegatedClients` set as above.
+`credentialKeys` must repeat the env names the profile's `env_vars` declare
+(see § 5): the shipped `github-https` declares `GIT_TOKEN` today. The
+per-agent slot injects `GITHUB_TOKEN`, so the token service delivers the App
+token under the profile's declared name and the supervisor substitutes the
+value at the handshake; the profile's `env_vars` name must therefore match
+the name the provider was created with. Do not guess — read the profile you
+imported (§ 5) and set `credentialKeys` to the same list.
+
+### 4. What the chart refuses to render
+
+`console-deployment.yaml` fails the render when the App is half-configured:
+
+- `console.auth.githubApp.clientSecretSecretName` set while
+  `console.auth.githubApp.appId` is empty →
+  `console.auth.githubApp.clientSecretSecretName is set but console.auth.githubApp.appId is empty: the feature requires appId/appSlug/clientId too`
+- `…clientSecretSecretName` set while `appSlug` is empty →
+  `console.auth.githubApp.clientSecretSecretName is set but console.auth.githubApp.appSlug is empty: the install URL needs the slug`
+- `…clientSecretSecretName` set while `clientId` is empty →
+  `console.auth.githubApp.clientSecretSecretName is set but console.auth.githubApp.clientId is empty: the OAuth round-trip needs the client id`
+- only one of `console.auth.delegatedAudience` / `delegatedClients` set →
+  `console.auth.delegatedAudience and console.auth.delegatedClients must be set together or both left empty (#364)`
+
+`token-service-deployment.yaml` fails the render when:
+
+- `tokenService.enabled=true` and `tokenService.githubAppSecretName` empty →
+  `tokenService.githubAppSecretName is required when tokenService.enabled=true (the existing Secret holding the Apps' private keys)`
+- `tokenService.apiBaseUrl` does not start with `https://` →
+  `tokenService.apiBaseUrl must start with https:// (the token service refuses a plaintext API base at boot)`
+- `tokenService.consoleUrl` is set and `console.auth.delegatedAudience` is
+  empty →
+  `console.auth.delegatedAudience is required when tokenService.consoleUrl is set: the per-agent path polls the console's internal grants route with this audience (#637, ADR-017) — set console.auth.delegatedAudience and delegatedClients together`
+- `tokenService.consoleUrl` is set and `console.auth.delegatedClients` is
+  empty →
+  `console.auth.delegatedClients is required when tokenService.consoleUrl is set: the console must admit this pod's OIDC client azp on the internal grants route (#637) — set console.auth.delegatedAudience and delegatedClients together (the clients list must include this service's client id)`
+- every connection is `renew: false` and `tokenService.consoleUrl` is empty →
+  `tokenService.connections lists only renew:false entries and tokenService.consoleUrl is empty — nothing would ever mint (enable the per-agent path with tokenService.consoleUrl, or mark at least one connection renew:true)`
+- `tokenService.consoleUrl` is set and `tokenService.connections` is empty →
+  `tokenService.connections must register at least one App (use renew:false for a registry-only entry that feeds the per-agent path) — the per-agent path reads the installation→key registry from it; an empty registry mints nothing, forever`
+- a connection misses `name`, `appId`, `installationId` or `provider` →
+  `tokenService.connections[<n>].<field> is required when tokenService.enabled=true`
+- a connection duplicates `name` or `provider` →
+  `tokenService.connections[<n>].name duplicates another connection` /
+  `tokenService.connections[<n>].provider duplicates another connection`
+
+The backend additionally refuses to start when `GITHUB_ACCESS_APP_ID` is
+set but `GITHUB_ACCESS_CLIENT_SECRET_PATH` is not (a client id without a
+secret file aborts boot naming the env var), when the App id is not a
+decimal string, when the slug fails `^[a-z0-9][a-z0-9-]{0,63}$`, and when a
+`GITHUB_ACCESS_PENDING_*` bound is out of range.
+
+### 5. The gateway prerequisite and the profiles
+
+Credentialed `github.com:443` (and `api.github.com:443` for the REST leg)
+must be admitted at the gateway as an inspected (L7) or explicitly
+uninspected rule — see
+[§ Credentialed hosts and L4-only rules (#212)](#credentialed-hosts-and-l4-only-rules-212).
+Without it, a create that attaches the provider answers
+`502 credential_rule_l4_only` — the live rows are BLOCKED on this
+prerequisite, not a code defect.
+
+Two profiles matter:
+
+- **`github-https`** (shipped, `infra/openshell/profiles/github-https.yaml`):
+  HTTPS **basic** auth against `github.com:443`, `binaries: git + curl`. As
+  shipped on this branch it declares `env_vars: [GIT_TOKEN]`; the per-agent
+  slot delivers the token under `GITHUB_TOKEN` (the env name the console
+  injects the placeholder into, and the name the image-side helper reads).
+  These names must match for the supervisor's substitution to work: if the
+  profile declares `GIT_TOKEN` while the provider delivers `GITHUB_TOKEN`,
+  the placeholder is injected under one name and the profile authorizes the
+  other — nothing substitutes and GitHub answers its ordinary 401. The
+  image-side helper's message names the missing `GITHUB_TOKEN` in the
+  sandbox in that case. The fix to the profile's `env_vars` is landing in
+  the card PR for #640 (one line), and the gateway must re-import the
+  profile after it lands (§ 11 Provider profiles,
+  [§ Re-seeding profiles](#re-seeding-profiles-after-an-image-bump)) — an
+  `env_vars` rename does not migrate an existing provider's injected name.
+  Until the re-import, declare `credentialKeys: ["GIT_TOKEN"]` on a
+  renewing connection and leave the per-agent path's profile on the shipped
+  file; do not hand-edit the imported profile on the gateway.
+- **`github-api`** (owner-run, not shipped): the REST leg for `gh`/curl on
+  `api.github.com:443` with `auth_style: bearer` — exact snippet in
+  [§ GitHub App token service](#github-app-token-service-389-m29-284). A
+  harness image whose `binaries` list does not match the real `gh` path
+  will not match — list the sandbox image's actual paths (confirm with
+  `readlink -f "$(command -v gh)"` in a sandbox).
+
+The per-agent provider slot (`aj-github-<agentId>`) is composed at sandbox
+create with the **`github-https` profile**, a non-functional random sentinel
+and the env name `GITHUB_TOKEN`; its value never enters the create spec.
+After a grant (App or PAT) the token service — or the PAT relay (#641, not
+yet landed) — calls `updateProvider` on that same slot. If the profile the
+slot uses does not authorize `api.github.com:443`, the REST leg needs the
+owner-run `github-api` profile bound to the slot as a second provider
+instance or a dual-host profile (`tokenService.dualHostProfile`).
+
+### 6. What lands in the sandbox
+
+Nothing secret. The sandbox env carries only non-secret names and the
+`openshell:resolve:env:<NAME>` placeholder
+(`openshell:resolve:env:…_GITHUB_TOKEN` shape — the supervisor substitutes
+at the authorized host + path + binaries). The console composes
+`JUKEBOX_GITHUB_AUTH=app|pat` (non-secret mode fact; the harness co-author
+hook reads it) and never `GITHUB_TOKEN` itself. The App key, the client
+secret, the installation token and the PAT are never in the sandbox env, a
+log line or the database — the database holds grants as
+`(agentId, installationId, repositoryId)` triples and pending requests as
+ephemeral rows with no token column. `git log` output the agent sees shows
+`Co-authored-by: <user> <email>` for App-bot commits when the harness
+co-author hook finds a trailer source (`JUKEBOX_GIT_COAUTHOR_NAME` /
+`JUKEBOX_GIT_COAUTHOR_EMAIL`, or `git config user.name`/`user.email` in the
+sandbox) and stays silent in PAT mode.
+
+### 7. Revoking access
+
+Removing a grant (`DELETE /api/agents/:id/github-grants/:repositoryId`)
+narrows the **next** minted token; the live token dies at GitHub's
+`expires_at`. Removing the last App-mode grant stops the slot's renewals and
+deletes the provider instance after two consecutive empty polls. Removing a
+connection and rolling the token service stops the connection loop; the slot
+survives until the last grant is removed. The App's PEM or the client
+secret can be rotated at any time: update the file behind the same Secret
+key and restart the pod that mounts it.
+
+Removing the App (uninstalling from GitHub, or deleting it) leaves every
+recorded installation and grant in place; the console's next ownership
+check fails closed (an installation the user cannot see is not recorded).
+Grants for an uninstalled App mint nothing.
+
 ## Exposed app services (#113)
 
 A harness whose catalog row carries both `exposedPort` and `serviceName` —
