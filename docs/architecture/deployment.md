@@ -645,7 +645,7 @@ Values (`tokenService.*`):
 | `githubAppSecretName` | `""` | REQUIRED when enabled: the existing Secret holding the Apps' private keys, one key per connection `keyFile`. Mounted by name only, read-only, `defaultMode: 0400`; the value never enters the chart or env. |
 | `keyDir` | `/etc/agents-jukebox-github-apps` | `GITHUB_APP_KEY_DIR`: the mount path of that Secret (the env carries this path only). |
 | `connections` | `[]` | `GITHUB_APP_CONNECTIONS`: one entry per GitHub App installation (0–16 when enabled; 0 refused at boot). `name` (`^[a-z][a-z0-9-]{0,30}$`, unique), `appId` and `installationId` (non-secret decimal **strings**), `provider` (unique OpenShell instance name), optional `keyFile` (default `<name>.pem`), optional `credentialKeys` (1–4 unique env-var names, default `["GIT_TOKEN"]`), and optional `renew` (`true` default — an installation-wide token is minted into `provider`; `false` = registry-only: the per-agent path still needs this entry to hold the App key, but no installation-wide token is minted). |
-| `consoleUrl` | `""` | #637: the base URL the per-agent path polls for the `(agent, installation, repositories)` projection — default derives `http://<release>-console:<console.port>` at render. The in-cluster Service; the bearer is the OIDC client-credentials grant this pod already carries for the gateway (the console verifies the AUTH_DELEGATED_AUDIENCE audience and the AUTH_DELEGATED_CLIENTS azp allow-list; the operator configures the console to admit this pod's client). |
+| `consoleUrl` | `""` | #637 (OPT-IN; empty = the per-agent path never starts, rendering the pre-#637 object set byte-identically): the base URL the per-agent path polls for the `(agent, installation, repositories)` projection. Set `http://<release>-console:<console.port>` (the in-cluster Service) to enable it. The bearer is the OIDC client-credentials grant this pod already carries for the gateway (the console verifies the AUTH_DELEGATED_AUDIENCE audience and the AUTH_DELEGATED_CLIENTS azp allow-list; the operator configures the console to admit this pod's client). |
 | `consoleTokenScope` | `""` | #637: the Keycloak scope whose audience mapper emits the delegated API audience (`agents-jukebox-api-audience` in the shipped realm). Set only when the operator renamed it. |
 | `dualHostProfile` | `""` | #637/S26-Q3 (documented alternative, off until the owed live row clears): a profile id carrying both `github.com:443` and `api.github.com:443` on ONE token. Empty = the configured `profile` (one provider per agent, github.com only; REST via the owner-run profile). The shape is switchable, never hard-coded. |
 | `resources` | `{}` | The container's resources; the service mints on a timer and writes one provider per slot (one per connection, one per (agent, installation) for the per-agent path). |
@@ -698,7 +698,8 @@ owns credentials, the console owns bindings):
 ## Per-agent, repository-scoped mint (#637, M43 43.3)
 
 The connection loop above stays the orchestra's path (two Apps, one installation each, boot-fixed
-config). Since M43 43.3 the service ALSO runs a **per-agent path**, the DEFAULT production shape:
+config). Since M43 43.3 the service ALSO runs a **per-agent path** (OPT-IN behind `tokenService.consoleUrl` —
+empty renders the pre-#637 object set):
 one token per agent, scoped to exactly the repositories that agent was granted, renewed on its own
 schedule, with no operator step after the App is installed.
 
@@ -714,9 +715,12 @@ What it does:
   installation, so a grant outside the installation arrives as a mint error with a fixed code,
   never as a token that overreaches);
 - delivers into ONE provider instance per agent — the `aj-github-<agentId>` slot the console
-  composed at sandbox create (the same slot the empty sentinel rides). Removing the LAST grant
-  for a (agent, installation) deletes the provider instance, which is the supervisor-snapshot-safe
-  immediate cut; GitHub's own expiry is the bound otherwise;
+  composed at sandbox create (the same slot the empty sentinel rides). One slot per (agent,
+  installation) is the cap; grants spanning two installations are logged (fixed code) and the
+  first installation's grants ride the shared slot. Removing EVERY App-mode grant for an agent
+  deletes the provider instance after two consecutive empty polls, which is the
+  supervisor-snapshot-safe immediate cut; GitHub's own expiry is the bound otherwise;
+  a stopped agent's grants pause its slot (no mint, no deletion);
 - renews with ADR-020's discipline: per-slot wake-up shortened to land on the renewal point, at
   most one in-flight renewal per (agent, installation), `credentialExpirationTimes` = GitHub's
   `expires_at`, at most ≤1 h tokens; removing any grant narrows the NEXT token's `repositories`;
