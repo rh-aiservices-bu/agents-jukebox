@@ -12,8 +12,8 @@ import {
   getAgentSharedProviders,
   putAgentSharedProviders,
 } from '@agents-jukebox/client-logic/agentApi';
-import { mapSharedProviderError } from '@agents-jukebox/client-logic/sharedProviderErrors';
 import { ApiError } from '@agents-jukebox/client-logic/api';
+import { mapSharedProviderError } from '@agents-jukebox/client-logic/sharedProviderErrors';
 import type { SharedProviderSummary } from '@agents-jukebox/shared';
 import {
   Alert,

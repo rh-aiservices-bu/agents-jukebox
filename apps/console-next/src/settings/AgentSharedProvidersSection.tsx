@@ -134,9 +134,7 @@ export function AgentSharedProvidersSection({
                   aria-label={`Detach ${provider.displayName}`}
                   disabled={isSubmitting}
                   onClick={() =>
-                    void replaceSet(
-                      attachedNames.filter((name) => name !== provider.providerName),
-                    )
+                    void replaceSet(attachedNames.filter((name) => name !== provider.providerName))
                   }
                 >
                   Detach
@@ -160,7 +158,11 @@ export function AgentSharedProvidersSection({
             Attach a shared provider
           </button>
           {isPickerOpen ? (
-            <ul id="shared-provider-picker" className="picker-menu" aria-label="Available shared providers">
+            <ul
+              id="shared-provider-picker"
+              className="picker-menu"
+              aria-label="Available shared providers"
+            >
               {available.length === 0 ? (
                 <li className="muted">No more shared providers are available for this harness</li>
               ) : (

@@ -5,11 +5,11 @@
  * keyboard and middle-click work.
  */
 
+import { totalPendingApprovals } from '@agents-jukebox/client-logic/approvals';
 import type { AgentSummary } from '@agents-jukebox/shared';
 import type { ReactElement } from 'react';
 import { Link, useLocation } from 'react-router';
 import { useSession } from '../auth/AuthGate';
-import { totalPendingApprovals } from '@agents-jukebox/client-logic/approvals';
 import { useAgentsContext } from '../data/agents';
 import { useSessionsContext } from '../data/sessions';
 import { avatarIndex, initials } from '../lib/format';

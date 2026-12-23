@@ -27,6 +27,11 @@
  */
 
 import { ApiError } from '@agents-jukebox/client-logic/api';
+import {
+  ADVISOR_ADVISORY,
+  endpointText,
+  unsupportedText,
+} from '@agents-jukebox/client-logic/networkRequestView';
 import { decidePermission, mapSessionError } from '@agents-jukebox/client-logic/sessionApi';
 import { useNetworkRequests } from '@agents-jukebox/client-logic/useNetworkRequests';
 import type { ChatPermissionItem } from '@agents-jukebox/client-logic/viewModel';
@@ -37,11 +42,6 @@ import {
 } from '@agents-jukebox/shared';
 import { Alert, Button, Content, ContentVariants, Flex, Label } from '@patternfly/react-core';
 import { type ReactElement, useContext, useEffect, useRef, useState } from 'react';
-import {
-  ADVISOR_ADVISORY,
-  endpointText,
-  unsupportedText,
-} from '@agents-jukebox/client-logic/networkRequestView';
 import { ApproveAction, NetworkDecisionNote } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
 

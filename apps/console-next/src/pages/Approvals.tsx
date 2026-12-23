@@ -8,12 +8,12 @@
  * plugs into this surface.
  */
 import { agentsWithPending, totalPendingApprovals } from '@agents-jukebox/client-logic/approvals';
-import { useNetworkRequests } from '@agents-jukebox/client-logic/useNetworkRequests';
 import {
   approveGate,
   endpointText,
   unsupportedText,
 } from '@agents-jukebox/client-logic/networkRequestView';
+import { useNetworkRequests } from '@agents-jukebox/client-logic/useNetworkRequests';
 import type { AgentSummary, NetworkRequest } from '@agents-jukebox/shared';
 import type { ReactElement } from 'react';
 import { useSession } from '../auth/AuthGate';
@@ -115,9 +115,7 @@ function AgentRequests({ agent, admin }: { agent: AgentSummary; admin: boolean }
     <section className="approval-group" aria-label={`Requests for ${agent.name}`}>
       <h2 className="approval-group-title">
         {agent.name}
-        {data !== undefined ? (
-          <span className="muted"> · {data.pendingCount} pending</span>
-        ) : null}
+        {data !== undefined ? <span className="muted"> · {data.pendingCount} pending</span> : null}
       </h2>
       {loadError === undefined ? null : (
         <div className="error-banner" role="alert">
@@ -142,7 +140,7 @@ function AgentRequests({ agent, admin }: { agent: AgentSummary; admin: boolean }
       {data !== undefined && !data.sandboxPresent ? (
         <p className="muted">Start the agent to see its pending requests.</p>
       ) : null}
-      {data !== undefined && data.sandboxPresent && requests.length === 0 ? (
+      {data?.sandboxPresent && requests.length === 0 ? (
         <p className="muted">No pending requests.</p>
       ) : null}
       {requests.map((request) => (
@@ -172,8 +170,8 @@ export function Approvals(): ReactElement {
     <div className="home approvals-page">
       <h2>Pending approvals</h2>
       <p className="muted">
-        Approvals for network access requested by your agents. They appear here when a connection
-        is denied.{' '}
+        Approvals for network access requested by your agents. They appear here when a connection is
+        denied.{' '}
         {isAdministrator
           ? 'As an administrator you can approve hosts blocked by the network policy.'
           : 'Hosts blocked by the network policy need an administrator to approve them.'}
@@ -188,7 +186,9 @@ export function Approvals(): ReactElement {
         <p className="muted">Nothing pending right now.</p>
       ) : null}
       {pending.length > 0 ? (
-        <p className="muted">{total} request{total === 1 ? '' : 's'} waiting for an answer.</p>
+        <p className="muted">
+          {total} request{total === 1 ? '' : 's'} waiting for an answer.
+        </p>
       ) : null}
       {pending.map((agent) => (
         <AgentRequests key={agent.id} agent={agent} admin={isAdministrator} />

@@ -13,7 +13,7 @@ import {
 } from '@agents-jukebox/client-logic/agentApi';
 import { ApiError } from '@agents-jukebox/client-logic/api';
 import type { AgentCredential } from '@agents-jukebox/shared';
-import { type ReactElement, useEffect, useRef, useState } from 'react';
+import { type ReactElement, useEffect, useState } from 'react';
 import { CredentialModal, type CredentialModalMode } from './CredentialModal';
 
 export interface AgentCredentialsSectionProps {
@@ -34,16 +34,12 @@ export const PROFILE_OUT_OF_DATE_TOOLTIP =
   "The agent's harness profile changed and could not be refreshed. Replace the credential to re-enter its value.";
 
 function ProfileOutOfDateMarker(): ReactElement {
-  const triggerRef = useRef<HTMLSpanElement>(null);
+  // The visible label stays the primary affordance; the sr-only text carries
+  // the remedy for screen readers, so no interactive wrapper is needed.
   return (
-    <span
-      ref={triggerRef}
-      className="tag tag-warn"
-      tabIndex={0}
-      title={PROFILE_OUT_OF_DATE_TOOLTIP}
-      aria-label={`${PROFILE_OUT_OF_DATE_LABEL}. ${PROFILE_OUT_OF_DATE_TOOLTIP}`}
-    >
+    <span className="tag tag-warn" title={PROFILE_OUT_OF_DATE_TOOLTIP}>
       {PROFILE_OUT_OF_DATE_LABEL}
+      <span className="sr-only">. {PROFILE_OUT_OF_DATE_TOOLTIP}</span>
     </span>
   );
 }

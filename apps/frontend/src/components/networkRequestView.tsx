@@ -59,10 +59,7 @@ export function ApproveAction({
   onApprove: (chunkId: string) => Promise<void>;
 }): ReactElement {
   const triggerRef = useRef<HTMLSpanElement>(null);
-  const gate = approveGate(
-    { blockedByPolicy: blocked, unsupported, unapprovableFields },
-    admin,
-  );
+  const gate = approveGate({ blockedByPolicy: blocked, unsupported, unapprovableFields }, admin);
   const disabled = gate.disabled;
   const reason = gate.reason ?? '';
   const button = (

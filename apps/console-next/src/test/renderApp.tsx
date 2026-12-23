@@ -29,10 +29,7 @@ export interface RenderWithUiOptions {
   session?: SessionUser;
 }
 
-export function renderWithUi(
-  ui: ReactNode,
-  options: RenderWithUiOptions = {},
-): RenderResult {
+export function renderWithUi(ui: ReactNode, options: RenderWithUiOptions = {}): RenderResult {
   const session = options.session ?? TEST_SESSION;
   return render(
     <SessionContext.Provider value={session}>

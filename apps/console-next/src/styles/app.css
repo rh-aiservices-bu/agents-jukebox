@@ -1241,7 +1241,7 @@ textarea {
   font-size: 0.82rem;
 }
 
-.cred-hosts input[type='text'] {
+.cred-hosts input[type="text"] {
   width: 100%;
   padding: 7px 9px;
   background: var(--aj-bg);
