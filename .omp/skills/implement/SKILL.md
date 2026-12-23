@@ -60,7 +60,7 @@ When `JUKEBOX_SEAT` names an implementer seat (`omp-1`, `omp-2`, `omp-3`,
 
 ## Step 2: Spec
 
-The spec lives at `<scratchpad>/spec-<slug>.md`, where `<scratchpad>` is the report scratchpad directory (default `/workspace/.omp/reports`; a fresh, gitignored directory — never `logs/`, which is for owner review only, and never inside a worktree). Spec and blueprint files never go in either forbidden location.
+The spec lives at `<scratchpad>/spec-<slug>.md`, where `<scratchpad>` is the report scratchpad directory (default `/workspace/.omp/reports`; a fresh, gitignored directory — never the logs scratch directory, which is for owner review only, and never inside a worktree). Spec and blueprint files never go in either forbidden location.
 
 - **Direct-sized task** (roughly ≤10 changed lines, no logic, located with `grep`/`glob`, no hard trigger): write a short spec yourself, with the user's text quoted first, then *Where*, *Validation* and *Proposed pipeline*.
 - **Otherwise** spawn a fresh item author (bundled `task` agent, the profile's bare-model selector as the task item's `model`, profile *Models*). Give it the user's text (plus the issue's title, body and comments from step 1, if any), the spec path, root `AGENTS.md`, the work-item template (kept with this skill's references), the profile's *Layout*, *Hard triggers*, *Project references* and *Verification* sections, and the pipeline definitions from the `implement-milestone` skill *Proportional ceremony*:

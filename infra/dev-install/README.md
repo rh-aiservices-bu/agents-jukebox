@@ -47,16 +47,16 @@ live.
 
 ## 1. Params file
 
-Copy `params.env.example` to `logs/dev-install/<ns>.env` (gitignored —
-see `.gitignore`'s `logs/` entry) and fill in your values, or point
+Copy `params.env.example` to `.dev-install/<ns>.env` (gitignored — see
+`.gitignore`'s `.dev-install/` entry) and fill in your values, or point
 `-p` at your own copy anywhere on disk. Every key is documented in the
-example file.
+example file. Local dev-server logs may go to `logs/` and are never committed.
 
 ```bash
-mkdir -p logs/dev-install
-cp infra/dev-install/params.env.example logs/dev-install/my-ns.env
-# edit logs/dev-install/my-ns.env
-export AJ_NS=my-ns   # so install.sh finds logs/dev-install/my-ns.env by default
+mkdir -p .dev-install
+cp infra/dev-install/params.env.example .dev-install/my-ns.env
+# edit .dev-install/my-ns.env
+export AJ_NS=my-ns   # so install.sh finds .dev-install/my-ns.env by default
 ```
 
 ### A second, stable instance (#400/M39, own cluster)
@@ -330,7 +330,7 @@ The chart's `console` release is converged with `helm upgrade --install
 `console-values.yaml` key this recipe sets always takes effect — it
 never silently keeps a stale value from a previous install. If you've
 been running a pre-dev-install 0.3.x deployment by hand with different
-values, review `logs/dev-install/console-values.yaml` after running
+values, review `.dev-install/console-values.yaml` after running
 `console` once and reconcile anything you were relying on that this
 recipe doesn't set.
 

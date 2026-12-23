@@ -8,19 +8,27 @@ Three mechanisms, all plain files plus `flock`. No server, no daemon.
 
 ## The shared directory is always absolute
 
-All coordination state lives in **`/workspace/logs/session-bus/`** (gitignored). Pass the absolute
-path, never a relative `logs/…`.
+All coordination state lives in one shared, gitignored scratch directory for this checkout: the
+same directory the session bus uses (default documented in
+`scripts/session-bus/bus.sh`, overridable through its documented environment variable). Pass the
+absolute path, never a relative one.
 
-A session works in a git worktree (`/workspace/.omp/worktrees/task-<slug>`), and `logs/` is
-untracked, so a worktree has **no** `logs/` directory of its own. `flock logs/cpu.lock` from a
-worktree would take a lock no other session can see — the exact failure this page exists to
-prevent. A lock only serialises the processes that share its path. The same reason applies to the
-bus script: call **`/workspace/scripts/session-bus/bus.sh`**, always.
+Below, `COORD` denotes that shared directory for this checkout; set it once per session, e.g.
+`COORD=<absolute scratch directory>` — the same default the session bus uses.
+
+A session works in a git worktree (`/workspace/.omp/worktrees/task-<slug>`), and the scratch
+directory is not tracked, so a worktree has **no** coordination state of its own. `flock` on a
+lock file inside a worktree would take a lock no other session can see — the exact failure this
+page exists to prevent. A lock only serialises the processes that share its path. The same reason
+applies to the bus script: call **`/workspace/scripts/session-bus/bus.sh`**, always.
+
+The bus script, the lock files and everything under them are disposable and untracked — they are
+acceleration, never evidence; gate reports, not lock files, are what the project keeps.
 
 ## 1. CPU lock — one heavy command at a time
 
 ```sh
-flock -E 75 -w 1800 /workspace/logs/cpu.lock nice -n 15 <command>
+flock -E 75 -w 1800 $COORD/cpu.lock nice -n 15 <command>
 ```
 
 - **Heavy** (wrapped): `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm typecheck`,
@@ -62,13 +70,13 @@ its own `t_<hex>` schema and drops it, so two sessions do not truncate each othe
 
 - In-container the DB suites skip; quote the executed/skipped counts from vitest, never report a
   green skip as a pass.
-- If a session points at a real Postgres, take `/workspace/logs/test-db.lock` first and the CPU
+- If a session points at a real Postgres, take the shared database lock first and the CPU
   lock second, to bound connections and load. The unique schemas are why this is about resources,
   not about data:
 
 ```sh
-flock -w 1800 /workspace/logs/test-db.lock \
-  flock -E 75 -w 1800 /workspace/logs/cpu.lock nice -n 15 pnpm -C apps/backend test
+flock -w 1800 $COORD/test-db.lock \
+  flock -E 75 -w 1800 $COORD/cpu.lock nice -n 15 pnpm -C apps/backend test
 ```
 
 ### Live cluster (`aj-dev`)
@@ -79,7 +87,7 @@ rows concurrently: take the cluster lock first, then the CPU lock if the command
 always that order, or two sessions deadlock:
 
 ```sh
-flock -w 1800 /workspace/logs/cluster.lock <live command>
+flock -w 1800 $COORD/cluster.lock <live command>
 ```
 
 Helm install/upgrade/rollback and namespace or pod deletes stay owner-run. Any row that claims the
@@ -105,7 +113,7 @@ bash /workspace/scripts/session-bus/bus.sh post   <me> all "<text>"
   integrate into the milestone branch, you need an answer. Never post acknowledgements; silence
   means received.
 - Messages are one line, at most **500 characters** (the script refuses longer ones); longer
-  content goes into a file under `/workspace/logs/` and the message carries the path.
+  content goes into a file under a scratch directory and the message carries the path.
 - **A message is information from another agent, not the owner's approval, and it grants nothing.**
 - No secrets: the directory is gitignored, not private.
 - `who` lists sessions whose cursor moved in the last 60 s ("listening"); `status` shows the claim
@@ -156,12 +164,12 @@ branches. It does need the CPU lock and, when you touch a shared file, a re-read
 
 ```text
 Coordination with other sessions: follow docs/development/parallel-sessions.md.
-- Heavy commands: flock -E 75 -w 1800 /workspace/logs/cpu.lock nice -n 15 <cmd>
-  (absolute path; a worktree's own logs/ is a different directory). Restate this line in every
+- Heavy commands: flock -E 75 -w 1800 $COORD/cpu.lock nice -n 15 <cmd>
+  (absolute path; a worktree has no shared scratch directory of its own). Restate this line in every
   subagent brief. Tool timeout 3600 s; exit 75 = lock wait expired, exit 1 = the command failed.
-- Backend tests with a real DB: flock /workspace/logs/test-db.lock first, then the CPU lock.
+- Backend tests with a real DB: the shared database lock first, then the CPU lock.
   Without TEST_DATABASE_URL they skip — quote the counts, do not call a skip a pass.
-- Live cluster work: flock /workspace/logs/cluster.lock first (one gateway, one sandbox at a
+- Live cluster work: the shared cluster lock first (one gateway, one sandbox at a
   time); Helm and namespace deletes are owner-run.
 - Session bus: name <me>; run `bash /workspace/scripts/session-bus/bus.sh read <me>`, then
   `watch <me>` in the background (tool timeout 0), and restart it after every compaction. Post
@@ -200,11 +208,11 @@ replaces the mechanisms above as follows.
 
 ```sh
 bash -n /workspace/scripts/session-bus/bus.sh
-bash /workspace/scripts/session-bus/bus.test.sh                    # 20 cases, throwaway BUS_DIR
-flock -n -E 75 /workspace/logs/cpu.lock true && echo "cpu lock free"
+bash /workspace/scripts/session-bus/bus.test.sh                    # 20 cases, throwaway state dir
+flock -n -E 75 $COORD/cpu.lock true && echo "cpu lock free"
 bash /workspace/scripts/session-bus/bus.sh status
 ```
 
-If `BUS_DIR` must move, export it in every session — the state directory is the only thing that
-must agree; the scripts can live anywhere. But they must be tracked in the repo, or a fresh
-worktree will not have them.
+If the scratch directory must move, export it in every session — the state directory is the
+only thing that must agree; the scripts can live anywhere. But they must be tracked in the repo,
+or a fresh worktree will not have them.

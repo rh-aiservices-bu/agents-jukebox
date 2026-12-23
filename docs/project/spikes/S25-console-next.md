@@ -575,7 +575,7 @@ Run on `aj-dev` against the implemented frontend, served on the console
 Route at `/next/`, image `sha256:d6827b10…c5b87` built from `dev`. Agents:
 `b-522-live` (hmbox 0.19.0-38, chat + files) and `b-m33-firsttask` (ocbox
 1.19.3-21, terminal). Evidence tables and screenshots in the issue's closure
-comment and `logs/522-next/`; no message text, file name or credential is
+comment and a gitignored scratch dir; no message text, file name or credential is
 reproduced here.
 
 | Row | Result |
@@ -745,7 +745,7 @@ The invariants the issue names still hold:
   authorization gate (invariant 8).
 - **7 (no direct pushes):** the work stays on `spike/console-next` and
   reaches `dev` only through a PR with permission.
-- **9 (no content in logs/storage/URLs):** the settings key holds four
+- **9 (no content in logs, storage or URLs):** the settings key holds four
   enum values; no message text, file name or session title is stored,
   logged or put in a URL; the shared stream client drops malformed
   frames silently; the nginx log omits query strings; the static image

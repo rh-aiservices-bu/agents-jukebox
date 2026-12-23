@@ -7,9 +7,9 @@
 # run standalone.
 #
 # Secret rules (ADR-014): nothing in here ever echoes a secret value,
-# passes one through argv, or writes one outside the two gitignored
-# logs/ paths this file defines (params file path is NOT secret; the
-# test-user password paths are).
+# passes one through argv, or writes one outside the gitignored scratch
+# area this file defines under <repo>/.dev-install/ (params file path is
+# NOT secret; the test-user password paths are).
 
 log() {
   printf '%s\n' "$*" >&2
@@ -54,7 +54,7 @@ repo_root() {
 }
 
 # Refuses (dies) unless the given path is covered by .gitignore. Call this
-# before writing any file under logs/ — fails closed if the convention
+# before writing any generated file — fails closed if the convention
 # drifts out from under the script.
 require_gitignored() {
   local path="$1"
@@ -62,37 +62,45 @@ require_gitignored() {
     die "refusing to write $path: not gitignored (see .gitignore)"
 }
 
-# Default params file: <repo>/logs/dev-install/<ns>.env (gitignored; NOT
-# secret — it holds no credentials by design, but it lives next to the
-# generated values files for one install-local scratch area).
-params_file_path() {
-  local ns="$1"
-  printf '%s/logs/dev-install/%s.env' "$(repo_root)" "$ns"
+# Repo-root scratch area for everything the recipe generates: params,
+# Helm values and the download cache. `.dev-install/` is gitignored and
+# is never tracked; it holds no credential. Local dev-server output may live
+# under the repo's untracked logs/ directory;
+# that is the only sanctioned use of it.
+dev_install_root() {
+  printf '%s/.dev-install' "$(repo_root)"
 }
 
-# Generated test-user password: <repo>/logs/credentials/dev-install/<ns>-test-user.password
-# (gitignored via /logs/credentials; dir 0700, file 0600, value never printed).
+# Default params file: <repo>/.dev-install/<ns>.env (gitignored; NOT
+# secret — it holds no credentials by design).
+params_file_path() {
+  local ns="$1"
+  printf '%s/.dev-install/%s.env' "$(repo_root)" "$ns"
+}
+
+# Generated test-user password: <repo>/.dev-install/credentials/<ns>-test-user.password
+# (gitignored via /.dev-install/; dir 0700, file 0600, value never printed).
 test_user_password_path() {
   local ns="$1"
-  printf '%s/logs/credentials/dev-install/%s-test-user.password' "$(repo_root)" "$ns"
+  printf '%s/.dev-install/credentials/%s-test-user.password' "$(repo_root)" "$ns"
 }
 
 # Generated non-admin test-user password (#147):
-# <repo>/logs/credentials/dev-install/<ns>-test-user-<username>.password
+# <repo>/.dev-install/credentials/<ns>-test-user-<username>.password
 # — same gitignore/perms/never-printed rules as test_user_password_path,
 # keyed on username too since TEST_USERS_NONADMIN can hold several.
 nonadmin_test_user_password_path() {
   local ns="$1" username="$2"
-  printf '%s/logs/credentials/dev-install/%s-test-user-%s.password' "$(repo_root)" "$ns" "$username"
+  printf '%s/.dev-install/credentials/%s-test-user-%s.password' "$(repo_root)" "$ns" "$username"
 }
 
-# Generated Helm values files live under <repo>/logs/dev-install/.
+# Generated Helm values files live under <repo>/.dev-install/.
 values_file_path() {
   local name="$1"
-  printf '%s/logs/dev-install/%s' "$(repo_root)" "$name"
+  printf '%s/.dev-install/%s' "$(repo_root)" "$name"
 }
 
-# Writes stdin to a generated (non-secret) file under logs/dev-install/,
+# Writes stdin to a generated (non-secret) file under .dev-install/,
 # after verifying it is gitignored. Overwrites any previous content.
 write_values_file() {
   local path="$1"
@@ -529,7 +537,7 @@ readonly SANDBOX_SHA256="b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc740
 
 # --- cache / scratch (download cache only — never secret material) ---------
 
-# Under logs/dev-install/cache/, not $HOME/.cache (review finding N2):
+# Under <repo>/.dev-install/cache/, not $HOME/.cache (review finding N2):
 # the home directory resets on container restart in this project's dev
 # sandboxes (lessons.md), same reasoning as every other durable path this
 # file defines.
@@ -542,7 +550,7 @@ readonly SANDBOX_SHA256="b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc740
 # actually need a download cache or a scratch dir — not at source time,
 # so `list` and any step that touches neither never pay that cost or
 # that requirement.
-CACHE_DIR="$(repo_root)/logs/dev-install/cache"
+CACHE_DIR="$(dev_install_root)/cache"
 TMPD=""
 
 _ensure_cache_dir() {

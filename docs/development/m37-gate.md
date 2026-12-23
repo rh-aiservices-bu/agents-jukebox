@@ -7,14 +7,14 @@ verifier seat (`GateM37`), never by the implementer.
 
 ## Discipline
 
-- `aj-dev` only. `/workspace/logs/cluster.lock` held around every live
+- `aj-dev` only. The shared cluster lock held around every live
   step and `cluster: held/FREE` posted on the session bus; one sandbox at
   a time; agents carry the `a-v37-` prefix and were deleted with
   `?deleteData=true` at the end (quota returned to 33/34).
 - No secret, token, cookie or message text in this file or the evidence
-  files under `logs/m37/gate/` (the `/term` transcripts mask the echo
+  files under the gate work area (gitignored; the `/term` transcripts mask the echo
   token; session events quote types/timestamps only).
-- Evidence: `logs/m37/gate/<row>/` in the main checkout (uncommitted run
+- Evidence: captured in the gate work area at the time (uncommitted run
   artifacts, quoted below).
 
 ## Preconditions (all verified, 2026-12-08 ~23:36–23:41Z)
@@ -24,7 +24,7 @@ verifier seat (`GateM37`), never by the implementer.
 | Console pod imageID | `quay.io/rh-aiservices-bu/agents-jukebox@sha256:2c42c73f900a188007748dbe6eeaccb8b76da1557961933e3ebdde63b680282f` (pod `…-bpblc`, Deployment tag `dev-3cc0e16`) — equals the digest named by the operator | PASS |
 | `/api/health`, `/api/ready` | `200`, `200` | PASS |
 | `GET /api/harnesses` | six digest-pinned rows; ocbox `1.19.3-41@sha256:95854009…` and hmbox `0.19.0-42@sha256:df8666c7…` — the #505 wrapper pins the brief names | PASS |
-| Egress preflight | `CONNECTED` + `POLICY_LOCAL`, `panics=0`, probe sandbox deleted — evidence `logs/m37/gate/1/` (exec.txt, pod-log.txt, delete.txt), run by the orchestrator seat per the division of labor | PASS |
+| Egress preflight | `CONNECTED` + `POLICY_LOCAL`, `panics=0`, probe sandbox deleted — evidence was the `m37/gate/1/` exec/pod-log/delete captures (notes carry the quoted results), run by the orchestrator seat per the division of labor | PASS |
 
 **Console swap during the gate (disclosed):** at `23:54:50Z` another
 session (b-product) deployed `dev-5bfe3355` (PR #534 merged), replacing

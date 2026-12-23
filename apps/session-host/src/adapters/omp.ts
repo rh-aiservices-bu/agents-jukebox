@@ -1,5 +1,5 @@
 // Oh My Pi adapter (#387, M28 28.1d). The live ACP wire record on ompbox
-// agent 11966f6a (omp 18.12.2, logs/m28/387-wire) shows omp speaking ACP
+// agent 11966f6a (omp 18.12.2, the M28 wire capture (scratch, not committed)) shows omp speaking ACP
 // natively (`omp acp`): `initialize` reports one authMethod, `agent` ("Use
 // existing local credentials") — the sandbox environment already carries the
 // provider keys, so no ACP `authenticate` step is sent. `session/new`

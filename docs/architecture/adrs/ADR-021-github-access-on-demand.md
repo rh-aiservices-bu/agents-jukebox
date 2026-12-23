@@ -8,7 +8,7 @@ as prior art for a bearer shape the console rejects elsewhere),
 invariants 3 (never persist a credential), 4 (nothing unauthenticated
 except the reviewed health/ready/auth paths), 5 (digest-pinned image
 per harness), 6 (secrets are files), 8 (backend-enforced authorization)
-and 9 (no conversation content in logs/audit/DB outside the session
+and 9 (no conversation content in logs, audit or the DB outside the session
 tables) · evidence: spike
 [S26](../../project/spikes/S26-mid-session-github-access.md) (desk
 verdict 2026-12-22, live rows OWED on the stable cluster), spike

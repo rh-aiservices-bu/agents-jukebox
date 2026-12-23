@@ -166,7 +166,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `['/usr/local/bin/ompbox-session']` with `sessionResume: true`; the MaaS
   proxy now serves publisher-form model ids, so omp's discovered `aiand`
   catalog resolves the deployment model and turns complete (wire record
-  `logs/m28/387-wire/`, live rows on the 18.12.2-48 image). The egress
+  the M28 387 wire capture (scratch), live rows on the 18.12.2-48 image). The egress
   allowlist is unchanged (`HARNESS_BINARIES.ompbox` lists `/usr/local/bin/omp`).
 - fix(session-host): a present-but-null `rawOutput.error` is not a tool
   failure, and a harness may declare an initial ACP mode (#386) — qwen
@@ -178,7 +178,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - feat(qcbox): qcbox is chat-declared (#386, M28 28.1c) — Qwen Code 0.29.6
   is its own ACP server (`sessionCommand: ['qwen','--acp']`,
   `sessionResume: true`), the image carries session host `0.1.0-31`, and the
-  catalog row pins `qcbox:0.29.6-46`. Wire record `logs/m28/386-wire/`;
+  catalog row pins `qcbox:0.29.6-46`. Wire record: the M28 386 capture (scratch);
   live rows on the deployed image.
 - feat(ccbox): ccbox is chat-declared (#385, M28 28.1b) — the image carries
   the pinned Claude Code ACP adapter (`@zed-industries/claude-code-acp@0.16.2`
@@ -190,7 +190,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   child to the image CLI: the SDK's bundled `cli.js` yields `system init` and
   then no turn under the MaaS proxy, while the CLI answers in seconds. The
   catalog row declares `['/usr/local/bin/claude-code-acp']` with
-  `sessionResume: true`; the wire record is `logs/m28/385-wire2/`. The egress
+  `sessionResume: true`; the wire record is the M28 385 capture (scratch). The egress
   binaries are unchanged: the TLS client is the CLI, already listed.
 - feat(qcbox): the qcbox image carries Qwen Code 0.29.6 (ACP-capable) and
   the shared digest-pinned session host plus the entry-16 main wrapper
@@ -221,7 +221,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   'chat']`, the `cxbox-session` wrapper as the session command and
   `sessionResume: true`. The wire record (permission `approved`/`allow_once`,
   `end_turn`/`cancelled`, `session/load` → modes/configOptions) is
-  `logs/m28/384-wire2/`; live rows follow the deployed image.
+  the M28 384 wire capture (scratch); live rows follow the deployed image.
 - feat(cxbox): the session host supports a per-harness ACP `authenticate`
   step (#384, M28 28.1a) — after `initialize` and before any `session/new`
   the host sends the method the adapter declares and fails the open like an

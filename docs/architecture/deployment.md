@@ -1647,7 +1647,7 @@ policy, the supervisor's own
 `auxv` panics. Upstream PR #6076 dropped `rustix` from
 `openshell-binary-identity` and resolves clock ticks via
 `libc::sysconf(_SC_CLK_TCK)` with the `USER_HZ` fallback. Evidence:
-`logs/spike-283/fix-release/`. The dev cluster moved to 0.1.11 on
+the spike-283 fix-release evidence. The dev cluster moved to 0.1.11 on
 2026-12-01 (chart pin + tgz sha256 + `@ai-openshell/sdk` in
 `infra/dev-install`, owner-run Helm); the preflight below stays the gate
 for any live row that claims network works.
@@ -2098,7 +2098,7 @@ use. Do not set a custom `PUBLIC_URL` host — the Route would not serve it.
    Secret in `KEYCLOAK_NAMESPACE` and a `KEYCLOAK_URL` reachable from the
    shell and from the cluster.
 2. Copy `infra/dev-install/params.stable.env.example` to
-   `logs/dev-install/<NS>.env`, fill the values, and pin `CONSOLE_DIGEST`
+   `params.<NS>.env` (or any path you keep locally), fill the values, and pin `CONSOLE_DIGEST`
    to the release tag's console image digest (0.10.1, #610 — 0.10.0 is not
    eligible because it lacks #581).
 3. `stable-commands.sh -p <file>` prints the ordered `install.sh`
@@ -2135,8 +2135,10 @@ see `docs/operations/stable-live-rows.md` for the full #613 ledger):
    sandbox egress preflight (`§ Sandbox egress`) — a `connect()` failure
    invalidates the row.
 3. Run `scripts/smoke-check.sh` against the stable console (`CONSOLE_URL`,
-   `KEYCLOAK_URL`, `TEST_PASSWORD` from `logs/credentials/dev-install/`);
-   it must pass 11/11.
+   `KEYCLOAK_URL`, `TEST_PASSWORD` read from the dev-install recipe's
+   generated gitignored 0600 test-user password files — see the recipe's
+   README and `params.env.example` for their naming and rotation); it must
+   pass 11/11.
 
 ## Upgrading from a 0.3.x install
 
@@ -2343,7 +2345,7 @@ backend's own ops CLI (`apps/backend/src/ops/`, #118), run inside the
 console pod exactly as `install.sh` runs it:
 
 ```sh
-./infra/dev-install/install.sh -p logs/dev-install/<ns>.env profiles
+./infra/dev-install/install.sh -p <params> profiles
 ```
 
 or, equivalently, `oc -n "$NS" exec -i deploy/agents-jukebox-console -c
@@ -2738,7 +2740,7 @@ cd /workspace && KUBECONFIG=/workspace/.kubeconfig bash -c '
 set -euo pipefail
 source infra/dev-install/lib/common.sh
 source infra/dev-install/lib/keycloak.sh
-load_params logs/dev-install/<ns>.env
+load_params <params>
 kc_token
 cid=$(kc_api GET "/clients?clientId=agents-jukebox-console" | jq -r ".[0].id")
 kc_api GET "/clients/$cid/protocol-mappers/models" |

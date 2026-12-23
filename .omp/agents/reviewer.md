@@ -44,7 +44,7 @@ You are one of several independent seats; the writer never reviews and the revie
 Verdict: PASS (no high/medium) | FINDINGS (n high, m medium)
 ```
 
-Write the full report to the path the brief names (default `review-<id>-<dimension>-r<R>.md` in your report scratchpad; never `logs/` or the worktree) with the `write` tool; the file is input to the fixer and acceptance agents. Your final message is one line, the verdict and the report path; before it, as your last action, send this summary through peer messaging (`write agent://all`) when messaging is enabled:
+Write the full report to the path the brief names (default `review-<id>-<dimension>-r<R>.md` in your report scratchpad; never the logs scratch directory or the worktree) with the `write` tool; the file is input to the fixer and acceptance agents. Your final message is one line, the verdict and the report path; before it, as your last action, send this summary through peer messaging (`write agent://all`) when messaging is enabled:
 
 ```text
 Review — <id> — <dimension> — Verdict: PASS | FINDINGS

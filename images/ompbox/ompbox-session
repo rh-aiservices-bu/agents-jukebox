@@ -2,7 +2,7 @@
 # images/ompbox/ompbox-session — the catalog session command (#387, M28 28.1d).
 #
 # `omp acp` alone selects no model and answers `end_turn` with no frames
-# (wire record, logs/m28/387-wire/README.md): the model flag is REQUIRED.
+# (see docs/project/spikes/S19-acp-session-host.md): the model flag is REQUIRED.
 # The catalog session command cannot expand an env var, so this wrapper
 # expands JUKEBOX_LLM_MODEL into the same `aiand/<model>` form the terminal
 # shim passes (apps/backend/src/term/bootstrap.ts, #70), and `--allow-home`

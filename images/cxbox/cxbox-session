@@ -3,7 +3,7 @@
 #
 # The agent volume mount at /sandbox/home hides anything baked into the
 # image, and codex-acp needs $HOME/.codex/config.toml to reach the MaaS
-# provider (live ACP wire record, logs/m28/384-wire2). This wrapper writes
+# provider (live ACP wire capture; see S19). This wrapper writes
 # the same references-only wiring the codex() term shim passes as `-c` flags
 # — but only on first start, so a user or agent edit survives every restart
 # (hmbox-init precedent). It NEVER writes a credential value: `env_key`

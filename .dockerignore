@@ -1,8 +1,10 @@
 **/node_modules
+logs
+.dev-install
+.session-bus
 **/dist
 **/.turbo
 **/*.tsbuildinfo
-logs
 .omp
 .git
 # Secret-bearing files. Intent: secret material must never enter the builder

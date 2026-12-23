@@ -9,7 +9,7 @@
 |---|---|---|---|
 | 509/S23-E/F | **Before the first agent:** cold image pull, pre-pull DaemonSet (#509), spike S23 cold rows E+F | OWED — needs nodes that have never pulled the images; run once on the fresh stable cluster, before any other agent | — |
 | 401 | Agent volumes on single-attach storage, for each binding mode the stable cluster offers (#401) | OWED — needs the stable namespace with its real storage classes; verify with `oc get storageclass` + a create/start that reaches Bound | — |
-| 271 | Two console replicas (`replicaCount: 2`; `logs/m28/runbook-two-replica.md`) | OWED — needs the stable console at `replicaCount: 2` and a browser row | — |
+| 271 | Two console replicas (`replicaCount: 2`; runbook two-replica row) | OWED — needs the stable console at `replicaCount: 2` and a browser row | — |
 | 514/M27-6 | Save points pushed to a real Git remote with a real token (M27 gate row 6) | OWED — needs the stable console and a reachable Git remote | — |
 | 388 | Usage counts compared with the provider's own dashboard (#388) | OWED — needs at least one completed chat turn on the stable instance and the provider's usage export | — |
 | 387/M27-9 | An ompbox terminal (M27 gate row 9, #387) | OWED — needs the stable instance and a started ompbox agent | — |

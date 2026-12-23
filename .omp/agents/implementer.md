@@ -29,7 +29,7 @@ You turn a construction plan into a diff. The orchestrator's prompt gives you th
 
 Files changed (with a one-line purpose each); self-check commands run with their results quoted; every deviation from the Blueprint with its reason; anything not implemented and why. Lead with the outcome. If you stopped on a contradiction, the report is the contradiction: what the Blueprint says, what the code is, `file:line`. End it with `Verdict: DONE | STOP | PARTIAL`.
 
-Write this full report to the path the brief names (default `build-<id>.md`, or `fix-<id>-r<R>.md` for a fix round, in your report scratchpad, `<id>` being the issue number or the task id the brief names; never `logs/` or the worktree); it is input to the reviewer and acceptance agents. End your output with this summary (the parent receives it as your final result; when peer messaging is enabled, also send it to `agent://all`):
+Write this full report to the path the brief names (default `build-<id>.md`, or `fix-<id>-r<R>.md` for a fix round, in your report scratchpad, `<id>` being the issue number or the task id the brief names; never the logs scratch directory or the worktree); it is input to the reviewer and acceptance agents. End your output with this summary (the parent receives it as your final result; when peer messaging is enabled, also send it to `agent://all`):
 
 ```text
 Build — <id> — Verdict: DONE | STOP (<file:line> vs <file:line>) | PARTIAL

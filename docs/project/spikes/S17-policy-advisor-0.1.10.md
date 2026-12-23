@@ -42,7 +42,7 @@ the 0.1.10 source and chart, then drive the pinned live gateway with a
 **bare `openshell sandbox create`** (bypassing the console's composed
 policy) so that any console-policy contribution is excluded.
 
-Evidence files: `logs/spike-283/out/00-…06-*.txt` (gitignored).
+Evidence files: the probe transcript files (`00-…06-*.txt`, gitignored when taken).
 
 ## Findings
 
@@ -57,7 +57,7 @@ Evidence files: `logs/spike-283/out/00-…06-*.txt` (gitignored).
   no `settings` field in the rendered `gateway.toml`, read live from the
   `openshell-config` ConfigMap). So the scratch-namespace chart experiment
   in the original plan has nothing to vary — **not run**, with the exact
-  commands left in `logs/spike-283/scratch-ns.sh` should a future tag add a
+  commands left in the spike scratch area should a future tag add a
   key.
 - **The guide is installed only on a false→true transition, into the
   supervisor's own filesystem.** `install_static_skills()`

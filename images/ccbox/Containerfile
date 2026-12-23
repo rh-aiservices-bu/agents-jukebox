@@ -27,7 +27,7 @@
 # installs no config wrapper. `CLAUDE_CODE_EXECUTABLE` points the adapter's
 # Agent SDK at the image CLI (below): the SDK's own bundled `cli.js` yields
 # only `system init` and then no turn under the MaaS proxy, while the image
-# CLI answers the same proxy — the wire record is logs/m28/385-wire2. The
+# CLI answers the same proxy — see docs/project/spikes/S19-acp-session-host.md. The
 # session host is copied from the digest-pinned #352 OCI image; the pin is
 # images/ocbox/session-host.pin (shared by every chat carrier) and the build
 # verifies its published SHA-256.
@@ -97,7 +97,7 @@ RUN set -e; \
 # permission (`allow_always`/`allow`/`reject` kinds), tool frames, client
 # `fs/write_text_file`, `end_turn` and `cancelled` — on the same sandbox
 # policy; the TLS client is /usr/local/bin/claude, already in
-# HARNESS_BINARIES. Wire record: logs/m28/385-wire2.
+# HARNESS_BINARIES. See docs/project/spikes/S19-acp-session-host.md.
 ENV CLAUDE_CODE_EXECUTABLE=/usr/local/bin/claude
 
 # Session host (D-G): copied from the digest-pinned #352 OCI image, never

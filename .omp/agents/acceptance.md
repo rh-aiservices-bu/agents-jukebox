@@ -46,7 +46,7 @@ Judge the reports for substance, not tone. Findings must engage the diff with `f
 Verdict: ACCEPTED | NOT ACCEPTED (gate <1|2>: <reason>)
 ```
 
-Write the full report to the path the brief names (default `accept-<id>.md` in your report scratchpad; never `logs/` or the worktree) with the `write` tool. Your final message is one line, the verdict and the report path; before it, as your last action, send this summary through peer messaging (`write agent://all`) when messaging is enabled:
+Write the full report to the path the brief names (default `accept-<id>.md` in your report scratchpad; never the logs scratch directory or the worktree) with the `write` tool. Your final message is one line, the verdict and the report path; before it, as your last action, send this summary through peer messaging (`write agent://all`) when messaging is enabled:
 
 ```text
 Acceptance — <id> @ <sha> — Verdict: ACCEPTED | NOT ACCEPTED (gate n: reason)

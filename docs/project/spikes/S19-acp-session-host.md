@@ -78,7 +78,7 @@ redefining the assumption.
 Environment, all live on the dev cluster:
 
 - Gateway `aj-dev`, OpenShell chart 0.1.11, CLI 0.1.11 from the release
-  tarball (`/workspace/logs/m22/checksums.txt` pins its SHA-256). One
+  tarball (the spike scratch `checksums.txt` pins its SHA-256). One
   console-created ocbox sandbox, `agent-e12a5a4152ee4`, created
   2026-12-04 13:44 UTC, image `quay.io/guimou/ocbox:1.19.3-1`, with the
   MaaS provider `m8-ocbox-opencode-maas` attached. The sandbox is
@@ -148,7 +148,7 @@ Steps:
     be continued from the terminal (`opencode --session <id>` /
     `opencode run --session <id>` on the same state).
 13. Single executable, outside the sandbox with Node 26.14.0 from
-    `/workspace/logs/m22/node26/`: a tiny TypeScript/JS program that
+    the spike scratch `node26/`: a tiny TypeScript/JS program that
     imports a JSON module, packed with Node's SEA
     (`--experimental-sea-config` plus `postject` into a copy of the
     node binary); if that is impractical, esbuild bundle + SEA. Record
@@ -196,8 +196,8 @@ configured in the image and is never printed.
 
 All times UTC, 2026-12-04. Raw frames are in
 `/sandbox/home/acp-probe/frames-<scenario>.ndjson` in the sandbox and
-were copied to `/workspace/logs/m22/s19-frames/` (gitignored). The
-throwaway client is `/workspace/logs/m22/acp-client.mjs`; it is not
+were copied into the spike scratch frames/ area (gitignored). The
+throwaway client is the spike scratch `acp-client.mjs`; it is not
 product code and is not merged.
 
 ### Entry point, model path and egress
@@ -624,8 +624,8 @@ not a harness limitation.
 
 ### Single executable on Node 26
 
-Environment: `/workspace/logs/m22/node26/bin/node` = v26.14.0,
-`npm` 11.21.3; experiment in `/workspace/logs/m22/sea` (throwaway).
+Environment: the spike scratch `node26/bin/node` = v26.14.0,
+`npm` 11.21.3; experiment in the throwaway spike scratch dir.
 
 Program: `hello.ts`, which imports `data.json` with an import
 attribute and prints typed values.
@@ -758,10 +758,10 @@ deletes in an unattended run):
 - `/sandbox/home/.local/share/opencode/opencode.db` (+ `-wal`/`-shm`) —
   the session store; must survive until case (b) is done.
 
-Host artefacts (gitignored, never committed): `/workspace/logs/m22/acp-client.mjs`,
-`/workspace/logs/m22/s19-frames/` (frame copies), `/workspace/logs/m22/sea/`
+Host artefacts (gitignored, never committed): the spike scratch `acp-client.mjs`,
+the spike scratch `s19-frames/` (frame copies), `sea/`
 (Node 26 experiment, `node_modules`, built executables),
-`/workspace/logs/m22-s19.log`. The throwaway client is not product code
+the spike scratch `m22-s19.log`. The throwaway client is not product code
 and no branch carries it.
 
 No secret was written to a file by this spike. The CLI's OIDC token

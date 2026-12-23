@@ -306,11 +306,11 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   API (create/start/stop/delete need an `Origin` header matching
   `AUTH_PUBLIC_URL`), then `/term` over a WebSocket. Test users
   `console-user` (admin), `console-user2`, `console-user3`; passwords in
-  `logs/credentials/dev-install/`, read into a variable, never printed.
+  the dev-install recipe's gitignored credentials landing area (the recipe prints the path at install time), read into a variable, never printed.
   One sandbox at a time; no deletes in unattended runs.
 - **Helm deploys are run by the user.** The verifier prepares the exact
-  command as a script and holds; the user runs it (`logs/deploy-<N>/`
-  holds the scripts and the captured values). Capture values with
+  command as a script and holds; the user runs it (the temporary deploy
+  scratch directory holds the scripts and the captured values). Capture values with
   `helm get values` first and apply them with `-f` plus `--reset-values`,
   never `--reuse-values` (`lessons.md`). The user works in tmux, so give
   one command, not a multi-line paste.

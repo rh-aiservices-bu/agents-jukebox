@@ -44,7 +44,7 @@ You decide whether the evidence supports "done". The orchestrator's prompt names
 Verdict: PASS | FAIL (<which gate>)
 ```
 
-Write the full report to the path the brief names (default `verify-<id>.md` in your report scratchpad; never `logs/` or the worktree) with the `write` tool. It is sanitized exactly like a message: the orchestrator may open it, and it is input to the fixer and acceptance agents. Your final message is one line, the verdict and the report path; before it, as your last action, send this summary through peer messaging (`write agent://all`) when messaging is enabled:
+Write the full report to the path the brief names (default `verify-<id>.md` in your report scratchpad; never the logs scratch directory or the worktree) with the `write` tool. It is sanitized exactly like a message: the orchestrator may open it, and it is input to the fixer and acceptance agents. Your final message is one line, the verdict and the report path; before it, as your last action, send this summary through peer messaging (`write agent://all`) when messaging is enabled:
 
 ```text
 Verification — <id> @ <sha> — Verdict: PASS | FAIL (<gate>)

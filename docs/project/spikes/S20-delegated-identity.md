@@ -81,8 +81,8 @@ realm is not touched (ADR-014): the realm template
 the scratch name `agents-jukebox-s20` (`POST /admin/realms`), which gives
 the same realm settings, the three template clients and the two template
 groups. Every cluster-mutating command runs under
-`flock -w 1800 /workspace/logs/cluster.lock`; token exchanges and reads do
-not. Scratch scripts live in `/workspace/logs/m22-s20/` (gitignored, never
+flock on the shared cluster lock; token exchanges and reads do
+not. Scratch scripts lived in a gitignored work area (never
 committed); no token, secret, password or cookie is written to the record,
 and decoded claims are shown with `sub` shortened and the signature
 removed.
@@ -102,7 +102,7 @@ removed.
    `keycloak.sh` does (otherwise Keycloak forces the update-account
    action), add it to `agents-jukebox-users` (so the group path is
    `/agents-jukebox-users`), and set its password from
-   `/workspace/logs/credentials/dev-install/aj-dev-test-user.password`
+   the dev-install-generated test-user password file (its path is printed by the dev-install recipe, and is not durable evidence)
    read with `--rawfile` (never in argv).
 4. **Clients.** In the scratch realm:
    - `record-store-artie` — confidential, authorization code + PKCE S256,
@@ -633,10 +633,10 @@ Artie. Against the current template:
 ```
 
 ```bash
-$ git apply --check /workspace/logs/m22-s20/s20-realm.diff && echo OK
+$ git apply --check <scratch>/s20-realm.diff && echo OK
 OK
 $ cp infra/dev-install/keycloak/realm-agents-jukebox.json /tmp/s20-apply-test.json
-$ patch -s /tmp/s20-apply-test.json < /workspace/logs/m22-s20/s20-realm.diff
+$ patch -s /tmp/s20-apply-test.json < <scratch>/s20-realm.diff
 $ jq -e '(.clients|length)==5 and (.clientScopes|length)==1 and
          ([.clients[]|select(.clientId=="record-store-artie")|.optionalClientScopes[]]
           |index("agents-jukebox-api-audience"))!=null' /tmp/s20-apply-test.json
@@ -737,7 +737,7 @@ curl -sS -X DELETE -H @<(printf 'Authorization: Bearer %s\n' "$KC_TOKEN") \
   https://sso.apps.cluster-98hl9.dyn.redhatworkshops.io/admin/realms/agents-jukebox-s20
 ```
 
-Scratch helpers and token files lived under `/workspace/logs/m22-s20/`
+Scratch helpers and token files lived under a gitignored work area
 (gitignored; never committed). Every token-response file and the temporary
 client-secret file were removed after the run; the helper scripts
 (`oidc_login.py`, `exchange.py`, `claims.py`, `verify.mjs`, `kcenv.sh`) and

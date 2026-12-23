@@ -19,7 +19,7 @@
 # version is in the install spec. The version guard after install is the
 # backstop: a CLI that reports anything but HARNESS_VERSION fails the
 # build. 0.29.6 is the version the ACP wire was recorded on (#386,
-# logs/m28/386-wire): qwen itself is the ACP server (`qwen --acp`), so the
+# spike S19): qwen itself is the ACP server (`qwen --acp`), so the
 # image installs no separate adapter package, and the `--acp` help guard
 # below fails the build if the CLI ever drops the flag. The catalog chat
 # row follows the image build; this change does not declare it.
