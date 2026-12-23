@@ -5,42 +5,22 @@
  * carrying fields outside the composer's shape) — the backend refuses those in
  * every case (invariant 8). Deny is always available.
  */
+import {
+  approveGate,
+  endpointText as endpointsText,
+  refusalReason,
+} from '@agents-jukebox/client-logic/networkRequestView';
 import { useNetworkRequests } from '@agents-jukebox/client-logic/useNetworkRequests';
-import type { NetworkRequest } from '@agents-jukebox/shared';
 import type { ReactElement } from 'react';
-
-const UNNAMED_ENDPOINT = 'an unnamed (IP-scoped) endpoint';
-
-function endpointsText(request: NetworkRequest): string {
-  const endpoints = request.endpoints.map((endpoint) => `${endpoint.host}:${endpoint.port}`);
-  if (endpoints.length === 0 && request.unsupportedHosts.length > 0) {
-    return request.unsupportedHosts
-      .map((host) => (host === '' ? UNNAMED_ENDPOINT : host))
-      .join(', ');
-  }
-  return endpoints.length === 0 ? UNNAMED_ENDPOINT : endpoints.join(', ');
-}
-
-function refusalReason(request: NetworkRequest): string | null {
-  if (request.unsupportedHosts.length > 0) {
-    return `The console cannot put this host in a network policy: ${request.unsupportedHosts
-      .map((host) => (host === '' ? UNNAMED_ENDPOINT : host))
-      .join(', ')}.`;
-  }
-  if (request.unapprovableFields.length > 0) {
-    return `The proposal carries ${request.unapprovableFields.join(', ')} — the console cannot represent them in a network policy.`;
-  }
-  if (request.blockedByPolicy) {
-    return "This host is blocked by the administrator's network policy.";
-  }
-  return null;
-}
+import { useSession } from '../auth/AuthGate';
 
 export interface NetworkRequestsProps {
   agentId: string;
 }
 
 export function NetworkRequests({ agentId }: NetworkRequestsProps): ReactElement {
+  const { user } = useSession();
+  const isAdministrator = user.roles.includes('admin');
   const {
     data,
     loadError,
@@ -87,6 +67,14 @@ export function NetworkRequests({ agentId }: NetworkRequestsProps): ReactElement
       ) : null}
       {requests.map((request) => {
         const reason = refusalReason(request);
+        const gate = approveGate(
+          {
+            blockedByPolicy: request.blockedByPolicy,
+            unsupported: request.unsupportedHosts.length > 0,
+            unapprovableFields: request.unapprovableFields,
+          },
+          isAdministrator,
+        );
         const busy = busyChunkId === request.chunkId || isDeciding;
         return (
           <div className="file-section" key={request.chunkId}>
@@ -109,7 +97,8 @@ export function NetworkRequests({ agentId }: NetworkRequestsProps): ReactElement
               <button
                 type="button"
                 className="btn btn-primary btn-small"
-                disabled={reason !== null || busy}
+                disabled={gate.disabled || busy}
+                title={gate.reason}
                 onClick={() => void approve(request.chunkId)}
               >
                 Approve

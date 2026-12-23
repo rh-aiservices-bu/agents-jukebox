@@ -1,9 +1,9 @@
+import { ADVISOR_APPROVED_NOTE } from '@agents-jukebox/client-logic/networkRequestView';
 import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type { ChatItem } from '@agents-jukebox/client-logic/viewModel';
 import type { NetworkRequest, NetworkRequestsResponse } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ADVISOR_APPROVED_NOTE } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
 import { ME_USER, makeAuthValue, makeNetworkRequest } from '../test/fixtures';
 import { MessageList, RESTART_NOTICE } from './MessageList';

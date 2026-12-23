@@ -26,6 +26,7 @@
  * by an admin.
  */
 
+import { endpointText, unsupportedText } from '@agents-jukebox/client-logic/networkRequestView';
 import { useNetworkRequests } from '@agents-jukebox/client-logic/useNetworkRequests';
 import {
   NETWORK_REQUEST_REASON_MAX_LENGTH,
@@ -56,12 +57,7 @@ import {
   Timestamp,
 } from '@patternfly/react-core';
 import { useState } from 'react';
-import {
-  ApproveAction,
-  endpointText,
-  NetworkDecisionNote,
-  unsupportedText,
-} from './networkRequestView';
+import { ApproveAction, NetworkDecisionNote } from './networkRequestView';
 
 // `admin` is the session's admin flag (`AuthContext.isAdmin`, forwarded by
 // `AgentPage` → `AgentConfigTab`) — never the projected `agent.role`, which

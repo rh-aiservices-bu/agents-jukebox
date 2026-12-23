@@ -5,6 +5,7 @@ import { Route, Routes } from 'react-router';
 import { NewAgentDialog } from './agents/NewAgentDialog';
 import { AuthGate } from './auth/AuthGate';
 import { Shell } from './components/Shell';
+import { Approvals } from './pages/Approvals';
 import { Home } from './pages/Home';
 import { NotFound } from './pages/NotFound';
 import { Workspace } from './pages/Workspace';
@@ -16,6 +17,7 @@ export function App(): ReactElement {
       <Shell onNewAgent={() => setNewAgentOpen(true)}>
         <Routes>
           <Route path="/" element={<Home onNewAgent={() => setNewAgentOpen(true)} />} />
+          <Route path="/approvals" element={<Approvals />} />
           <Route path="/agents/:agentId" element={<Workspace />} />
           <Route path="/agents/:agentId/chat" element={<Workspace />} />
           <Route path="/agents/:agentId/terminal" element={<Workspace />} />

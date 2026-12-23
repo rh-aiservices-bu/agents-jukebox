@@ -370,12 +370,8 @@ export const AGENT_NOT_RUNNING_MESSAGE = 'The agent is not running.';
 export const CREDENTIAL_NAME_TAKEN_MESSAGE =
   'A credential with this name already exists for this agent.';
 // #92 — the shared registries (the create modal's volume picker and the
-// Configuration tab's attach surface). Server copy only, never a submitted
-// value (invariant 3).
-export const SHARED_PROVIDER_MISMATCH_MESSAGE =
-  'This shared provider is not available for this agent\u2019s harness.';
-export const SHARED_PROVIDER_GONE_MESSAGE =
-  'This shared provider is no longer registered. Pick another.';
+// Configuration tab's attach surface). Never a submitted value (invariant 3).
+// The per-attach refusal mapping lives in `sharedProviderErrors.ts`.
 export const SHARED_VOLUME_GONE_MESSAGE =
   'The selected shared volume is no longer registered. Pick another.';
 

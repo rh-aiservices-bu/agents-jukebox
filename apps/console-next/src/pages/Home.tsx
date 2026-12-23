@@ -4,6 +4,7 @@
  * workspace or a session.
  */
 import { getQuotas } from '@agents-jukebox/client-logic/agentApi';
+import { totalPendingApprovals } from '@agents-jukebox/client-logic/approvals';
 import type { AgentSummary, QuotasUsage } from '@agents-jukebox/shared';
 import { type ReactElement, useEffect, useState } from 'react';
 import { Link } from 'react-router';
@@ -83,7 +84,7 @@ export function Home({ onNewAgent }: HomeProps): ReactElement {
 
   const mine = agents.filter((agent) => agent.role === 'owner');
   const shared = agents.filter((agent) => agent.role !== 'owner');
-  const approvals = agents.reduce((sum, agent) => sum + (agent.pendingNetworkRequests ?? 0), 0);
+  const approvals = totalPendingApprovals(agents);
 
   const recent = agents
     .filter((agent) => !contentDenied(agent))
@@ -133,13 +134,16 @@ export function Home({ onNewAgent }: HomeProps): ReactElement {
           : `${quota.ownedAgents} of ${quota.maxAgentsPerUser === 0 ? 'unlimited' : quota.maxAgentsPerUser} agents · ${quota.runningAgents} running of ${quota.maxRunningAgentsPerUser === 0 ? 'unlimited' : quota.maxRunningAgentsPerUser}`}
       </div>
 
-      <h2 id="approvals" style={{ marginTop: 20 }}>
-        Pending approvals
-      </h2>
+      <h2 style={{ marginTop: 20 }}>Pending approvals</h2>
       <p className="muted">
-        {approvals === 0
-          ? 'No pending network requests.'
-          : `${approvals} network request${approvals === 1 ? '' : 's'} waiting for an answer.`}
+        {approvals === 0 ? (
+          'No pending network requests.'
+        ) : (
+          <Link to="/approvals" className="quota-link">
+            {approvals} network request{approvals === 1 ? '' : 's'} waiting for an answer — review
+            them
+          </Link>
+        )}
       </p>
 
       <h2 style={{ marginTop: 20 }}>Recent sessions</h2>

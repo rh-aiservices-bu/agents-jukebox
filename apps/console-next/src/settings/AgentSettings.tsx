@@ -1,8 +1,10 @@
 /**
- * The workspace Settings page (#522): lifecycle and keep-running, the agent's
- * setup status and the pending network requests. Credential entry, sharing,
- * configuration, save points and deletion stay in the classic console (the
- * link). The backend remains the authorization gate (invariant 8).
+ * The workspace Settings page (#522, extended for #654): lifecycle and
+ * keep-running, the agent's setup status, credentials and shared providers,
+ * and the pending network requests. Sharing, configuration, save points and
+ * deletion stay in the classic console (the link). The credentials section is
+ * where M43 adds the GitHub grants list and token removal (#640/#641). The
+ * backend remains the authorization gate (invariant 8).
  */
 import {
   mapLifecycleError,
@@ -15,6 +17,8 @@ import { type ReactElement, useState } from 'react';
 import { SetupPanel } from '../agents/SetupPanel';
 import { useAgentsContext } from '../data/agents';
 import { minutesUntil, statusLabel } from '../lib/format';
+import { AgentCredentialsSection } from './AgentCredentialsSection';
+import { AgentSharedProvidersSection } from './AgentSharedProvidersSection';
 import { NetworkRequests } from './NetworkRequests';
 
 export interface AgentSettingsProps {
@@ -124,12 +128,30 @@ export function AgentSettings({ agent }: AgentSettingsProps): ReactElement {
         </section>
 
         <section className="file-section">
+          <h4>Credentials</h4>
+          <AgentCredentialsSection
+            agentId={agent.id}
+            canManage={canAct}
+            onChanged={() => void refresh()}
+          />
+        </section>
+
+        <section className="file-section">
+          <h4>Shared providers</h4>
+          <AgentSharedProvidersSection
+            agentId={agent.id}
+            canManage={canAct}
+            onChanged={() => void refresh()}
+          />
+        </section>
+
+        <section className="file-section">
           <h4>Pending network requests</h4>
           <NetworkRequests agentId={agent.id} />
         </section>
 
         <p>
-          Sharing, credentials, configuration, save points and deletion stay in the classic console.{' '}
+          Sharing, configuration, save points and deletion stay in the classic console.{' '}
           <a className="btn btn-quiet btn-small" href={`/agents/${encodeURIComponent(agent.id)}`}>
             More settings in the classic console
           </a>

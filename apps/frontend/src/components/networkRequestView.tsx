@@ -1,54 +1,22 @@
 /**
  * Shared presentation for pending network requests (#111, extracted for
- * #360). The Configuration tab's review list and the chat's inline approvals
- * must name endpoints, explain refusals and gate Approve identically, so both
- * read this module: the endpoint/refused-host text and the Approve button
- * with its sibling-ref tooltip. Nothing here decides authorization —
- * `admin` is the session flag (`useAuth().isAdmin`) and the backend refuses
- * on every call (invariant 8).
+ * #360). The endpoint text and the advisor copy live in
+ * `@agents-jukebox/client-logic/networkRequestView`; this module keeps the
+ * PatternFly parts — the post-decision `Alert` and the Approve button with
+ * its sibling-ref tooltip — so the Configuration tab and the chat render
+ * the same "live now" / "recorded but advisory" distinction and the same
+ * disabled states. Nothing here decides authorization: `admin` is the
+ * session flag and the backend refuses on every call (invariant 8).
  */
-import type { NetworkRequest, NetworkRequestDecided } from '@agents-jukebox/shared';
+import {
+  ADVISOR_APPROVED_NOTE,
+  approvedLiveNote,
+  approveGate,
+} from '@agents-jukebox/client-logic/networkRequestView';
+import type { NetworkRequestDecided } from '@agents-jukebox/shared';
 import { Alert, Button, Tooltip } from '@patternfly/react-core';
 import { type ReactElement, useRef } from 'react';
 
-// An endpoint with no host name is proto-legal (an IP-scoped rule) and
-// arrives as '' — name it rather than rendering an empty string.
-export const UNNAMED_ENDPOINT = 'an unnamed (IP-scoped) endpoint';
-
-// One source for the refused-host list: the row's fallback endpoint text,
-// the danger label and its accessible name all read it.
-export function unsupportedText(req: NetworkRequest): string {
-  return req.unsupportedHosts.map((host) => (host === '' ? UNNAMED_ENDPOINT : host)).join(', ');
-}
-
-export function endpointText(req: NetworkRequest): string {
-  // `endpoints` on the wire carries the representable subset only: a chunk
-  // refused wholesale would otherwise render an empty label and the
-  // reviewer could not see what was actually requested.
-  if (req.endpoints.length === 0 && req.unsupportedHosts.length > 0) {
-    return unsupportedText(req);
-  }
-  return req.endpoints.map((e) => `${e.host}:${e.port}`).join(', ');
-}
-
-// The Administration screen's advisory sentence (#393): a proposal sent
-// through the in-sandbox API is recorded but does not take effect yet.
-export const ADVISOR_ADVISORY =
-  'A proposal sent through the in-sandbox API is recorded but does not take effect yet (upstream ai-openshell/openshell#6212). Approving a denial draft is what opens a host.';
-
-// The post-decision note for an advisor approval: the rule merges but the
-// proposed host stays denied (an API proposal carries no requesting binary —
-// docs/architecture/deployment.md § Policy advisor).
-export const ADVISOR_APPROVED_NOTE =
-  'The request was approved and recorded, but it came from the in-sandbox policy advisor and does not take effect: the proposed host stays denied, so the agent still cannot reach it (upstream ai-openshell/openshell#6212). Approving a denial draft is what opens a host.';
-
-// The one post-decision note for the Configuration tab and the chat. A
-// denial approval merges live (S11 Q4): an admin may approve a host the
-// administrator's policy blocks, and the next configuration change or
-// recreate closes it again until the ceiling admits it. An advisor approval
-// never opens the host whether or not the ceiling blocks it, so the two
-// cases must not share copy (`origin` comes from the gateway chunk; the
-// ceiling verdict is independent of it).
 export function NetworkDecisionNote({ note }: { note: NetworkRequestDecided }): ReactElement {
   return (
     <Alert
@@ -57,11 +25,7 @@ export function NetworkDecisionNote({ note }: { note: NetworkRequestDecided }): 
       isLiveRegion
       title={note.origin === 'advisor' ? 'Advisory proposal note' : 'Network policy note'}
     >
-      {note.origin === 'advisor'
-        ? ADVISOR_APPROVED_NOTE
-        : `The request was approved and the rule is live now; the administrator\u2019s policy does not admit ${note.blockedHosts.join(
-            ', ',
-          )}, so the next configuration change or recreate will close them again until the ceiling admits them.`}
+      {note.origin === 'advisor' ? ADVISOR_APPROVED_NOTE : approvedLiveNote(note.blockedHosts)}
     </Alert>
   );
 }
@@ -95,12 +59,9 @@ export function ApproveAction({
   onApprove: (chunkId: string) => Promise<void>;
 }): ReactElement {
   const triggerRef = useRef<HTMLSpanElement>(null);
-  const disabled = unsupported || unapprovableFields.length > 0 || (blocked && !admin);
-  const reason = unsupported
-    ? 'The console cannot put this host in a network policy (for example an IP address), so the request cannot be approved.'
-    : unapprovableFields.length > 0
-      ? `The proposal carries ${unapprovableFields.join(', ')} — the console cannot represent them in a network policy, so the request cannot be approved.`
-      : 'Only an administrator can approve a host blocked by the network policy.';
+  const gate = approveGate({ blockedByPolicy: blocked, unsupported, unapprovableFields }, admin);
+  const disabled = gate.disabled;
+  const reason = gate.reason ?? '';
   const button = (
     <Button
       variant="primary"

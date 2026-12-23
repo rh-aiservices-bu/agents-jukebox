@@ -6,6 +6,7 @@ import {
   NETWORK_REQUEST_UNAPPROVED_MESSAGE,
 } from '@agents-jukebox/client-logic/agentApi';
 import { ApiError } from '@agents-jukebox/client-logic/api';
+import { ADVISOR_APPROVED_NOTE } from '@agents-jukebox/client-logic/networkRequestView';
 import { stubApi } from '@agents-jukebox/client-logic/testing';
 import type {
   NetworkRequest,
@@ -17,7 +18,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeNetworkRequest } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { NetworkRequestsList } from './NetworkRequestsList';
-import { ADVISOR_APPROVED_NOTE } from './networkRequestView';
 
 const AGENT_ID = '11111111-1111-4111-8111-111111111111';
 const LIST_PATH = `/api/agents/${AGENT_ID}/network-requests`;

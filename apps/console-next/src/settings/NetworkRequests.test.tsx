@@ -1,7 +1,7 @@
 import type { NetworkRequest, NetworkRequestsResponse } from '@agents-jukebox/shared';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { renderWithUi } from '../test/renderApp';
+import { renderWithUi, TEST_SESSION } from '../test/renderApp';
 import { NetworkRequests } from './NetworkRequests';
 
 function request(overrides: Partial<NetworkRequest> = {}): NetworkRequest {
@@ -115,7 +115,27 @@ describe('NetworkRequests', () => {
     expect(screen.getByText(/still blocks pypi.org/)).toBeInTheDocument();
   });
 
-  it('disables Approve with the reason for a policy-blocked host', async () => {
+  it('disables Approve for a non-admin on a policy-blocked host, with the reason', async () => {
+    stubApi({
+      'GET /api/agents/a1/network-requests': {
+        status: 200,
+        body: listResponse([request({ blockedByPolicy: true, blockedHosts: ['pypi.org'] })]),
+      },
+    });
+    renderWithUi(<NetworkRequests agentId="a1" />, {
+      session: {
+        ...TEST_SESSION,
+        user: { ...TEST_SESSION.user, roles: [] },
+      },
+    });
+    expect(
+      await screen.findByText(/blocked by the administrator's network policy/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled();
+  });
+
+  it('lets an administrator approve a policy-blocked host', async () => {
     stubApi({
       'GET /api/agents/a1/network-requests': {
         status: 200,
@@ -123,11 +143,8 @@ describe('NetworkRequests', () => {
       },
     });
     renderWithUi(<NetworkRequests agentId="a1" />);
-    expect(
-      await screen.findByText(/blocked by the administrator's network policy/),
-    ).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled();
+    await screen.findByText(/blocked by the administrator's network policy/);
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
   });
 
   it('disables Approve for a host the console cannot compose', async () => {

@@ -5,6 +5,7 @@
  * keyboard and middle-click work.
  */
 
+import { totalPendingApprovals } from '@agents-jukebox/client-logic/approvals';
 import type { AgentSummary } from '@agents-jukebox/shared';
 import type { ReactElement } from 'react';
 import { Link, useLocation } from 'react-router';
@@ -115,7 +116,7 @@ export function Sidebar({ onNewAgent }: SidebarProps): ReactElement {
       : recentSections(agents, byAgent, interfaces);
 
   const currentAgentId = /^\/agents\/([^/]+)/.exec(location.pathname)?.[1];
-  const approvals = agents.reduce((sum, agent) => sum + (agent.pendingNetworkRequests ?? 0), 0);
+  const approvals = totalPendingApprovals(agents);
   const avatar = `var(--aj-avatar-${avatarIndex(session.user.sub, theme.avatar.length)})`;
 
   const isCurrent = (item: NavItem): boolean => {
@@ -217,7 +218,11 @@ export function Sidebar({ onNewAgent }: SidebarProps): ReactElement {
       </nav>
 
       <div className="sidebar-foot">
-        <Link className="nav-item" to={{ pathname: '/', hash: '#approvals' }}>
+        <Link
+          className="nav-item"
+          to="/approvals"
+          aria-current={location.pathname === '/approvals' ? 'page' : undefined}
+        >
           <span className="grow">Approvals</span>
           <span className="count">{approvals}</span>
         </Link>
