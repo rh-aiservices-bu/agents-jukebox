@@ -1182,7 +1182,18 @@ amendment; realm setup in
   `file_frame_stale` (type only) and never closes the channel: one stale
   frame must not take the chat, the terminal session tier and every file
   route down with it. The close line names the last inbound frame type, so a
-  genuine `4410 unexpected_frame` is diagnosable.
+  genuine `4410 unexpected_frame` is diagnosable. #638 (M43) bumps the channel
+  protocol to 3: the host's `hello` may carry `features: ['github-access']` and
+  the host may send `github_access_request` (`repository` names `owner/repo` and
+  nothing else — invariant 9; the agent's identity rides the channel), answered by
+  `github_access_reply` (`pending` while the console polls the installation, then
+  one of `allowed`, `needs_grant`, `not_in_installation`, `app_not_installed`,
+  `waiting_for_org_owner`, `not_possible`). `GITHUB_TOKEN` is the env name the
+  supervisor substitutes into the (never value-carrying) placeholder the
+  image-side helper echoes for git; `JUKEBOX_GITHUB_AUTH` (`app`/`pat`) is the
+  non-secret mode fact the harness hook reads for co-author attribution. A host
+  still at protocol 2 is refused at hello on the existing path (#638 keeps that
+  close working).
 - **Proxied app** — `/apps/:agentId/*` (#113) is outside `/api` and the
   gate's path test, so the encapsulated plugin owns its authorization:
   `authenticate` per request (a document navigation answers 302 to login),
