@@ -7,6 +7,7 @@
 import type {
   PermissionOption,
   SessionEvent,
+  SessionGithubEvent,
   SessionLifecycleEvent,
   SessionMessageEvent,
   SessionPermissionEvent,
@@ -177,6 +178,25 @@ export function permissionEvent(options: PermissionEventOptions): SessionPermiss
       decision: options.decision,
       decidedBy: options.decidedBy,
       decidedByName: options.decidedByName,
+    },
+  };
+}
+
+export interface GithubEventOptions {
+  seq: number;
+  requestId: string;
+  repository: string;
+  state: SessionGithubEvent['payload']['state'];
+}
+
+export function githubEvent(options: GithubEventOptions): SessionGithubEvent {
+  return {
+    ...base(options.seq),
+    type: 'github',
+    payload: {
+      requestId: options.requestId,
+      repository: options.repository,
+      state: options.state,
     },
   };
 }

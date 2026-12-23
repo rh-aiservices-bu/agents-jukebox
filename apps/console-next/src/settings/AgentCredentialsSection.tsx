@@ -8,11 +8,13 @@
  */
 import {
   deleteAgentCredential,
+  deleteAgentGithubGrant,
   listAgentCredentials,
+  listAgentGithubGrants,
   mapCredentialError,
 } from '@agents-jukebox/client-logic/agentApi';
 import { ApiError } from '@agents-jukebox/client-logic/api';
-import type { AgentCredential } from '@agents-jukebox/shared';
+import type { AgentCredential, GithubGrant } from '@agents-jukebox/shared';
 import { type ReactElement, useEffect, useState } from 'react';
 import { CredentialModal, type CredentialModalMode } from './CredentialModal';
 
@@ -27,7 +29,8 @@ export interface AgentCredentialsSectionProps {
 type ModalState =
   | { kind: 'none' }
   | { kind: 'credential'; mode: CredentialModalMode }
-  | { kind: 'confirm'; credential: AgentCredential };
+  | { kind: 'confirm'; credential: AgentCredential }
+  | { kind: 'confirm-grant'; grant: GithubGrant };
 
 export const PROFILE_OUT_OF_DATE_LABEL = 'Profile out of date';
 export const PROFILE_OUT_OF_DATE_TOOLTIP =
@@ -50,6 +53,8 @@ export function AgentCredentialsSection({
   onChanged,
 }: AgentCredentialsSectionProps): ReactElement {
   const [credentials, setCredentials] = useState<AgentCredential[] | undefined>(undefined);
+  const [grants, setGrants] = useState<GithubGrant[] | undefined>(undefined);
+  const [grantError, setGrantError] = useState<string | undefined>(undefined);
   const [listError, setListError] = useState<string | undefined>(undefined);
   const [modal, setModal] = useState<ModalState>({ kind: 'none' });
   const [confirmError, setConfirmError] = useState<string | undefined>(undefined);
@@ -69,6 +74,25 @@ export function AgentCredentialsSection({
       } catch (err) {
         if (!cancelled) {
           setListError(err instanceof ApiError ? err.message : 'Failed to load the credentials.');
+        }
+      }
+      try {
+        const rows = await listAgentGithubGrants(agentId);
+        if (!cancelled) {
+          setGrants(rows);
+          setGrantError(undefined);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          // A deployment without the App shows the section but no grants.
+          if (err instanceof ApiError && err.code === 'github_app_not_configured') {
+            setGrants([]);
+            setGrantError(undefined);
+          } else {
+            setGrantError(
+              err instanceof ApiError ? err.message : 'Failed to load the granted repositories.',
+            );
+          }
         }
       }
     };
@@ -109,6 +133,34 @@ export function AgentCredentialsSection({
     }
   };
 
+  const confirmGrantRemove = async (): Promise<void> => {
+    if (modal.kind !== 'confirm-grant') {
+      return;
+    }
+    const grant = modal.grant;
+    setIsDeleting(true);
+    try {
+      await deleteAgentGithubGrant(agentId, grant.repositoryId);
+      setConfirmError(undefined);
+      setModal({ kind: 'none' });
+      refresh();
+      onChanged?.();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'grant_not_found') {
+        setConfirmError(undefined);
+        setModal({ kind: 'none' });
+        refresh();
+        onChanged?.();
+        return;
+      }
+      setConfirmError(
+        err instanceof ApiError ? err.message : 'Failed to remove the granted repository.',
+      );
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   if (listError !== undefined) {
     return (
       <div className="error-banner" role="alert">
@@ -120,7 +172,7 @@ export function AgentCredentialsSection({
     );
   }
 
-  if (credentials === undefined) {
+  if (credentials === undefined || grants === undefined) {
     return <p className="muted">Loading credentials…</p>;
   }
 
@@ -198,6 +250,47 @@ export function AgentCredentialsSection({
         <p className="muted">Only the agent owner can add or remove credentials.</p>
       )}
 
+      <div className="grant-section">
+        <h5>Granted repositories (GitHub)</h5>
+        {grantError !== undefined ? (
+          <div className="error-banner" role="alert">
+            {grantError}
+          </div>
+        ) : grants.length === 0 ? (
+          <p className="muted">
+            No repositories granted to this agent. A command that asks for one will show a card in
+            the workspace.
+          </p>
+        ) : (
+          <ul className="cred-list" aria-label="Granted repositories">
+            {grants.map((grant) => (
+              <li key={`${grant.installationId}:${grant.repositoryId}`} className="cred-row">
+                <span className="cred-name">
+                  <code className="cred-label">{grant.repositoryFullName}</code>
+                </span>
+                <span className="cred-created muted">
+                  {new Date(grant.createdAt).toLocaleDateString()}
+                </span>
+                {canManage ? (
+                  <span className="cred-actions">
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-small"
+                      onClick={() => {
+                        setConfirmError(undefined);
+                        setModal({ kind: 'confirm-grant', grant });
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
       {modal.kind === 'credential' ? (
         <CredentialModal
           agentId={agentId}
@@ -214,6 +307,44 @@ export function AgentCredentialsSection({
             onChanged?.();
           }}
         />
+      ) : null}
+      {modal.kind === 'confirm-grant' ? (
+        <div className="dialog-backdrop">
+          <div
+            className="dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="remove-grant-title"
+          >
+            <h2 id="remove-grant-title">Remove granted repository?</h2>
+            <p>
+              <code>{modal.grant.repositoryFullName}</code> will no longer be usable by this agent.
+              The waiting command, if any, stays refused until it asks again. It cannot be undone.
+            </p>
+            {confirmError ? (
+              <div className="error-banner" role="alert">
+                {confirmError}
+              </div>
+            ) : null}
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="btn btn-quiet btn-small"
+                onClick={() => setModal({ kind: 'none' })}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-small"
+                disabled={isDeleting}
+                onClick={() => void confirmGrantRemove()}
+              >
+                {isDeleting ? 'Removing…' : 'Remove'}
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
       {modal.kind === 'confirm' ? (
         <div className="dialog-backdrop">

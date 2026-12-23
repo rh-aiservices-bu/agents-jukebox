@@ -20,6 +20,9 @@ import {
   agentApprovedRulesPath,
   agentFilesExportPath,
   agentFilesImportPath,
+  agentGithubAccessRequestsPath,
+  agentGithubGrantRemovePath,
+  agentGithubGrantsPath,
   agentKeepRunningPath,
   agentMemoryRemotePath,
   agentMemoryRemotePushPath,
@@ -35,8 +38,16 @@ import {
   agentUserLookupPath,
   type CreateAgentRequest,
   type CreateCredentialRequest,
+  type CreateGithubGrantRequest,
+  type CreateGithubGrantResponse,
   type EffectivePolicy,
   type FromOfferingRequest,
+  type GithubGrant,
+  type GithubGrantsResponse,
+  type GithubInstallationsResponse,
+  type GithubPendingRequest,
+  type GithubPendingRequestsResponse,
+  githubInstallationsPath,
   type KeepRunningRequest,
   type KeepRunningResponse,
   type KeptVolumeListResponse,
@@ -703,4 +714,60 @@ export function uploadArchive(id: string, dir: string, body: Blob): Promise<Arch
     headers: { 'Content-Type': 'application/octet-stream' },
     body,
   });
+}
+
+// ── #640 — GitHub access on demand (grants, installations, pending requests).
+// Reads are for the card and the settings list; the write is the one-click
+// grant. Never a token, never GitHub's body text (the backend answers with
+// fixed codes; `mapGithubGrantError` names them).
+export function listGithubInstallations(): Promise<GithubInstallationsResponse> {
+  return apiJson<GithubInstallationsResponse>(githubInstallationsPath());
+}
+
+export function listAgentGithubGrants(id: string): Promise<GithubGrant[]> {
+  return apiJson<GithubGrantsResponse>(agentGithubGrantsPath(id)).then((res) => res.grants);
+}
+
+export function createAgentGithubGrant(
+  id: string,
+  req: CreateGithubGrantRequest,
+): Promise<GithubGrant> {
+  return apiJson<CreateGithubGrantResponse>(
+    agentGithubGrantsPath(id),
+    jsonRequest('POST', req),
+  ).then((res) => res.grant);
+}
+
+/** A bare DELETE init (no Content-Type — see `deleteAgentCredential`). The
+ *  answer is `{ removed: true }`; callers refresh rather than trust it. */
+export async function deleteAgentGithubGrant(id: string, repositoryId: string): Promise<void> {
+  await apiFetch(agentGithubGrantRemovePath(id, repositoryId), { method: 'DELETE' });
+}
+
+export function listAgentGithubAccessRequests(id: string): Promise<GithubPendingRequest[]> {
+  return apiJson<GithubPendingRequestsResponse>(agentGithubAccessRequestsPath(id)).then(
+    (res) => res.requests,
+  );
+}
+
+/** Fixed-copy fallbacks. The card renders the mapped text; anything
+ *  unlisted falls through to the backend's fixed copy. */
+export const GITHUB_GRANT_ERROR_COPY: Record<string, string> = {
+  ambiguous_installation:
+    'More than one of your GitHub installations covers that repository. Open the App installation page and grant it there.',
+  unresolved_repository:
+    'This installation covers the repository, but the console does not know its numeric id. Reconnect the installation on the App page, or use a personal access token.',
+  not_in_installation:
+    'That repository is not in the installation. Open the installation page to add it, or use a personal access token.',
+  github_app_not_configured:
+    'This deployment has no GitHub App configured. Ask your administrator, or use a personal access token.',
+  installation_not_found:
+    'No GitHub installation is recorded for your user. Open the installation page first.',
+};
+
+export function mapGithubGrantError(err: unknown): string {
+  if (err instanceof ApiError) {
+    return GITHUB_GRANT_ERROR_COPY[err.code] ?? err.message;
+  }
+  return 'Failed to grant the repository. Try again.';
 }

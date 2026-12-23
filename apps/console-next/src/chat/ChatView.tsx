@@ -34,6 +34,7 @@ import { useNavigate } from 'react-router';
 import remarkGfm from 'remark-gfm';
 import { useAgentsContext } from '../data/agents';
 import { useSessionsContext } from '../data/sessions';
+import { GithubAccessCard } from '../github/GithubAccessCard';
 import { formatClock, initials } from '../lib/format';
 import { sessionTitle } from '../lib/grouping';
 import { Composer } from './Composer';
@@ -221,6 +222,10 @@ export function ChatView(props: ChatViewProps): ReactElement {
     }
   }, [fileCount, onFileActivity]);
   const lastFile = [...stream.events].reverse().find((event) => event.type === 'file');
+  const githubEvents = useMemo(
+    () => stream.events.filter((event) => event.type === 'github'),
+    [stream.events],
+  );
 
   const send = async (): Promise<void> => {
     if (sessionId === undefined || draft.trim() === '') return;
@@ -409,6 +414,13 @@ export function ChatView(props: ChatViewProps): ReactElement {
           </button>
         </div>
       ) : null}
+
+      <GithubAccessCard
+        agentId={agentId}
+        agentName={agent.name}
+        githubEvents={githubEvents}
+        surface="chat"
+      />
 
       <Composer
         agentId={agentId}

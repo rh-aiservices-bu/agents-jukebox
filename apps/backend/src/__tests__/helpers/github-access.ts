@@ -7,7 +7,7 @@ import type {
   GithubPendingRequest,
   GithubRepoGrant,
 } from '../../github-access/github.js';
-import { isGithubAccessOutcome } from '../../github-access/github.js';
+import { coveredInstallationsAnswer, isGithubAccessOutcome } from '../../github-access/github.js';
 import type { GithubAccessStore } from '../../github-access/store.js';
 export type MemoryGithubAccessStore = GithubAccessStore;
 
@@ -65,6 +65,42 @@ export function createMemoryGithubAccessStore(): MemoryGithubAccessStore {
     },
     async listInstallationRepositories(installationId) {
       return installationRepos.get(installationId) ?? [];
+    },
+    async resolveGrantByName(input) {
+      const fullName = input.repositoryFullName.toLowerCase();
+      if (
+        typeof input.sub !== 'string' ||
+        input.sub.length === 0 ||
+        !/^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/.test(fullName)
+      ) {
+        return { kind: 'no_match' as const };
+      }
+      const covered: Array<{ installationId: string; repositoryId: string | null }> = [];
+      for (const installation of installations.values()) {
+        if (!claims.get(installation.installationId)?.has(input.sub)) continue;
+        if (installation.repositorySelection === 'all') {
+          covered.push({ installationId: installation.installationId, repositoryId: null });
+          continue;
+        }
+        const repos = installationRepos.get(installation.installationId) ?? [];
+        const row = repos.find((repo) => repo.fullName === fullName);
+        if (row !== undefined) {
+          covered.push({
+            installationId: installation.installationId,
+            repositoryId: row.repositoryId,
+          });
+        }
+      }
+      const answer = coveredInstallationsAnswer(covered, fullName);
+      if (answer.kind === 'match') {
+        return {
+          kind: 'match' as const,
+          installationId: answer.installationId as string,
+          repositoryId: answer.repositoryId as string,
+          repositoryFullName: fullName,
+        };
+      }
+      return { kind: answer.kind };
     },
     async listGrants(agentId) {
       return grants.filter((row) => row.agentId === agentId);

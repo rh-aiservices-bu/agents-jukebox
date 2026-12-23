@@ -17,6 +17,7 @@ import type {
   GithubRepoGrant,
 } from './github.js';
 import {
+  coveredInstallationsAnswer,
   GITHUB_REPOSITORY_PATH_PATTERN,
   isGithubAccessOutcome,
   isGithubNumericId,
@@ -131,6 +132,20 @@ export interface GithubAccessStore {
   claimInstallation(installationId: string, sub: string): Promise<void>;
   getInstallation(installationId: string): Promise<GithubInstallation | undefined>;
   listInstallationRepositories(installationId: string): Promise<GithubInstallationRepository[]>;
+  /** #640 — resolve `owner/repo` to an (installation, repository) pair the
+   *  acting user may act on: claims joined to the installation, a `selected`
+   *  installation's snapshot rows, or `null`. An `all` installation covers the
+   *  name but records no repository id, so it is reported as `unresolved`
+   *  rather than granted (no row exists to mint against). */
+  resolveGrantByName(input: {
+    repositoryFullName: string;
+    sub: string;
+  }): Promise<
+    | { kind: 'match'; installationId: string; repositoryId: string; repositoryFullName: string }
+    | { kind: 'ambiguous' }
+    | { kind: 'unresolved' }
+    | { kind: 'no_match' }
+  >;
   listGrants(agentId: string): Promise<GithubRepoGrant[]>;
   addGrant(input: {
     agentId: string;
@@ -207,6 +222,66 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
       [installationId],
     );
     return result.rows.map(toInstallationRepository);
+  }
+  /** #640 — one query decides the full-name-only grant: installations the
+   *  caller claimed, at most one repository row each matching `full_name`
+   *  (or 'all', which has no rows and no repository id to mint against).
+   *  The route still re-checks the claim and the coverage at write time. */
+  async function resolveGrantByName(input: {
+    repositoryFullName: string;
+    sub: string;
+  }): Promise<
+    | { kind: 'match'; installationId: string; repositoryId: string; repositoryFullName: string }
+    | { kind: 'ambiguous' }
+    | { kind: 'unresolved' }
+    | { kind: 'no_match' }
+  > {
+    const fullName = input.repositoryFullName.toLowerCase();
+    if (
+      typeof input.sub !== 'string' ||
+      input.sub.length === 0 ||
+      !/^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/.test(fullName)
+    ) {
+      return { kind: 'no_match' };
+    }
+    const result = await db.query<{
+      installation_id: string;
+      repository_selection: string;
+      repository_id: string | null;
+    }>(
+      `SELECT i.installation_id, i.repository_selection, r.repository_id
+         FROM github_installations i
+         JOIN github_installation_claims c
+           ON c.installation_id = i.installation_id AND c.user_sub = $2
+    LEFT JOIN github_installation_repositories r
+           ON r.installation_id = i.installation_id AND r.full_name = $1
+        WHERE i.repository_selection = 'all' OR r.repository_id IS NOT NULL`,
+      [fullName, input.sub],
+    );
+    const covered: Array<{ installationId: string; repositoryId: string | null }> = result.rows.map(
+      (row) => ({
+        installationId: String(row.installation_id),
+        repositoryId:
+          row.repository_selection === 'all'
+            ? null
+            : row.repository_id === null
+              ? null
+              : String(row.repository_id),
+      }),
+    );
+    const answer = coveredInstallationsAnswer(covered, fullName);
+    if (answer.kind === 'match') {
+      return {
+        kind: 'match',
+        installationId: answer.installationId as string,
+        repositoryId: answer.repositoryId as string,
+        repositoryFullName: fullName,
+      };
+    }
+    return { kind: answer.kind } as
+      | { kind: 'ambiguous' }
+      | { kind: 'unresolved' }
+      | { kind: 'no_match' };
   }
   async function listGrants(agentId: string): Promise<GithubRepoGrant[]> {
     if (!AGENT_ID_PATTERN.test(agentId)) {
@@ -336,6 +411,7 @@ export function bindGithubAccessStore(db: Queryable): GithubAccessStore {
       return row === undefined ? undefined : toInstallation(row);
     },
     listInstallationRepositories,
+    resolveGrantByName,
     listGrants,
     async addGrant(input) {
       if (
