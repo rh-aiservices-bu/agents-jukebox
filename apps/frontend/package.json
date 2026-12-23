@@ -13,7 +13,7 @@
   "dependencies": {
     "@agents-jukebox/client-logic": "workspace:*",
     "@agents-jukebox/shared": "workspace:*",
-    "@patternfly/patternfly": "^6.6.1",
+    "@patternfly/patternfly": "^6.7.0",
     "@patternfly/react-core": "^6.6.1",
     "@patternfly/react-icons": "^6.6.1",
     "@xterm/addon-fit": "0.11.0",
