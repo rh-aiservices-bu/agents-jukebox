@@ -644,7 +644,7 @@ Values (`tokenService.*`):
 | `mintTimeoutMs` | `10000` | `TOKEN_SERVICE_MINT_TIMEOUT_MS` (1000–60000): the GitHub mint request timeout. |
 | `githubAppSecretName` | `""` | REQUIRED when enabled: the existing Secret holding the Apps' private keys, one key per connection `keyFile`. Mounted by name only, read-only, `defaultMode: 0400`; the value never enters the chart or env. |
 | `keyDir` | `/etc/agents-jukebox-github-apps` | `GITHUB_APP_KEY_DIR`: the mount path of that Secret (the env carries this path only). |
-| `connections` | `[]` | `GITHUB_APP_CONNECTIONS`: one entry per GitHub App installation (0–16 when enabled; 0 refused at boot). `name` (`^[a-z][a-z0-9-]{0,30}$`, unique), `appId` and `installationId` (non-secret decimal **strings**), `provider` (unique OpenShell instance name), optional `keyFile` (default `<name>.pem`), optional `credentialKeys` (1–4 unique env-var names, default `["GIT_TOKEN"]`), and optional `renew` (`true` default — an installation-wide token is minted into `provider`; `false` = registry-only: the per-agent path still needs this entry to hold the App key, but no installation-wide token is minted). |
+| `connections` | `[]` | `GITHUB_APP_CONNECTIONS`: one entry per GitHub App installation (0–16 when enabled; 0 refused at boot). `name` (`^[a-z][a-z0-9-]{0,30}$`, unique), `appId` and `installationId` (non-secret decimal **strings**), `provider` (unique OpenShell instance name), optional `keyFile` (default `<name>.pem`), optional `credentialKeys` (1–4 unique env-var names, default `["GIT_TOKEN"]` — the chart default; set it to `["GITHUB_TOKEN"]` to match the shipped `github-https` profile), and optional `renew` (`true` default — an installation-wide token is minted into `provider`; `false` = registry-only: the per-agent path still needs this entry to hold the App key, but no installation-wide token is minted). |
 | `consoleUrl` | `""` | #637 (OPT-IN; empty = the per-agent path never starts, rendering the pre-#637 object set byte-identically): the base URL the per-agent path polls for the `(agent, installation, repositories)` projection. Set `http://<release>-console:<console.port>` (the in-cluster Service) to enable it. The bearer is the OIDC client-credentials grant this pod already carries for the gateway (the console verifies the AUTH_DELEGATED_AUDIENCE audience and the AUTH_DELEGATED_CLIENTS azp allow-list; the operator configures the console to admit this pod's client). |
 | `consoleTokenScope` | `""` | #637: the Keycloak scope whose audience mapper emits the delegated API audience (`agents-jukebox-api-audience` in the shipped realm). Set only when the operator renamed it. |
 | `dualHostProfile` | `""` | #637/S26-Q3 (documented alternative, off until the owed live row clears): a profile id carrying both `github.com:443` and `api.github.com:443` on ONE token. Empty = the configured `profile` (one provider per agent, github.com only; REST via the owner-run profile). The shape is switchable, never hard-coded. |
@@ -758,7 +758,7 @@ echoes it, with `username=x-access-token`:
 
 ```bash
 git config --global credential.helper \
-  '!f() { echo username=x-access-token; echo "password=$GIT_TOKEN"; }; f'
+  '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
 ```
 
 **`gh` and the REST API (bearer) — owner-run profile.** The shipped
@@ -1018,7 +1018,7 @@ OIDC connection uses).
 | `tokenService.mintTimeoutMs` | `10000` | GitHub mint request timeout (1000–60000). |
 | `tokenService.githubAppSecretName` | `""` | REQUIRED when `enabled=true`: the existing Secret with the App PEM(s), mounted name-only at `keyDir` (`defaultMode: 0400`). |
 | `tokenService.keyDir` | `/etc/agents-jukebox-github-apps` | `GITHUB_APP_KEY_DIR`: the Secret mount path. |
-| `tokenService.connections` | `[]` | One entry per App installation (1–16; zero refuses the render/boot). Per entry: `name` (`^[a-z][a-z0-9-]{0,30}$`), `appId` and `installationId` (non-secret decimal strings), `provider` (unique instance name), optional `keyFile` (default `<name>.pem`; no path separator), optional `credentialKeys` (1–4 unique env-var names; default `["GIT_TOKEN"]`), optional `renew` (default `true`). `renew: false` = the per-agent path only: the connection registers the installation→key mapping and mints nothing installation-wide. Use `renew: false` for a registry-only deployment App. |
+| `tokenService.connections` | `[]` | One entry per App installation (1–16; zero refuses the render/boot). Per entry: `name` (`^[a-z][a-z0-9-]{0,30}$`), `appId` and `installationId` (non-secret decimal strings), `provider` (unique instance name), optional `keyFile` (default `<name>.pem`; no path separator), optional `credentialKeys` (1–4 unique env-var names; default `["GIT_TOKEN"]` — the chart default; set `["GITHUB_TOKEN"]` to match the shipped `github-https` profile), optional `renew` (default `true`). `renew: false` = the per-agent path only: the connection registers the installation→key mapping and mints nothing installation-wide. Use `renew: false` for a registry-only deployment App. |
 | `tokenService.consoleUrl` | `""` | **The per-agent path switch** (empty = off, and the rendered object set is byte-identical to pre-#637). Set `http://<release>-console:<console.port>` (the in-cluster Service, e.g. `http://release-name-console:3000`) to let the token service poll the console's `GET /internal/github-grants` with the OIDC client-credentials bearer. Any path/query/fragment refuses the boot. |
 | `tokenService.consoleTokenScope` | `""` | The Keycloak scope emitting the delegated API audience; set only when renamed (the shipped default is `agents-jukebox-api-audience`). |
 | `tokenService.dualHostProfile` | `""` | Optional: a profile id carrying both `github.com:443` and `api.github.com:443` on one token. Leave empty until the owed live row clears. |
@@ -1038,18 +1038,16 @@ tokenService:
       installationId: "89101112"
       provider: github-app-deployment   # required by the chart; not composed when renew:false
       keyFile: deployment.pem
-      credentialKeys: ["GIT_TOKEN"]      # must match the profile's env_vars — see § 5
+      credentialKeys: ["GITHUB_TOKEN"]   # must match the profile's env_vars — see § 5
       renew: false
 ```
 
 With `console.auth.delegatedAudience`/`delegatedClients` set as above.
 `credentialKeys` must repeat the env names the profile's `env_vars` declare
-(see § 5): the shipped `github-https` declares `GIT_TOKEN` today. The
-per-agent slot injects `GITHUB_TOKEN`, so the token service delivers the App
-token under the profile's declared name and the supervisor substitutes the
-value at the handshake; the profile's `env_vars` name must therefore match
-the name the provider was created with. Do not guess — read the profile you
-imported (§ 5) and set `credentialKeys` to the same list.
+(see § 5): the shipped `github-https` declares `env_vars: [GITHUB_TOKEN]`
+since the #640 card PR; the per-agent slot also delivers under
+`GITHUB_TOKEN`. Do not guess — read the profile you imported (§ 5) and set
+`credentialKeys` to the same list.
 
 ### 4. What the chart refuses to render
 
@@ -1106,23 +1104,19 @@ prerequisite, not a code defect.
 Two profiles matter:
 
 - **`github-https`** (shipped, `infra/openshell/profiles/github-https.yaml`):
-  HTTPS **basic** auth against `github.com:443`, `binaries: git + curl`. As
-  shipped on this branch it declares `env_vars: [GIT_TOKEN]`; the per-agent
-  slot delivers the token under `GITHUB_TOKEN` (the env name the console
-  injects the placeholder into, and the name the image-side helper reads).
-  These names must match for the supervisor's substitution to work: if the
-  profile declares `GIT_TOKEN` while the provider delivers `GITHUB_TOKEN`,
-  the placeholder is injected under one name and the profile authorizes the
-  other — nothing substitutes and GitHub answers its ordinary 401. The
-  image-side helper's message names the missing `GITHUB_TOKEN` in the
-  sandbox in that case. The fix to the profile's `env_vars` is landing in
-  the card PR for #640 (one line), and the gateway must re-import the
-  profile after it lands (§ 11 Provider profiles,
+  HTTPS **basic** auth against `github.com:443`, `binaries: git + curl`. It
+  declares `env_vars: [GITHUB_TOKEN]` since the #640 card PR merged (it
+  declared `GIT_TOKEN` before, which silently mismatched the per-agent slot
+  and GitHub answered its ordinary 401). The per-agent slot delivers the
+  token under `GITHUB_TOKEN` (the env name the image-side helper reads); the
+  names must match for the supervisor's substitution to work. If your gateway
+  still has the pre-fix profile imported, re-import it (§ 11 Provider
+  profiles,
   [§ Re-seeding profiles](#re-seeding-profiles-after-an-image-bump)) — an
-  `env_vars` rename does not migrate an existing provider's injected name.
-  Until the re-import, declare `credentialKeys: ["GIT_TOKEN"]` on a
-  renewing connection and leave the per-agent path's profile on the shipped
-  file; do not hand-edit the imported profile on the gateway.
+  `env_vars` rename never migrates an existing provider's injected name;
+  recovery is delete + re-create. Declare `credentialKeys: ["GITHUB_TOKEN"]`
+  on renewing connections, and never hand-edit the imported profile on the
+  gateway.
 - **`github-api`** (owner-run, not shipped): the REST leg for `gh`/curl on
   `api.github.com:443` with `auth_style: bearer` — exact snippet in
   [§ GitHub App token service](#github-app-token-service-389-m29-284). A
