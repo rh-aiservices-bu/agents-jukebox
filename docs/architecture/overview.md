@@ -497,7 +497,7 @@ matters for anything that *does* have Unix write permission under it
 | `usage/` | #388 — usage metering: the route-facing store seam, the date/body validation and the two read routes plus the internal ingest route; SQL in `db/stores/usage-store.ts`. Counts only (invariant 9). |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
 | `maas-proxy/` | The translating proxy's own entrypoint (#230, #125): `maas-proxy.ts` boots a second Fastify instance (no DB, gateway, auth plugin or SPA) that serves `GET /health`, `POST /maas/v1/messages` and `POST /maas/v1/responses` only. `transform.ts` hoists inline `role:"system"` entries into the top-level `system` field (original bytes when nothing is hoisted); `responses-request.ts` translates a Responses request into one chat request; `responses-stream.ts` translates chat SSE into Responses SSE with exactly one terminal event; `server.ts` owns both routes' gates, the shared in-flight counter and the responses path's 60 s stream-idle bound, and #388's counts-only usage sniffing (messages JSON/SSE, the translator's captured usage) with a bounded in-memory day/model aggregate flushed every 15 s to the console's internal route. Bearer pass-through, no credential persisted; see § Inference wiring and deployment.md § MaaS translating proxy |
-| `token-service/` | #389 — the GitHub App token service (ADR-020): a second entrypoint of the console image (`token-service.ts`) that mints installation tokens from an App key mounted in one Kubernetes Secret and delivers them into one provider instance (`createProvider`/`updateProvider` + `credentialExpirationTimes`), renewing before expiry; no DB, no console API; the sandbox only ever holds the provider placeholder. |
+| `token-service/` | #389/#637 — the GitHub App token service (ADR-020, ADR-021): a second entrypoint of the console image (`token-service.ts`) that mints installation tokens from an App key mounted in one Kubernetes Secret. Connection loop (chart-listed, installation-wide) plus the per-agent repository-scoped path (#637, opt-in behind `tokenService.consoleUrl`): one token per agent narrowed to its granted repositories, polled from the console's `GET /internal/github-grants`, delivered into the `aj-github-<agentId>` provider slot with `updateProvider`. The sandbox only ever holds the provider placeholder. |
 
 Implemented today (M7 + M6 onward; the current phase lives in
 `docs/project/status.md`): `gateway/`, `db/`
@@ -721,7 +721,7 @@ refused), a size cap in both directions and a temp-directory + rename import
 through the verified target descriptor. There are no storage snapshots, no
 `VolumeSnapshotClass` and no ReadWriteMany volume in this path.
 
-## Short-lived GitHub tokens (#389)
+## GitHub access from the agent (#389, #637–#639, M43)
 
 An agent that works around the clock cannot use a static token whose owner
 must rotate it: a GitHub App installation token expires within an hour by
@@ -733,9 +733,9 @@ into memory at boot. The keys and every minted token are registered with the
 credential log scrubber; neither ever reaches a chart value, an env value, the
 database, a sandbox spec or a log line.
 
-The loop is per **connection** (one GitHub App installation): mint an RS256
-App JWT, exchange it at `POST /app/installations/{id}/access_tokens`, deliver
-the ≤1 h token into one OpenShell provider instance under the configured
+The connection loop is per **connection** (one GitHub App installation): mint
+an RS256 App JWT, exchange it at `POST /app/installations/{id}/access_tokens`,
+deliver the ≤1 h token into one OpenShell provider instance under the configured
 credential-key names with `credentialExpirationTimes` = GitHub's `expires_at`
 (`createProvider` the first time, `updateProvider` in place afterwards), then
 re-mint when at most `tokenService.renewBeforeMs` remain; each connection has
@@ -754,11 +754,50 @@ holds the provider placeholder (`openshell:resolve:env:<NAME>`).
 `["GIT_TOKEN"]`) can deliver the same token under up to four env-var names, so
 `git` and the API can use different names without a second credential.
 
-Revocation is expiry: removing a connection from the boot-fixed chart config
-and rolling the Deployment stops renewals, and the last token dies at GitHub's
-`expires_at` (≤60 min). Deleting the provider instance is the immediate cut;
-the supervisor snapshot's live-cut behaviour is unverified. Live verification
-is owner-gated and OWED (deployment.md § GitHub App token service).
+Since M43 (ADR-021) the service ALSO runs a **per-agent, repository-scoped
+path**, opt-in behind `tokenService.consoleUrl` (empty renders the pre-#637
+object set byte-identically). One token per agent, narrowed to the
+repositories that agent was granted, renewed on its own schedule with no
+operator step after the App is installed:
+
+- the console records which installations belong to which signed-in user
+  (`github_installations`, after an App OAuth round-trip proves ownership via
+  `GET /user/installations`; the one-time user token is dropped immediately),
+  and grants `(agentId, installationId, repository)` triples
+  (`github_repo_grants`; invariant 8 owner-or-admin, one audit line per
+  write with ids only);
+- the token service polls the console's internal `GET /internal/github-grants`
+  projection (OIDC client-credentials bearer; `AUTH_DELEGATED_AUDIENCE` /
+  `AUTH_DELEGATED_CLIENTS`; no new unauthenticated route) and mints with
+  `repositories: [{id}]` — GitHub refuses repositories outside the
+  installation at mint time with a fixed code, never a token that overreaches;
+- delivery is into the `aj-github-<agentId>` provider slot the console composed
+  at sandbox create (sentinel credential, injected under `GITHUB_TOKEN` by
+  the profile's `env_vars`, value never in the spec). After a grant the next
+  mint lands on the same slot via `updateProvider`; removing the last
+  App-mode grant stops renewals and deletes the provider instance after two
+  consecutive empty polls;
+- `git` inside the sandbox runs a credential helper
+  (`/usr/local/bin/git-credential-jukebox`) that asks the session host over a
+  unix socket; the host relays `github_access_request` (`owner/repo` only —
+  invariant 9) over the channel. The console resolves the request to
+  `allowed` / `needs_grant` / `not_in_installation` / `app_not_installed` /
+  `waiting_for_org_owner` / `not_possible` and pushes `github_access_reply`;
+  `pending` keeps the helper waiting (bounded). A PAT, once relayed through
+  the card (#641), rides the same slot and provider path.
+- the agent acts as the App bot; the harness's commit hook adds the user as
+  `Co-authored-by` on App commits and stays silent in PAT mode.
+
+The deployment's App is separate from the orchestra Apps (ADR-021 § 6). The
+end-to-end operator guide (create the App, Secrets from files, chart values,
+gateway prerequisites) lives in
+[`deployment.md`](deployment.md#the-deployments-github-app-for-interactive-access-642-m43-438);
+[`user-github-access.md`](../user-github-access.md) covers the user-facing
+card. Revocation is expiry for App tokens; removal of a grant shortens the
+next token; GitHub's `expires_at` bounds the live one. Live verification of
+the interactive path is owner-gated and OWED (deployment.md § The deployment's
+GitHub App for interactive access); the orchestra connection loop likewise
+remains OWED.
 
 ## Audit logging
 
